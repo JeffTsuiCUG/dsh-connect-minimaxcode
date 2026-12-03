@@ -40,15 +40,18 @@ Several implementations exist in the same direction; for **how the plugin is str
 
 - **Zero configuration**: the login state of the MiniMax Code desktop app is read automatically, and no plaintext token is ever stored in DSH
 - **Dynamic model catalog**: pulled live from the upstream API, so upstream adding or removing models needs no plugin update
+- **Follows upstream's own order and recommendation**: upstream publishes `model_order` and `advisor_recommended`; the plugin sorts by the former and marks the latter (currently `M4`)
+- **Reasoning effort as upstream declares it**: for a model that declares `effort_options`, the host offers **only** the levels upstream declares, and the request is sent in upstream's `adaptive` thinking form with `output_config.effort`
 - **Credit balance at a glance**: the pill in the composer tool row (beside the model picker) shows the remaining MiniMax Code credits and the consumption accumulated on this machine
 - **Live usage accounting**: the token usage of every request is taken from the upstream response itself, and can be converted to an equivalent cost using the official price list
+- **Limited-time activity is visible**: the activity upstream publishes (such as "half price during the quiet hours") is shown on the plugin page — it decides what a request costs right now
 - **Reuses the official adapter**: upstream speaks the standard Anthropic Messages protocol, so DSH's built-in provider is reused as is; tool calls, reasoning blocks and context compaction are all handled by DSH
 - **Works without the desktop app**: the plugin can sign in on its own with the OAuth device code flow; you confirm in your own browser and the plugin never sees a password
 - **Daily check-in**: MiniMax Code grants credits every day and the desktop app does **not** claim them for you; the plugin shows the seven-day cycle and can claim the day's grant
 - **Read-mostly**: apart from "refreshing an expired desktop app login state" and the sign-in you start yourself, the plugin does not write to or modify any MiniMax file
 - **Follows the selected model**: the balance sits in the **composer tool row beside the model picker**, and is drawn **only while a MiniMax model is selected** — picking another connector's model hides it entirely instead of misleading you with MiniMax's balance
 - **An icon and two languages of its own**: a 48×48 SVG ships with the package, so the plugin page no longer shows the default placeholder; the title and the introduction come in Chinese and English, and the interface follows the host's language
-- **Image input**: models whose catalog entry declares the `image` input modality (`M3`, `M3.1-Flash`) take pictures directly; the host's attachment service reads the image into request bytes, and the plugin only has to connect the durable reference to it
+- **Image input**: models whose catalog entry declares the `image` input modality (`M4`, `M3`, `M3.1-Flash`) take pictures directly; the host's attachment service reads the image into request bytes, and the plugin only has to connect the durable reference to it
 
 ## Prerequisites
 
@@ -190,7 +193,7 @@ If you care more about the immediacy of streaming feedback, keep one of DSH's of
 4. Read the OAuth token from `~/.minimax/auth/prod/<region>/mcode-public/auth.json` and refresh it when needed
 5. Call `POST /matrix/api/v1/commerce/get_membership_info` for the credit balance, and hand it to the UI pill through the plugin's own status endpoint `/plugins/dsh-connect-minimaxcode/status`
 
-### Three compatibility fixes for the gateway
+### Four compatibility fixes for the gateway
 
 These are the differences that had to be handled in practice, and they are the main reason this plugin is not "just a different URL and it works":
 
@@ -199,6 +202,7 @@ These are the differences that had to be handled in practice, and they are the m
 | 1 | The gateway only accepts `Authorization: Bearer`, while pi-ai sends `x-api-key` by default; the latter on its own returns `401 token is required` | Attach an `Authorization` header to the model descriptor (the gateway accepts both headers) |
 | 2 | The Anthropic SDK appends `/v1/messages` to `baseUrl` itself; if `baseUrl` already ends with `/v1`, the request path becomes `/v1/v1/messages` and the gateway returns `503 direct_route_not_configured` | Cut `baseUrl` before the version segment and let the SDK complete it |
 | 3 | Every model requires reasoning, and "disable reasoning" makes pi-ai send `thinking: {type: "disabled"}`, which the gateway rejects with `400 ... requires adaptive thinking` | Mark the "off" level as unsupported so the field is omitted (which the gateway accepts) |
+| 4 | Upstream now lists the `adaptive` thinking form for the models that declare `effort_options`, and takes the level in `output_config.effort`; pi-ai's default sends the budget form `thinking: {type: "enabled", budget_tokens}`, which carries **no** effort | Set `compat.forceAdaptiveThinking` for those models, so pi-ai sends `thinking: {type: "adaptive"}` with the level in `output_config.effort` (the gateway accepts it — see `docs/ACCOUNT-ENDPOINTS.md`) |
 
 The plugin contains **no** hardcoded token, account or API key.
 
@@ -438,6 +442,109 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.9.0 (2026-12-03)
+
+> This is a **minor** release: upstream updated twice this month, so the plugin
+> **adds** user-visible capabilities (a new model, reasoning effort levels) and
+> **changes** the order of the model list and one block of the plugin page.
+> **No interface changes** — `models` and `plan` in `status` only **gain**
+> fields, and the meaning of every existing key is unchanged; `status.activity`
+> is a new key of its own.
+
+#### What upstream changed
+
+Measured on 2026-12-03 (`agent.minimax.cn`, China region):
+
+- The model catalog went from two models to **three**, adding
+  **`MiniMax-M4`**. Upstream marks it `advisor_recommended` and writes
+  `model_order` as `MiniMax-M4, MiniMax-M3.1-Flash, MiniMax-M3` — **the
+  recommended model first**.
+- Each model now carries more: `capabilities` (attachment count, inline
+  image/video size, request body size), `variants` (thinking forms),
+  `effort_options` and `default_effort` (reasoning effort),
+  `context_window_options` and `context_window_option_hints`, and
+  `thinking_config.default_value`.
+- The catalog answer now carries a TTL of its own: `ttlSeconds: 300`, plus
+  `version: 1.0`.
+- The account answer carries more too: `model_display` (the access state of
+  each model), `managed_model_group_display` (the limited-time activity), and
+  the plan's `plan_type`, `will_renewal`, `can_upgrade`, `next_plan_name`,
+  `upgrade_action`, `is_pro_builder`, `is_migrated_to_op`, `op_group_id`,
+  `token_plan_combo_id`, `pending_credit`, `purchase_source` and
+  `daily_login_gift_credit_remaining`.
+
+#### Added
+
+- **`M4` is in the catalog.** The plugin pulls the catalog live, so `M4`
+  appears without waiting for a plugin release. The **built-in fallback
+  list** gained it too, so the model picker still offers `M4` when the
+  catalog cannot be fetched.
+- **The models are in upstream's order.** The plugin used the order the
+  models were *keyed* in (`M3`, `M3.1-Flash`, `M4`); upstream's own order is
+  `M4` first. The list now follows `model_order`, so the model upstream
+  recommends comes first.
+- **Reasoning effort is selectable.** `M3.1-Flash` and `M4` declare
+  `effort_options: [default, low, medium, high, xhigh, max]`, so the plugin
+  sets `compat.forceAdaptiveThinking` and pi-ai sends
+  **`thinking: {type: "adaptive"}`** with the chosen level in
+  **`output_config.effort`** (the gateway accepts it — measured). pi-ai's
+  default was the budget form `thinking: {type: "enabled", budget_tokens}`,
+  which carries **no** effort. The host now offers **only** the levels
+  upstream declares: `minimal` is hidden, and `xhigh`/`max` appear because
+  upstream declares them.
+- **The plugin page shows the limited-time activity.** Upstream now publishes
+  `managed_model_group_display` (measured as "half price during the quiet
+  hours", 23:00 to 09:00), and the plugin shows it — it decides what a
+  request costs right now. The documentation used to say "the catalog carries
+  no promotion-shaped field, so the plugin draws no activity badge"; that is
+  still true **of the catalog**, but the activity arrives in the **account**
+  answer, so the badge is taken from there.
+- **The plugin page lists the models**, with what upstream now says about
+  each: the recommended marker, the reasoning levels, the attachment limit,
+  and whether **this account** may use it (`model_display`'s
+  `access_state`, passed through verbatim rather than through a vocabulary of
+  the plugin's own).
+- **The catalog is kept fresh for upstream's own TTL.** Upstream states 300
+  seconds in the answer, and the plugin now uses that to decide when to fetch
+  again (its own 5 minutes is only a floor).
+- **The plan is described in full**: renewal, upgrade, migration state and
+  the rest, as upstream states them.
+
+#### Fixed
+
+- **Listing the "turn thinking off" variant does not mean the gateway accepts
+  it.** Measured, `M3.1-Flash` and `M4` both list `none-thinking` in
+  `variants`, yet the gateway refuses them both with `400 ... requires
+  adaptive thinking`. The plugin therefore keeps following
+  `thinking_config.mode` (`switchable` may be turned off) and does **not**
+  switch to judging by `variants` — doing so would turn the "off" switch on
+  those two models into a time bomb.
+- **A pre-existing test failure on Windows, unrelated to this change**:
+  `tests/image-model.spec.ts` asserted that the Markdown contains the
+  *unescaped* path, while the implementation escapes `~`, spaces and
+  parentheses by design. A Windows temporary directory is an 8.3 short name
+  (`ADMINI~1`) and contains a `~`, so the test failed only here. The
+  assertion now escapes the same way the implementation does.
+
+#### Deliberately not done
+
+- **No invented effort levels for `M3`.** Upstream declares no
+  `effort_options` for it, so the plugin invents none: its thinking form and
+  its levels are left exactly as they were.
+- **No "turn thinking off" from `variants`** — see above; `variants` is not
+  trustworthy on that point.
+- **No translating `access_state` into the plugin's own wording.** Upstream's
+  word is passed through unchanged: upstream may add another state at any
+  time, and a vocabulary of the plugin's own would simply be wrong.
+- **No price display.** The catalog still carries no price field (the
+  conclusion in `docs/ACCOUNT-ENDPOINTS.md` stands), so the plugin does not
+  say what a request cost.
+- **The context window of `M3` is untouched.** `M3` and `M3.1-Flash` have a
+  512k default window and a 1M ceiling; `M4` has a 400k default window and
+  the same 1M ceiling. The plugin still declares the **ceiling** — declaring
+  the default would report every conversation past 512k as a context
+  overflow on every turn.
 
 ### 0.8.0 (2026-11-25)
 

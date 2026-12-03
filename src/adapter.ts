@@ -52,13 +52,83 @@ const REQUEST_IMAGE_BUDGETS = {
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
 
 /**
+ * The reasoning levels pi-ai knows, in its own order.
+ *
+ * pi-ai's own list is `off, minimal, low, medium, high, xhigh, max`; upstream
+ * declares `default, low, medium, high, xhigh, max`. The two overlap on five
+ * names. `default` has no pi-ai counterpart — it is the effort upstream uses
+ * when the client names none — and `minimal` is a pi-ai level upstream does
+ * not offer.
+ */
+const PI_THINKING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] as const
+
+/**
+ * Whether the request should use upstream's adaptive thinking form.
+ *
+ * Upstream now describes the thinking form each model accepts, and for the
+ * models that declare effort levels it is the adaptive one:
+ * `thinking: {type: "adaptive"}`, with the effort travelling beside it in
+ * `output_config.effort`.
+ *
+ * pi-ai's default for an Anthropic-compatible provider is the budget form
+ * (`thinking: {type: "enabled", budget_tokens}`). The gateway accepts that
+ * too — measured on 2026-12-03, where it produced thinking blocks exactly as
+ * the adaptive form did — but it carries no effort, so the levels upstream
+ * declares would have nowhere to travel. The adaptive form is therefore used
+ * for the models upstream declares effort levels for, and only for those: a
+ * model upstream says nothing about keeps the form it had.
+ *
+ * @param model - Catalog entry to describe.
+ * @returns Whether the adaptive form is used for this model.
+ */
+function usesAdaptiveThinking(model: CatalogModel): boolean {
+  return model.variants?.adaptive === true
+    && model.effortLevels !== undefined
+    && model.effortLevels.length > 0
+}
+
+/**
+ * Build pi-ai's level map from the levels upstream declares.
+ *
+ * pi-ai reads the map in two ways. A level's *presence* decides whether the
+ * host may offer it, and its *value* is the string that travels on the wire.
+ * A level upstream does not declare is mapped to `null`, which hides it — so
+ * the host offers exactly the levels the gateway serves, and not one more.
+ *
+ * The `off` level is the exception and is not a wire value: pi-ai sends
+ * `thinking: {type: "disabled"}` for it, which the gateway refuses for a model
+ * whose reasoning is mandatory. It is therefore pinned to `null` for such a
+ * model — hiding the option and keeping the refusal out of the conversation —
+ * and left unmentioned for a model whose reasoning can be turned off.
+ *
+ * @param model - Catalog entry to describe.
+ * @returns The map, or undefined when the model declares no effort levels.
+ */
+function toThinkingLevelMap(model: CatalogModel): Record<string, string | null> | undefined {
+  if (model.reasoning !== true) return undefined
+  const levels = model.effortLevels
+  if (levels === undefined || levels.length === 0) {
+    // Upstream declares no levels for this model, so the plugin invents none:
+    // the reasoning mode alone decides whether the option to turn reasoning
+    // off exists.
+    return model.reasoningOptional === true ? undefined : { off: null }
+  }
+  const map: Record<string, string | null> = {}
+  if (model.reasoningOptional !== true) map.off = null
+  for (const level of PI_THINKING_LEVELS) {
+    map[level] = levels.includes(level) ? level : null
+  }
+  return map
+}
+
+/**
  * Translate one catalog entry into the descriptor pi-ai expects.
  *
  * Capabilities come from upstream rather than being assumed, so a model that
  * loses tool support upstream stops advertising it here. `video` is dropped from
  * the declared input modalities because pi-ai models images, not video.
  *
- * Two gateway quirks are encoded here, both measured against the live endpoint:
+ * Three gateway quirks are encoded here, all measured against the live endpoint:
  *
  * - `authorization` is why this descriptor carries `headers` at all. pi-ai's
  *   anthropic client sends the resolved apiKey as `x-api-key`, and MiniMax
@@ -70,10 +140,17 @@ const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
  *   field entirely when it is. Which of the two a model needs is upstream's
  *   call, not this plugin's: `thinking_config.mode` is `switchable` for a model
  *   that accepts the disabled form and `forced_on` for one that refuses it with
- *   `400 ... requires adaptive thinking` (both measured on 2026-11-10). So the
+ *   `400 ... requires adaptive thinking` (measured on 2026-12-03). So the
  *   restriction is declared only where it is real — pinning `off` to `null` for
  *   a switchable model would make its reasoning impossible to turn off, and
  *   leaving it unset for a forced_on model would make the gateway answer 400.
+ * - `compat.forceAdaptiveThinking` is how the effort levels reach the wire.
+ *   Upstream declares them per model (`effort_options`) and asks for the
+ *   adaptive form (`variants`), which pi-ai sends as
+ *   `thinking: {type: "adaptive"}` with the chosen level in
+ *   `output_config.effort`. The gateway accepts that pair (measured on
+ *   2026-12-03), and the levels it declares are the only ones the host is
+ *   offered.
  *
  * @param model - Catalog entry to describe.
  * @param baseUrl - Region gateway base the anthropic client extends.
@@ -86,6 +163,7 @@ function toPiModel(
   authorization?: string,
 ): Model<'anthropic-messages'> {
   const input = model.inputModalities.includes('image') ? (['text', 'image'] as const) : (['text'] as const)
+  const thinkingLevelMap = toThinkingLevelMap(model)
   return {
     id: model.id,
     name: model.name,
@@ -98,14 +176,19 @@ function toPiModel(
     contextWindow: model.contextWindow,
     maxTokens: model.maxOutputTokens ?? 128000,
     ...(authorization === undefined ? {} : { headers: { authorization } }),
+    // Upstream's adaptive thinking form, for the models that declare effort
+    // levels. pi-ai sends `thinking: {type: "adaptive"}` and carries the
+    // chosen level beside it in `output_config.effort`; the gateway accepts
+    // both (measured on 2026-12-03).
+    ...(usesAdaptiveThinking(model) ? { compat: { forceAdaptiveThinking: true } } : {}),
     // A reasoning model with optional reasoning declares no level map at all:
     // pi-ai reads an absent `off` as "supported", so it offers the level and
     // sends `thinking: {type: "disabled"}` when the user picks it. A model
     // whose reasoning is mandatory pins `off` to `null`, which both hides the
-    // option and keeps the gateway's refusal out of the conversation.
-    ...(model.reasoning
-      ? (model.reasoningOptional === true ? {} : { thinkingLevelMap: { off: null } })
-      : {}),
+    // option and keeps the gateway's refusal out of the conversation. A model
+    // that declares effort levels also gets exactly those levels, and no
+    // others.
+    ...(thinkingLevelMap === undefined ? {} : { thinkingLevelMap }),
   }
 }
 

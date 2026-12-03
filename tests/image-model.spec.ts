@@ -146,7 +146,18 @@ describe('image persistence & streaming bridge', () => {
         images: [{ localPath: savedPath, size: '1920x1080' }],
         totalTokens: 6401,
       })
-      expect(md).toContain(`![MiniMax H3 生图](${savedPath.replace(/\\/g, '/')})`)
+      // The implementation escapes the characters that would break a Markdown
+      // link, so the expectation escapes them the same way. A Windows temp
+      // path carries a `~` (the 8.3 short name) that a POSIX one does not,
+      // which is why the unescaped comparison used to pass there and fail
+      // here.
+      const escaped = savedPath
+        .replace(/\\/g, '/')
+        .replace(/~/g, '%7E')
+        .replace(/\(/g, '%28')
+        .replace(/\)/g, '%29')
+        .replace(/ /g, '%20')
+      expect(md).toContain(`![MiniMax H3 生图](${escaped})`)
       expect(md).toContain('1920x1080')
       expect(md).toContain('6,401 tokens')
     } finally {

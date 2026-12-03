@@ -119,6 +119,48 @@ declare function readCredential(env?: NodeJS.ProcessEnv, now?: number): Promise<
 declare function bearerToken(env?: NodeJS.ProcessEnv, now?: number): string | undefined;
 //#endregion
 //#region src/catalog.d.ts
+/**
+ * The capability limits upstream declares for one model.
+ *
+ * Upstream publishes these per model since the 2026-12-03 catalog refresh, and
+ * they are the numbers the gateway enforces: a request that carries more
+ * attachments, or a larger inline image, than the model declares is refused.
+ * The plugin's own image budget (20MiB, 2048px) is a *transport* limit; these
+ * are the model's, and the smaller of the two is what a request may use.
+ */
+interface ModelCapabilities {
+  /** How many attachments one request may carry. */
+  maxAttachmentsCount?: number;
+  /** The largest inline image, in bytes. */
+  maxImageBytesInline?: number;
+  /** The largest inline video, in bytes. */
+  maxVideoBytesInline?: number;
+  /** The largest request body, in bytes. */
+  maxRequestBodyBytes?: number;
+  /** Whether the model accepts files uploaded through the files API. */
+  supportFilesApi?: boolean;
+  /** Where a file is uploaded, when the files API is supported. */
+  filesApiUploadEndpoint?: string;
+}
+/**
+ * The thinking request forms upstream declares for one model.
+ *
+ * The catalog lists the forms the desktop app itself offers, e.g.
+ * `{"none-thinking": {"thinking": {"type": "disabled"}},
+ *   "thinking": {"thinking": {"type": "adaptive"}}}`.
+ *
+ * The *adaptive* form is the one that matters here: it is what upstream now
+ * asks for, and it is the form that carries a reasoning effort. The presence of
+ * the disabled form is deliberately not treated as permission — the gateway
+ * refuses it for a model whose `thinking_config.mode` is `forced_on`, which
+ * upstream states separately and which the plugin honours.
+ */
+interface ThinkingVariants {
+  /** Upstream accepts `thinking: {type: "adaptive"}`. */
+  adaptive: boolean;
+  /** Upstream lists a form that turns reasoning off. */
+  noneThinking: boolean;
+}
 /** One model as the upstream describes it. */
 interface CatalogModel {
   id: string;
@@ -133,6 +175,16 @@ interface CatalogModel {
   inputModalities: string[];
   /** Whether the model accepts images at all. */
   attachment: boolean;
+  /** The capability limits upstream declares for this model. */
+  capabilities?: ModelCapabilities;
+  /** The thinking request forms upstream declares for this model. */
+  variants?: ThinkingVariants;
+  /** Upstream's default reasoning effort, when it names one. */
+  defaultEffort?: string;
+  /** Whether upstream marks this model as the one it recommends. */
+  recommended?: boolean;
+  /** Upstream's hint for each context window it offers, e.g. `higher_usage`. */
+  contextWindowHints?: Record<string, string>;
   /**
    * Whether reasoning can be turned off for this model.
    *
@@ -146,13 +198,12 @@ interface CatalogModel {
   /**
    * The reasoning effort levels upstream declares (`effort_options`).
    *
-   * Recorded rather than acted on. pi-ai's own level mapping still dispatches
-   * the budget form (`thinking: {type: "enabled", budget_tokens}`) for these
-   * models, so naming the levels here changes no request; the names are kept
-   * so the information is not lost when it becomes usable. Reaching them on
-   * the wire would need pi-ai's `compat.forceAdaptiveThinking`, which switches
-   * the request to the adaptive form — a change of shape this plugin does not
-   * make on the strength of a catalog field alone.
+   * Upstream publishes these per model since the 2026-12-03 catalog refresh,
+   * e.g. `["default", "low", "medium", "high", "xhigh", "max"]`. They are
+   * acted on: the adapter turns them into pi-ai's level map, so the host
+   * offers exactly the levels the gateway declares and no others. The names
+   * are kept as upstream spells them, so a level the plugin does not know can
+   * still be recognised and passed through.
    */
   effortLevels?: string[];
 }
@@ -163,20 +214,23 @@ declare const MINIMAXCODE_PROVIDER_ID = "minimaxcode";
  * models the desktop app is known to ship.
  *
  * Deliberately small and conservative: a fallback entry overstates nothing we
- * could not confirm. Last verified against the live catalog on 2026-10-19,
- * when upstream retired `MiniMax-M2.7` and `MiniMax-M2.7-highspeed` and
- * promoted the model previously served anonymously (internally "space bunny")
- * as `MiniMax-M3.1-Flash`.
+ * could not confirm. Last verified against the live catalog on 2026-12-03,
+ * when upstream added `MiniMax-M4` — marked `advisor_recommended` — and kept
+ * `MiniMax-M3` and `MiniMax-M3.1-Flash` beside it.
  *
  * The window is 1,000,000 rather than the 512,000 the upstream `limit` block
  * reports: 512k is the billing tier boundary, and the gateway itself was
  * measured serving 946,206 tokens before refusing ~1,050,000 with
  * `invalid params, context window exceeds limit (2013)`.
  *
- * The reasoning modes are the upstream ones measured on 2026-11-10: `M3` is
- * `switchable` and accepts `thinking: {type: "disabled"}`, `M3.1-Flash` is
- * `forced_on` and refuses it. Encoding them here keeps the fallback honest
- * about what the gateway accepts even when no catalog could be fetched.
+ * The reasoning modes are the upstream ones measured on 2026-12-03: `M3` is
+ * `switchable` and accepts `thinking: {type: "disabled"}`, while `M3.1-Flash`
+ * and `M4` are `forced_on` and refuse it with
+ * `400 ... requires adaptive thinking`. Encoding them here keeps the fallback
+ * honest about what the gateway accepts even when no catalog could be fetched.
+ *
+ * `M4` declares a 400,000-token default window and the same 1,000,000 ceiling
+ * as the others, and its effort levels are the six upstream names.
  */
 declare const FALLBACK_MODELS: readonly CatalogModel[];
 /** Where the currently served list came from. */
@@ -189,7 +243,7 @@ type CatalogSource = 'live' | 'fallback';
  * this plugin's picker.
  *
  * @param document - Decoded response body.
- * @returns Models in upstream order, or an empty list when none qualify.
+ * @returns Models in upstream's order, or an empty list when none qualify.
  */
 declare function parseCatalog(document: unknown): CatalogModel[];
 /**
@@ -210,11 +264,18 @@ declare class MinimaxCatalog {
   /** Why the last refresh failed, if one did. */
   get error(): string | undefined;
   /**
+   * How long upstream says the served list may be kept, in seconds.
+   *
+   * Absent when the list is the built-in fallback or when upstream stated no
+   * TTL; the caller then falls back to its own interval.
+   */
+  get ttlSeconds(): number | undefined;
+  /**
    * Replace the served list, adopting upstream's own ordering.
    *
    * @returns Whether anything changed, so callers can skip a needless reload.
    */
-  set(models: readonly CatalogModel[], source: CatalogSource, fetchedAtMs?: number): boolean;
+  set(models: readonly CatalogModel[], source: CatalogSource, fetchedAtMs?: number, ttlSeconds?: number): boolean;
   /** Drop back to the built-in list, e.g. when the account signs out. */
   invalidate(): void;
   /**
@@ -335,6 +396,30 @@ interface PlanSummary {
   expiresAtMs?: number;
   /** Whether the upstream reports an active plan at all. */
   active: boolean;
+  /** The upstream's numeric kind of plan. */
+  planType?: number;
+  /** Whether the plan renews by itself. */
+  willRenewal?: boolean;
+  /** Whether the account may move to another plan. */
+  canUpgrade?: boolean;
+  /** The plan the account would move to, when upstream names one. */
+  nextPlanName?: string;
+  /** What an upgrade would be, in the upstream's own words ("Month"). */
+  upgradeAction?: string;
+  /** Whether the account is a pro builder. */
+  isProBuilder?: boolean;
+  /** Whether the account has moved onto the credit pool. */
+  migratedToOp?: boolean;
+  /** The upstream's identifier for the account's credit group. */
+  opGroupId?: string;
+  /** The upstream's identifier for the plan combination held. */
+  comboId?: string;
+  /** Credits granted but not yet usable. */
+  pendingCredit?: number;
+  /** Where the plan was bought. */
+  purchaseSource?: number;
+  /** The daily login gift the account has left to claim. */
+  dailyGiftCredit?: number;
 }
 /**
  * Read the plan out of a membership response.
@@ -346,6 +431,41 @@ interface PlanSummary {
  * @returns The plan, or `undefined` when the response carries no plan fields.
  */
 declare function parsePlanSummary(document: unknown): PlanSummary | undefined;
+/**
+ * What the account may use of one model.
+ *
+ * Upstream publishes a `model_display` map beside the plan, keyed
+ * `<provider>/<model id>`, e.g.
+ * `{"minimax/MiniMax-M4": {"access_state": "available"}}`.
+ *
+ * The state is the upstream's own word and is carried through unchanged: the
+ * plugin does not invent a vocabulary for it, because a state the plugin
+ * guessed at would be wrong the moment upstream adds another one.
+ */
+interface ModelAccess {
+  /** The model id, without the provider prefix. */
+  modelId: string;
+  /** Upstream's own access state, e.g. `available`. */
+  accessState: string;
+  /** The upstream's own subtitle, when it sends one. */
+  subtitle?: string;
+}
+/**
+ * A limited-time activity the account can take part in.
+ *
+ * Upstream publishes this beside the plan as `managed_model_group_display`,
+ * e.g. `{"activity_subtitle": "闲时 0.5× 消耗",
+ * "tooltip": "限时活动：每日 23:00 至次日 09:00，语言模型额度消耗减半。"}`.
+ *
+ * It is worth showing because it changes what a request costs: the same
+ * conversation costs half during the hours the notice names.
+ */
+interface ActivityNotice {
+  /** The upstream's own headline. */
+  subtitle: string;
+  /** The upstream's own explanation. */
+  tooltip?: string;
+}
 /**
  * Read the credit summary out of a membership response.
  *
@@ -534,6 +654,20 @@ declare class MinimaxCredits {
   get rateLimitError(): string | undefined;
   /** The plan the account subscribes to, as the last read found it. */
   get plan(): PlanSummary | undefined;
+  /**
+   * What the account may use of each model, as the last read found it.
+   *
+   * Upstream publishes this beside the plan, keyed `<provider>/<model id>`.
+   * The states are the upstream's own words.
+   */
+  get modelAccess(): readonly ModelAccess[];
+  /**
+   * The limited-time activity the account can take part in, when there is one.
+   *
+   * Upstream publishes it beside the plan; it is worth showing because it
+   * changes what a request costs.
+   */
+  get activity(): ActivityNotice | undefined;
   /** Why the plan has no windows, when the upstream said so plainly. */
   get rateLimitAbsence(): 'no-subscription' | undefined;
   /** When the windows were last read. */
@@ -1070,6 +1204,59 @@ interface PlanStatus {
   tier?: string;
   /** When the plan ends, in milliseconds since the epoch. */
   expiresAtMs?: number;
+  /** The upstream's numeric kind of plan. */
+  planType?: number;
+  /** Whether the plan renews by itself. */
+  willRenewal?: boolean;
+  /** Whether the account may move to another plan. */
+  canUpgrade?: boolean;
+  /** The plan the account would move to, when upstream names one. */
+  nextPlanName?: string;
+  /** What an upgrade would be, in the upstream's own words. */
+  upgradeAction?: string;
+  /** Whether the account is a pro builder. */
+  isProBuilder?: boolean;
+  /** Whether the account has moved onto the credit pool. */
+  migratedToOp?: boolean;
+  /** The upstream's identifier for the plan combination held. */
+  comboId?: string;
+  /** Credits granted but not yet usable. */
+  pendingCredit?: number;
+  /** The daily login gift the account has left to claim. */
+  dailyGiftCredit?: number;
+}
+/**
+ * One model as the card reads it.
+ *
+ * The first three fields are what the picker has always shown. The rest are
+ * what the upstream catalog now says about each model: which one it
+ * recommends, which reasoning levels it serves, and how many attachments it
+ * takes.
+ */
+interface ModelStatus {
+  id: string;
+  name: string;
+  contextWindow: number;
+  /** Whether upstream marks this model as the one it recommends. */
+  recommended?: boolean;
+  /** The reasoning effort levels upstream declares for this model. */
+  effortLevels?: string[];
+  /** How many attachments one request may carry. */
+  maxAttachments?: number;
+  /** The upstream's own access state for this model, when it says. */
+  accessState?: string;
+}
+/**
+ * A limited-time activity the account can take part in.
+ *
+ * Upstream publishes it beside the plan; it is worth showing because it
+ * changes what a request costs.
+ */
+interface ActivityStatus {
+  /** The upstream's own headline. */
+  subtitle: string;
+  /** The upstream's own explanation. */
+  tooltip?: string;
 }
 /** The plan's two rolling usage windows, as the card reads them. */
 interface RateLimitStatus {
@@ -1166,11 +1353,7 @@ interface StatusDocument {
   /** Provenance of the model list. */
   catalogSource?: 'live' | 'fallback';
   catalogError?: string;
-  models?: {
-    id: string;
-    name: string;
-    contextWindow: number;
-  }[];
+  models?: ModelStatus[];
   /** Whether a catalog refresh is in flight. */
   refreshing?: boolean;
   /** The account's credit balance, when it could be read. */
@@ -1187,6 +1370,8 @@ interface StatusDocument {
   usageProfile?: UsageProfileStatus;
   /** The plan the account subscribes to, when there is one. */
   plan?: PlanStatus;
+  /** The limited-time activity the account can take part in, when there is one. */
+  activity?: ActivityStatus;
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus;
   /** Whether the balance is drawn beside the composer. */
@@ -1217,11 +1402,7 @@ interface StatusDeps {
   region: string;
   catalogSource: 'live' | 'fallback';
   catalogError?: string;
-  models: {
-    id: string;
-    name: string;
-    contextWindow: number;
-  }[];
+  models: ModelStatus[];
   refreshing: boolean;
   /** The account's credit balance, when the account API could be reached. */
   credits?: CreditStatus;
@@ -1237,6 +1418,8 @@ interface StatusDeps {
   usageProfile?: UsageProfileStatus;
   /** The plan the account subscribes to, when there is one. */
   plan?: PlanStatus;
+  /** The limited-time activity the account can take part in, when there is one. */
+  activity?: ActivityStatus;
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus;
   /** Whether the balance is drawn beside the composer. */

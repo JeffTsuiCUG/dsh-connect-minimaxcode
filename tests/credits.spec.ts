@@ -14,9 +14,12 @@ import {
   expiresInMs,
   fetchCreditLots,
   needsRefresh,
+  parseActivityNotice,
   parseCreditLots,
   parseCreditSummary,
+  parseModelAccess,
   parseOAuthDocument,
+  parsePlanSummary,
   readOAuthCredential,
   summarizeExpiry,
   type OAuthCredential,
@@ -252,6 +255,124 @@ describe('MinimaxCredits', () => {
     await credits.refresh(CREDENTIAL, 'cn', broken, 2000)
     expect(credits.snapshot?.summary.total).toBe(100)
     expect(credits.error).toContain('401')
+  })
+})
+
+/**
+ * The membership answer as the upstream published it on 2026-12-03.
+ *
+ * The same document that carries the balance now also carries the plan's
+ * details, a per-model access state, and the activity the account can take
+ * part in.
+ */
+const MEMBERSHIP_2026_12_03 = {
+  base_resp: { status_code: 0, status_msg: 'success' },
+  plan_type: 3,
+  plan_name: '',
+  next_plan_name: '',
+  will_renewal: false,
+  expires_at: 1797004800000,
+  total_remains_credit: 0,
+  pending_credit: 0,
+  purchase_source: 0,
+  can_upgrade: false,
+  is_pro_builder: false,
+  daily_login_gift_credit_remaining: 0,
+  is_migrated_to_op: true,
+  op_group_id: '2086044123063652945',
+  has_token_plan: true,
+  token_plan_tier: 'Go',
+  token_plan_expires_at: 1797004800000,
+  opcredit_balance: 0,
+  tp_remains: 14291634493.7,
+  token_plan_combo_id: '320001',
+  upgrade_action: 'Month',
+  op_credit_summary: {
+    total_remaining_amount: '3200.227',
+    purchased_remaining_amount: '0',
+    free_remaining_amount: '3200.227',
+  },
+  subscription_type: 'mplan',
+  model_display: {
+    'minimax/MiniMax-M3': { access_state: 'available' },
+    'minimax/MiniMax-M3.1-Flash': { access_state: 'available' },
+    'minimax/MiniMax-M4': {
+      access_state: 'available',
+      mobile_upgrade_subtitle: '订阅或购买积分后可用',
+    },
+  },
+  managed_model_group_display: {
+    activity_subtitle: '闲时 0.5× 消耗',
+    tooltip: '限时活动：每日 23:00 至次日 09:00，语言模型额度消耗减半。',
+  },
+}
+
+describe('the account fields the upstream added on 2026-12-03', () => {
+  it('reads the per-model access states', () => {
+    const access = parseModelAccess(MEMBERSHIP_2026_12_03)
+    expect(access).toHaveLength(3)
+    expect(access.find(entry => entry.modelId === 'MiniMax-M4')).toEqual({
+      modelId: 'MiniMax-M4',
+      accessState: 'available',
+      subtitle: '订阅或购买积分后可用',
+    })
+    expect(access.find(entry => entry.modelId === 'MiniMax-M3')!.subtitle).toBeUndefined()
+  })
+
+  it('carries the upstream’s own access state through unchanged', () => {
+    // The plugin does not invent a vocabulary for the state: upstream may add
+    // another one at any time.
+    const access = parseModelAccess({
+      model_display: { 'minimax/MiniMax-M4': { access_state: 'needs_plan' } },
+    })
+    expect(access[0]!.accessState).toBe('needs_plan')
+  })
+
+  it('reads the activity notice', () => {
+    expect(parseActivityNotice(MEMBERSHIP_2026_12_03)).toEqual({
+      subtitle: '闲时 0.5× 消耗',
+      tooltip: '限时活动：每日 23:00 至次日 09:00，语言模型额度消耗减半。',
+    })
+  })
+
+  it('reports no activity when upstream publishes none', () => {
+    expect(parseActivityNotice({})).toBeUndefined()
+    expect(parseActivityNotice({ managed_model_group_display: {} })).toBeUndefined()
+    expect(parseActivityNotice({ managed_model_group_display: { tooltip: 'x' } })).toBeUndefined()
+  })
+
+  it('reads the plan details upstream now publishes', () => {
+    const plan = parsePlanSummary(MEMBERSHIP_2026_12_03)!
+    expect(plan.tier).toBe('Go')
+    expect(plan.active).toBe(true)
+    expect(plan.planType).toBe(3)
+    expect(plan.willRenewal).toBe(false)
+    expect(plan.canUpgrade).toBe(false)
+    expect(plan.upgradeAction).toBe('Month')
+    expect(plan.isProBuilder).toBe(false)
+    expect(plan.migratedToOp).toBe(true)
+    expect(plan.opGroupId).toBe('2086044123063652945')
+    expect(plan.comboId).toBe('320001')
+    expect(plan.pendingCredit).toBe(0)
+    expect(plan.dailyGiftCredit).toBe(0)
+  })
+
+  it('leaves the plan details out when upstream publishes none', () => {
+    const plan = parsePlanSummary({ has_token_plan: true, token_plan_tier: 'Go' })!
+    expect(plan.planType).toBeUndefined()
+    expect(plan.willRenewal).toBeUndefined()
+    expect(plan.comboId).toBeUndefined()
+  })
+
+  it('collects the access states and the notice while it reads the balance', async () => {
+    // They come from the same answer, so the account is not asked twice.
+    const credits = new MinimaxCredits()
+    const fetchImpl = (async () => new Response(JSON.stringify(MEMBERSHIP_2026_12_03)) as unknown as Response) as unknown as typeof fetch
+    await credits.refresh(CREDENTIAL, 'cn', fetchImpl, 1000)
+    expect(credits.snapshot?.summary.total).toBe(3200.227)
+    expect(credits.modelAccess).toHaveLength(3)
+    expect(credits.activity?.subtitle).toBe('闲时 0.5× 消耗')
+    expect(credits.plan?.tier).toBe('Go')
   })
 })
 

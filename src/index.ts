@@ -37,7 +37,7 @@ import {
   normalizeImageArea,
 } from './image-model.ts'
 import { cooldownFor } from './failure.ts'
-import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type CreditStatus, type DiagnosticsStatus, type PlanStatus, type RateLimitStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
+import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type RateLimitStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
 import {
   GenerationError,
   IMAGE_AREAS,
@@ -225,7 +225,14 @@ function pickRegion(preferred: string | undefined): MinimaxRegion {
   return 'cn'
 }
 
-/** How often the card may pull a fresh catalog. */
+/**
+ * How often the card may pull a fresh catalog.
+ *
+ * Upstream publishes a TTL beside the catalog answer — 300 seconds as of
+ * 2026-12-03 — and the plugin keeps the list for as long as upstream says it
+ * may. This value is the floor used when upstream states none, so a catalog
+ * that carries no TTL is still not read on every poll.
+ */
 const CATALOG_TTL_MS = 5 * 60 * 1000
 
 /** How often a catalog that is not live may be read again. */
@@ -436,8 +443,12 @@ function apply(ctx: Context) {
     const now = Date.now()
     if (refreshing) return
     // A live list is trusted for the TTL: the upstream rarely changes it, and
-    // re-reading it costs a request each time.
-    if (catalog.source === 'live' && now - lastCatalogAtMs < CATALOG_TTL_MS) return
+    // re-reading it costs a request each time. The TTL is the one upstream
+    // publishes beside the answer; the plugin's own value is only a floor.
+    const ttlMs = catalog.ttlSeconds === undefined
+      ? CATALOG_TTL_MS
+      : Math.max(CATALOG_TTL_MS, catalog.ttlSeconds * 1000)
+    if (catalog.source === 'live' && now - lastCatalogAtMs < ttlMs) return
     // A list that is not live may be re-read, but not on every poll: a
     // broken upstream would otherwise be asked over and over. The interval is
     // shorter than the TTL because the whole point is to recover while the
@@ -706,7 +717,63 @@ function apply(ctx: Context) {
   const buildPlanStatus = (): PlanStatus | undefined => {
     const held = credits.plan
     if (held === undefined) return undefined
-    return { active: held.active, tier: held.tier, expiresAtMs: held.expiresAtMs }
+    return {
+      active: held.active,
+      tier: held.tier,
+      expiresAtMs: held.expiresAtMs,
+      ...held.planType === undefined ? {} : { planType: held.planType },
+      ...held.willRenewal === undefined ? {} : { willRenewal: held.willRenewal },
+      ...held.canUpgrade === undefined ? {} : { canUpgrade: held.canUpgrade },
+      ...held.nextPlanName === undefined ? {} : { nextPlanName: held.nextPlanName },
+      ...held.upgradeAction === undefined ? {} : { upgradeAction: held.upgradeAction },
+      ...held.isProBuilder === undefined ? {} : { isProBuilder: held.isProBuilder },
+      ...held.migratedToOp === undefined ? {} : { migratedToOp: held.migratedToOp },
+      ...held.comboId === undefined ? {} : { comboId: held.comboId },
+      ...held.pendingCredit === undefined ? {} : { pendingCredit: held.pendingCredit },
+      ...held.dailyGiftCredit === undefined ? {} : { dailyGiftCredit: held.dailyGiftCredit },
+    }
+  }
+
+  /**
+   * The limited-time activity the account can take part in, as the card reads it.
+   *
+   * It comes from the same membership answer as the balance and the plan, so
+   * it is free, and it is worth showing because it changes what a request
+   * costs while it runs.
+   */
+  const buildActivityStatus = (): ActivityStatus | undefined => {
+    const notice = credits.activity
+    if (notice === undefined) return undefined
+    return {
+      subtitle: notice.subtitle,
+      ...notice.tooltip === undefined ? {} : { tooltip: notice.tooltip },
+    }
+  }
+
+  /**
+   * The model list, as the card reads it.
+   *
+   * The upstream catalog says more about each model than its name and its
+   * window: which one it recommends, which reasoning levels it serves, and how
+   * many attachments it takes. The account's own answer says which of them
+   * this account may use.
+   */
+  const buildModelStatus = (): ModelStatus[] => {
+    const access = new Map(credits.modelAccess.map(entry => [entry.modelId, entry]))
+    return catalog.current().map((model) => {
+      const state = access.get(model.id)
+      return {
+        id: model.id,
+        name: model.name,
+        contextWindow: model.contextWindow,
+        ...model.recommended === true ? { recommended: true } : {},
+        ...model.effortLevels === undefined ? {} : { effortLevels: [...model.effortLevels] },
+        ...model.capabilities?.maxAttachmentsCount === undefined
+          ? {}
+          : { maxAttachments: model.capabilities.maxAttachmentsCount },
+        ...state === undefined ? {} : { accessState: state.accessState },
+      }
+    })
   }
 
   /** The plan's rolling usage windows as the card reads them. */
@@ -910,7 +977,7 @@ function apply(ctx: Context) {
       region,
       catalogSource: catalog.source,
       catalogError: catalog.error,
-      models: catalog.current().map(({ id, name: modelName, contextWindow }) => ({ id, name: modelName, contextWindow })),
+      models: buildModelStatus(),
       refreshing,
       credits: buildCreditStatus(),
       rateLimit: buildRateLimitStatus(),
@@ -919,6 +986,7 @@ function apply(ctx: Context) {
       login: buildLoginStatus(),
       usageProfile: buildUsageProfileStatus(),
       plan: buildPlanStatus(),
+      activity: buildActivityStatus(),
       capability,
       diagnostics: await buildDiagnostics(),
       showPill: pluginState.showPill ?? true,

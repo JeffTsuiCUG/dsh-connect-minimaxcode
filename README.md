@@ -40,15 +40,18 @@
 
 - **零配置**：自动读取 MiniMax Code 桌面 App 的登录态，不在 DSH 中存储任何明文 Token
 - **动态模型目录**：从上游接口实时拉取，模型增减无需更新插件
+- **跟随上游的模型顺序与推荐**：上游在目录里给出 `model_order` 与 `advisor_recommended`，插件按它排序并标出推荐项（当前是 `M4`）
+- **推理档位按上游声明来**：上游声明 `effort_options` 的模型，宿主里可选的档位就**只有**它声明的那几档；上游用 `adaptive` 思考形式的，插件就按 `adaptive` 发，并带上 `output_config.effort`
 - **积分余额可见**：在输入框工具行（模型选择器旁）的胶囊里显示 MiniMax Code 的剩余积分，以及本机累计消耗
 - **实时消耗统计**：每次请求的 token 用量取自上游响应本身，可按官方价目表折算等效金额
+- **限时活动可见**：上游发布的活动（如「闲时 0.5× 消耗」）显示在插件页上 —— 它直接决定此刻一次请求要花多少
 - **复用官方适配器**：上游为标准 Anthropic Messages 协议，直接复用 DSH 自带 provider，工具调用、推理块、上下文压缩均由 DSH 托管
 - **不用装桌面 App 也能用**：插件可以自己走 OAuth 设备码流登录，你在自己的浏览器里确认即可，插件从不接触密码
 - **每日签到**：MiniMax Code 每天送积分，客户端**不会自动领**；插件可以显示七天一签的进度，并代领当天的额度
 - **只读为主**：除「续期已过期的桌面 App 登录态」和「你自己发起的登录」外，不写入、不修改 MiniMax 的任何文件
 - **跟随所选模型**：余额显示在**输入框工具行（模型选择器旁）**，且**只在选中 MiniMax 模型时出现** —— 切到其他反代插件的模型就整体隐藏，不会拿着 MiniMax 的余额误导你
 - **插件页有自己的图标与中英文**：随包发布一张 48×48 的 SVG，插件页不再显示默认占位图；标题与简介按宿主语言给中英文两版，界面文案也跟着宿主语言走
-- **能看图**：模型目录里声明了 `image` 输入模态的模型（`M3`、`M3.1-Flash`）可以直接发图；图片由宿主的附件服务读成请求字节，插件只负责把持久化的附件引用接上去
+- **能看图**：模型目录里声明了 `image` 输入模态的模型（`M4`、`M3`、`M3.1-Flash`）可以直接发图；图片由宿主的附件服务读成请求字节，插件只负责把持久化的附件引用接上去
 
 ## 前置条件
 
@@ -196,7 +199,7 @@ MiniMax 的这些模型**强制要求先推理再输出**，思考无法关闭�
 4. 读取 `~/.minimax/auth/prod/<region>/mcode-public/auth.json` 的 OAuth 令牌，按需续期
 5. 调用 `POST /matrix/api/v1/commerce/get_membership_info` 获取积分余额，通过插件自己的状态接口 `/plugins/dsh-connect-minimaxcode/status` 交给界面胶囊
 
-### 与网关对接时的三个兼容处理
+### 与网关对接时的四个兼容处理
 
 这些是实测中必须处理的差异，也是本插件与"直接改个 URL 就能用"的主要差异所在：
 
@@ -205,6 +208,7 @@ MiniMax 的这些模型**强制要求先推理再输出**，思考无法关闭�
 | 1 | 网关只认 `Authorization: Bearer`，而 pi-ai 默认发 `x-api-key`，后者单独出现会返回 `401 token is required` | 在模型描述符上附带 `Authorization` 头（网关同时接受两个头） |
 | 2 | Anthropic SDK 会自己在 `baseUrl` 后追加 `/v1/messages`；若 `baseUrl` 已以 `/v1` 结尾，请求路径会变成 `/v1/v1/messages`，网关返回 `503 direct_route_not_configured` | `baseUrl` 收到版本段之前，由 SDK 补齐 |
 | 3 | 所有模型强制要求推理，而"关闭推理"会让 pi-ai 发出 `thinking: {type: "disabled"}`，网关返回 `400 ... requires adaptive thinking` | 将"关闭"级别标记为不支持，使该字段被省略（网关接受） |
+| 4 | 上游现在为声明了 `effort_options` 的模型列出 `adaptive` 思考形式，并按 `output_config.effort` 收档位；而 pi-ai 默认发的是预算形式 `thinking: {type: "enabled", budget_tokens}`，那条路**带不了档位** | 对这类模型置 `compat.forceAdaptiveThinking`，让 pi-ai 发 `thinking: {type: "adaptive"}` 并把档位放进 `output_config.effort`（网关接受，见 `docs/ACCOUNT-ENDPOINTS.md`） |
 
 插件**不**包含任何硬编码的 Token、账号或接口密钥。
 
@@ -442,6 +446,42 @@ OAuth 令牌有效期约 1 小时，由客户端自动续期。插件**只在自
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.9.0（2026-12-03）
+
+> 版本号是 **minor**：上游在本月更新了两次，插件因此**新增**了模型与推理档位等用户可见的能力，并**改变**了模型列表的排序与插件页上的一块内容。**无接口变化** —— `status` 的 `models` 与 `plan` 只**新增**字段，既有键的含义不变；新增的 `status.activity` 是一个独立的新键。
+
+#### 上游这次改了什么
+
+2026-12-03 实测（`agent.minimax.cn`，国内区）：
+
+- **模型目录从两个变成三个**，新增 **`MiniMax-M4`**。上游在目录里把它标为 `advisor_recommended`，并把 `model_order` 写成 `MiniMax-M4, MiniMax-M3.1-Flash, MiniMax-M3` —— **推荐项排第一**。
+- **每个模型多了一批字段**：`capabilities`（附件数、内联图片/视频大小、请求体大小）、`variants`（思考形式）、`effort_options` 与 `default_effort`（推理档位）、`context_window_options` 与 `context_window_option_hints`（可选窗口与提示）、`thinking_config.default_value`。
+- **目录答案自带 TTL**：`ttlSeconds: 300`，另有 `version: 1.0`。
+- **账户答案多了一批字段**：`model_display`（每个模型的访问状态）、`managed_model_group_display`（限时活动）、以及套餐的 `plan_type` / `will_renewal` / `can_upgrade` / `next_plan_name` / `upgrade_action` / `is_pro_builder` / `is_migrated_to_op` / `op_group_id` / `token_plan_combo_id` / `pending_credit` / `purchase_source` / `daily_login_gift_credit_remaining`。
+
+#### 新增
+
+- **`M4` 进目录了**：插件从上游实时拉目录，`M4` 因此自动出现，不必等插件发版。**兜底列表**也补上了它 —— 拉不到目录时，模型选择器仍然给得出 `M4`。
+- **模型按上游的顺序排**：此前插件用的是上游**键的顺序**（`M3`、`M3.1-Flash`、`M4`），而上游自己给的是 `M4` 优先。现在按 `model_order` 排，上游推荐的模型排在最前。
+- **推理档位可选了**：`M3.1-Flash` 与 `M4` 声明 `effort_options: [default, low, medium, high, xhigh, max]`，插件据此置 `compat.forceAdaptiveThinking`，让 pi-ai 发 **`thinking: {type: "adaptive"}`** 并把档位放进 **`output_config.effort`**（实测网关接受）。此前 pi-ai 发的是预算形式 `thinking: {type: "enabled", budget_tokens}`，**那条路带不了档位**。宿主里可选的档位也**只有上游声明的那几档** —— `minimal` 被隐藏，`xhigh`/`max` 按上游声明才出现。
+- **插件页显示限时活动**：上游发布 `managed_model_group_display`（本次实测为「闲时 0.5× 消耗」，每日 23:00 至次日 09:00 额度减半）后，插件把它显示出来 —— **它直接决定此刻一次请求要花多少**。此前文档写着「目录里没有任何促销形状的字段，所以插件不画活动徽章」；那个结论**对目录仍然成立**，但活动是出现在**账户答案**里的，所以徽章从那里取，而不是从目录里取。
+- **插件页显示模型清单**：每个模型列出上游新说的几件事 —— 推荐标记、思考档位、附件上限，以及**这个账户**能不能用（`model_display` 的 `access_state`，原样透传，不自造词表）。
+- **目录按上游给的 TTL 保鲜**：上游在答案里写明 300 秒，插件就用它决定多久再拉一次（插件自己的 5 分钟只当下限）。
+- **套餐详情更全了**：插件页上除了档位与到期日，还会显示上游说的续期、升级、迁移状态等。
+
+#### 修复
+
+- **`variants` 里列着「关掉思考」，不代表网关真的会接受**：实测 `M3.1-Flash` 与 `M4` 的 `variants` 都列了 `none-thinking`，但网关对这两个模型一律回 `400 ... requires adaptive thinking`。插件因此**继续以 `thinking_config.mode` 为准**（`switchable` 才允许关），没有改用 `variants` 判断 —— 改了就会让关思考的开关在两个模型上变成一颗定时炸弹。
+- **Windows 上一个与本次改动无关的既有测试失败**：`tests/image-model.spec.ts` 断言 Markdown 里出现的是**未转义**的路径，而实现按设计转义了 `~`、空格与括号。Windows 的临时目录名是 8.3 短名（`ADMINI~1`），其中含 `~`，所以只在 Windows 上失败。断言改为按同一套规则转义，与实现对齐。
+
+#### 刻意没做
+
+- **没有为 `M3` 发明档位**：上游没给 `M3` 声明 `effort_options`，插件就**不给它编** —— 它的思考形式与档位都保持原样。
+- **没有按 `variants` 放开「关掉思考」**：见上，`variants` 在这件事上不可信。
+- **没有把 `access_state` 翻成插件自己的说法**：上游的词原样透传。上游随时可能再加一个状态，插件自造的词表只会错。
+- **没有做价格显示**：目录里仍然没有任何价格字段（`docs/ACCOUNT-ENDPOINTS.md` 里的结论不变），插件不会说一次请求花了多少钱。
+- **没有动 `M3` 的上下文窗口**：`M3` 与 `M3.1-Flash` 的默认窗口是 512k、硬上限 1M，`M4` 的默认窗口是 400k、硬上限同样是 1M。插件对外仍按**上限**声明 —— 声明默认窗口会让超过 512k 的对话每轮都被误报成上下文溢出。
 
 ### 0.8.0（2026-11-25）
 

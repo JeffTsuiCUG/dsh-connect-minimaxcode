@@ -160,7 +160,43 @@ interface StatusDocument {
     active: boolean
     tier?: string
     expiresAtMs?: number
+    planType?: number
+    willRenewal?: boolean
+    canUpgrade?: boolean
+    nextPlanName?: string
+    upgradeAction?: string
+    isProBuilder?: boolean
+    migratedToOp?: boolean
+    comboId?: string
+    pendingCredit?: number
+    dailyGiftCredit?: number
   }
+  /**
+   * The limited-time activity the account can take part in.
+   *
+   * Upstream publishes it beside the plan; it is worth showing because it
+   * changes what a request costs while it runs.
+   */
+  activity?: {
+    subtitle: string
+    tooltip?: string
+  }
+  /**
+   * The models on offer, as the upstream catalog describes them.
+   *
+   * The upstream says more about each model than its name: which one it
+   * recommends, which reasoning levels it serves, how many attachments it
+   * takes, and whether this account may use it.
+   */
+  models?: {
+    id: string
+    name: string
+    contextWindow: number
+    recommended?: boolean
+    effortLevels?: string[]
+    maxAttachments?: number
+    accessState?: string
+  }[]
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
@@ -358,6 +394,11 @@ interface GenerationFailure {
     failureUpstreamDetail: '上游原文',
     planGeneric: 'M Plan 订阅',
     planExpires: '{date} 到期',
+    activityTitle: '限时活动',
+    modelsTitle: '可用模型',
+    modelRecommended: '推荐',
+    modelEfforts: '思考档位 {levels}',
+    modelAttachments: '最多 {count} 个附件',
     generateTitle: '生成',
     generateImage: '图片',
     generateVideo: '视频',
@@ -469,6 +510,11 @@ interface GenerationFailure {
     planGeneric: 'M Plan subscription',
 
     planExpires: 'until {date}',
+    activityTitle: 'Limited-time activity',
+    modelsTitle: 'Available models',
+    modelRecommended: 'Recommended',
+    modelEfforts: 'effort {levels}',
+    modelAttachments: 'up to {count} attachments',
     generateTitle: 'Generate',
     generateImage: 'Image',
     generateVideo: 'Video',
@@ -885,6 +931,61 @@ interface GenerationFailure {
         return h('div', { style: planHeadStyle, 'data-minimax-plan': true },
           h('span', null, tier),
           h('span', { style: planExpiryStyle }, expiry ?? ''),
+        )
+      }
+
+      /**
+       * The limited-time activity the account can take part in.
+       *
+       * Upstream publishes it beside the plan, and it is worth a line of its
+       * own because it changes what a request costs *right now*: the same
+       * conversation costs half during the hours the notice names. The
+       * upstream's own words are shown, because the hours they name are the
+       * upstream's, not the plugin's.
+       */
+      function activityBlock(t: (key: string, params?: Record<string, unknown>) => string, activity?: StatusDocument['activity']): unknown {
+        if (activity === undefined) return null
+        return h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-activity': true },
+          h('div', { style: boxTitleStyle }, t('activityTitle')),
+          h('div', { style: rowStyle },
+            h('span', null, activity.subtitle)),
+          activity.tooltip === undefined
+            ? null
+            : h('div', { style: mutedStyle }, activity.tooltip),
+        )
+      }
+
+      /**
+       * The models on offer, as the upstream catalog describes them.
+       *
+       * The list is the upstream's own, in the upstream's own order, and each
+       * line carries what upstream now says about that model: the reasoning
+       * levels it serves, how many attachments it takes, and whether this
+       * account may use it. The recommended model is marked as such, because
+       * upstream marks it.
+       */
+      function modelsBlock(t: (key: string, params?: Record<string, unknown>) => string, models?: StatusDocument['models']): unknown {
+        if (models === undefined || models.length === 0) return null
+        return h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-models': true },
+          h('div', { style: boxTitleStyle }, t('modelsTitle')),
+          ...models.map(model => h('div', { key: model.id, style: rowStyle, 'data-minimax-model': true },
+            h('span', null,
+              model.name,
+              model.recommended === true
+                ? h('span', { style: badgeStyle, 'data-minimax-model-recommended': true }, t('modelRecommended'))
+                : null),
+            h('span', { style: mutedStyle },
+              [
+                model.contextWindow >= 1000 ? `${Math.round(model.contextWindow / 1000)}K` : `${model.contextWindow}`,
+                model.effortLevels === undefined || model.effortLevels.length === 0
+                  ? undefined
+                  : t('modelEfforts', { levels: model.effortLevels.join('/') }),
+                model.maxAttachments === undefined
+                  ? undefined
+                  : t('modelAttachments', { count: model.maxAttachments }),
+                model.accessState === undefined ? undefined : model.accessState,
+              ].filter(part => part !== undefined).join(' · ')),
+          )),
         )
       }
 
@@ -1831,6 +1932,11 @@ interface GenerationFailure {
                 ...(windows.length > 0
                   ? windows
                   : [rateLimitFallback(t, status?.rateLimit)])),
+              // The activity, above the rest of the grid: it says what a
+              // request costs right now, which is the first thing worth
+              // knowing before sending one.
+              activityBlock(t, status?.activity),
+              modelsBlock(t, status?.models),
               signinBlock(t, signin, refresh),
               h('div', { style: boxStyle },
                 h('div', { style: boxTitleStyle }, t('lots')),
@@ -1953,6 +2059,17 @@ interface GenerationFailure {
       const boxTitleStyle = { fontWeight: 600, fontSize: '12px', opacity: 0.85 }
       const detailFlowStyle = { display: 'flex', flexDirection: 'column' as const, gap: '6px' }
       const warnStyle = { color: 'var(--dsh-warning, #b45309)' }
+      // A small marker beside a model name: the upstream recommends it.
+      const badgeStyle = {
+        marginLeft: '6px',
+        padding: '0 6px',
+        borderRadius: '999px',
+        fontSize: '11px',
+        fontWeight: 600,
+        color: 'var(--dsh-success, #15803d)',
+        border: '1px solid currentColor',
+        opacity: 0.9,
+      }
       const cardStyle = {
         display: 'flex',
         flexDirection: 'column' as const,

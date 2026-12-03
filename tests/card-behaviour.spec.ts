@@ -228,8 +228,45 @@ describe('what the card draws', () => {
     expect(textOf(rendered)).toContain('sessionId=present')
   })
 
-  it('draws the display switch, and pressing it calls the action once', async () => {
-    const loaded = loadClient({ status: STATUS, action: { ok: true, showPill: false } })
+  it('draws the activity notice and the models the upstream describes', async () => {
+    const loaded = loadClient({
+      status: {
+        ...STATUS,
+        // The upstream's own words: the hours it names are the upstream's.
+        activity: {
+          subtitle: '闲时 0.5× 消耗',
+          tooltip: '限时活动：每日 23:00 至次日 09:00，语言模型额度消耗减半。',
+        },
+        models: [
+          {
+            id: 'MiniMax-M4',
+            name: 'M4',
+            contextWindow: 1000000,
+            recommended: true,
+            effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+            maxAttachments: 4,
+            accessState: 'available',
+          },
+          { id: 'MiniMax-M3', name: 'M3', contextWindow: 1000000, maxAttachments: 9 },
+        ],
+      },
+    })
+    const harness = reactHarness()
+    loaded.registrations[0]!.factory(() => harness.react).apply(host(loaded))
+    const rendered = await settled(harness, pageOf(loaded).component, { t: (key: string) => key })
+    const text = textOf(rendered)
+    expect(all(rendered).some(entry => entry.props['data-minimax-activity'] !== undefined)).toBe(true)
+    expect(text).toContain('闲时 0.5× 消耗')
+    expect(text).toContain('语言模型额度消耗减半')
+    // The models, in the upstream's order, with the recommended one marked.
+    expect(all(rendered).some(entry => entry.props['data-minimax-models'] !== undefined)).toBe(true)
+    expect(all(rendered).some(entry => entry.props['data-minimax-model-recommended'] !== undefined)).toBe(true)
+    expect(text).toContain('M4')
+    expect(text).toContain('M3')
+    expect(text).toContain('available')
+  })
+
+  it('draws the display switch, and pressing it calls the action once', async () => {    const loaded = loadClient({ status: STATUS, action: { ok: true, showPill: false } })
     const harness = reactHarness()
     loaded.registrations[0]!.factory(() => harness.react).apply(host(loaded))
     const rendered = await settled(harness, pageOf(loaded).component, { t: (key: string) => key })

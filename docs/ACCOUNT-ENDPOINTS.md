@@ -2,7 +2,8 @@
 
 The upstream surfaces this plugin reads about the account, as measured on
 **2026-11-12** (and re-measured on **2026-11-15** against a subscribed
-account) in the **China** region.
+account) in the **China** region, and **re-measured on 2026-12-03** after the
+upstream's second update of that month.
 
 ## The membership answer
 
@@ -33,6 +34,51 @@ them only when the summary is absent altogether.
 **A plan's tier is the upstream's own value.** `token_plan_tier` said `Go`
 for the account measured here; another plan would say its own name. Only an
 answer without that field falls back to a generic label.
+
+### What the 2026-12-03 answer added
+
+The same answer now says considerably more about the plan and the models:
+
+| Field | Meaning |
+| --- | --- |
+| `plan_type` | the upstream's numeric kind of plan |
+| `will_renewal` | whether the plan renews by itself |
+| `can_upgrade` | whether the account may move to another plan |
+| `next_plan_name`, `upgrade_action` | what an upgrade would be |
+| `is_pro_builder` | whether the account is a pro builder |
+| `is_migrated_to_op` | whether the account moved onto the credit pool |
+| `op_group_id`, `token_plan_combo_id` | the upstream's own identifiers |
+| `pending_credit` | credits granted but not yet usable |
+| `purchase_source` | where the plan was bought |
+| `daily_login_gift_credit_remaining` | the daily login gift left to claim |
+| `model_display` | the access state of each model |
+| `managed_model_group_display` | the limited-time activity the account is in |
+
+`model_display` is keyed `<provider>/<model id>`, e.g.
+
+```json
+{
+  "minimax/MiniMax-M3":       { "access_state": "available" },
+  "minimax/MiniMax-M3.1-Flash": { "access_state": "available" },
+  "minimax/MiniMax-M4":       { "access_state": "available",
+                                "mobile_upgrade_subtitle": "订阅或购买积分后可用" }
+}
+```
+
+The state is the upstream's own word, and the plugin carries it through
+unchanged rather than inventing a vocabulary for it: a state the plugin
+guessed at would be wrong the moment upstream adds another one.
+
+`managed_model_group_display` carries the activity, e.g.
+
+```json
+{ "activity_subtitle": "闲时 0.5× 消耗",
+  "tooltip": "限时活动：每日 23:00 至次日 09:00，语言模型额度消耗减半。" }
+```
+
+It is worth showing because it changes what a request costs while it runs.
+Note that this is a **membership** field, not a catalog one — see below.
+
 
 ## The plan's limit windows
 
@@ -92,10 +138,13 @@ The answer carries `total_days`, `total_token_consumed`, `usage_ranking_percent`
 
 ## What the catalog does not carry
 
-**No promotion-shaped fields.** A search of the whole catalog answer for
-`modelPromotions`, `promotions`, `activities`, `discount` and `free_trial`
-found nothing. The plugin therefore draws no activity badge: a badge would
-have to be invented, and an invented badge is worse than no badge.
+**No promotion-shaped fields in the catalog.** A search of the whole catalog
+answer for `modelPromotions`, `promotions`, `activities`, `discount` and
+`free_trial` found nothing — and still finds nothing. The activity the
+upstream publishes lives in the *membership* answer instead
+(`managed_model_group_display`, see above), and the plugin draws its badge
+from there. A badge drawn from the catalog would have to be invented, and an
+invented badge is worse than no badge.
 
 **No price fields.** The model catalog carries the models and their limits,
 but nothing about what a request costs, so the plugin cannot say what a
@@ -111,8 +160,93 @@ Authorization: Bearer <the desktop app's OAuth token>
 The answer carries `providers[].config.models`, each with `name`,
 `attachment`, `reasoning`, `limit.context`, `limit.output` and `modalities`.
 
-At the time of measurement the catalog carried **two** models,
-`MiniMax-M3` and `MiniMax-M3.1-Flash`, both with a 512,000-token context and
-a 128,000-token output limit. There was **no lighter model** in it — which
-is why the plugin does not divert the host's session-title requests
-elsewhere; see the changelog for that entry.
+On **2026-12-03** it carried **three** models — `MiniMax-M4`,
+`MiniMax-M3.1-Flash` and `MiniMax-M3` — with a 512,000-token default context
+and a 128,000-token output limit each.
+
+### What the 2026-12-03 catalog added
+
+The catalog now describes each model in considerably more detail.
+
+| Field | Meaning |
+| --- | --- |
+| `config.model_order` | the order upstream wants the models in |
+| `config.whitelist` | the models upstream serves |
+| `ttlSeconds` | how long the answer may be kept (300) |
+| `version` | the catalog's own version (`1.0`) |
+| `model.context_window_options` | every window the gateway accepts |
+| `model.context_window_option_hints` | a hint per window, e.g. `higher_usage` |
+| `model.thinking_config.mode` | `switchable` or `forced_on` |
+| `model.thinking_config.default_value` | whether reasoning is on by default |
+| `model.variants` | the thinking forms the desktop app offers |
+| `model.effort_options` | the reasoning effort levels the model serves |
+| `model.default_effort` | the effort used when the client names none |
+| `model.capabilities` | the attachment and body limits the model enforces |
+| `model.advisor_recommended` | whether upstream recommends the model |
+
+`config.model_order` read `MiniMax-M4, MiniMax-M3.1-Flash, MiniMax-M3` on that
+day — the recommended model first — while the models themselves were keyed in
+a different order. The plugin now follows upstream's order rather than the
+order the models happen to be keyed in.
+
+### The thinking forms
+
+`variants` lists the forms the desktop app offers, e.g.
+
+```json
+{ "none-thinking": { "thinking": { "type": "disabled" } },
+  "thinking":      { "thinking": { "type": "adaptive" } } }
+```
+
+**The list is not the authority on whether reasoning may be turned off.**
+`M3.1-Flash` and `M4` list `none-thinking` even though the gateway refuses
+it — measured on 2026-12-03:
+
+```
+thinking={"type":"disabled"} on MiniMax-M3         -> 200
+thinking={"type":"disabled"} on MiniMax-M3.1-Flash -> 400
+    invalid params, model "MiniMax-M3.1-Flash" requires adaptive thinking;
+    thinking.type="disabled" (including reasoning.effort=none) is not allowed (2013)
+thinking={"type":"disabled"} on MiniMax-M4         -> 400 (same wording)
+```
+
+`thinking_config.mode` is the field that states the rule — `switchable` for
+`M3`, `forced_on` for the other two — so that is what the plugin follows.
+
+The **adaptive** form is the one that matters for the effort levels, and it
+works on all three models:
+
+```
+thinking={"type":"adaptive"}                          -> 200
+thinking={"type":"adaptive","display":"summarized"}    -> 200
+thinking={"type":"adaptive"} + output_config={"effort":"high"} -> 200
+thinking={"type":"adaptive"} + output_config={"effort":"bogus"} -> 200
+```
+
+`output_config.effort` is where pi-ai carries a reasoning level when
+`compat.forceAdaptiveThinking` is set, and the gateway accepts the field
+even for a level it does not know. The levels themselves were measured to
+change how much the model thinks: the same question produced 34–52 reasoning
+tokens across `low`, `medium`, `high`, `xhigh` and `max`.
+
+`effort_options` reads `["default", "low", "medium", "high", "xhigh", "max"]`
+for `M3.1-Flash` and `M4`. `M3` declares no effort levels at all, and the
+plugin invents none for it.
+
+### The capability limits
+
+`capabilities` states what the model enforces:
+
+| Field | `M3` | `M3.1-Flash` / `M4` |
+| --- | --- | --- |
+| `max_attachments_count` | 9 | 4 |
+| `max_image_bytes_inline` | 10 MiB | 10 MiB |
+| `max_video_bytes_inline` | 50 MiB | 50 MiB |
+| `max_request_body_bytes` | 64 MiB | 64 MiB |
+| `support_files_api` | true | true |
+| `files_api_upload_endpoint` | `/v1/files/upload` | `/v1/files/upload` |
+
+These are the model's limits, and are separate from the plugin's own
+transport budget (20MiB of base64, a 2048px pixel budget, 1MiB per inline
+image). The smaller of the two is what a request may use.
+

@@ -169,6 +169,61 @@ export interface PlanStatus {
   tier?: string
   /** When the plan ends, in milliseconds since the epoch. */
   expiresAtMs?: number
+  /** The upstream's numeric kind of plan. */
+  planType?: number
+  /** Whether the plan renews by itself. */
+  willRenewal?: boolean
+  /** Whether the account may move to another plan. */
+  canUpgrade?: boolean
+  /** The plan the account would move to, when upstream names one. */
+  nextPlanName?: string
+  /** What an upgrade would be, in the upstream's own words. */
+  upgradeAction?: string
+  /** Whether the account is a pro builder. */
+  isProBuilder?: boolean
+  /** Whether the account has moved onto the credit pool. */
+  migratedToOp?: boolean
+  /** The upstream's identifier for the plan combination held. */
+  comboId?: string
+  /** Credits granted but not yet usable. */
+  pendingCredit?: number
+  /** The daily login gift the account has left to claim. */
+  dailyGiftCredit?: number
+}
+
+/**
+ * One model as the card reads it.
+ *
+ * The first three fields are what the picker has always shown. The rest are
+ * what the upstream catalog now says about each model: which one it
+ * recommends, which reasoning levels it serves, and how many attachments it
+ * takes.
+ */
+export interface ModelStatus {
+  id: string
+  name: string
+  contextWindow: number
+  /** Whether upstream marks this model as the one it recommends. */
+  recommended?: boolean
+  /** The reasoning effort levels upstream declares for this model. */
+  effortLevels?: string[]
+  /** How many attachments one request may carry. */
+  maxAttachments?: number
+  /** The upstream's own access state for this model, when it says. */
+  accessState?: string
+}
+
+/**
+ * A limited-time activity the account can take part in.
+ *
+ * Upstream publishes it beside the plan; it is worth showing because it
+ * changes what a request costs.
+ */
+export interface ActivityStatus {
+  /** The upstream's own headline. */
+  subtitle: string
+  /** The upstream's own explanation. */
+  tooltip?: string
 }
 
 /** The plan's two rolling usage windows, as the card reads them. */
@@ -254,7 +309,7 @@ export interface StatusDocument {
   /** Provenance of the model list. */
   catalogSource?: 'live' | 'fallback'
   catalogError?: string
-  models?: { id: string; name: string; contextWindow: number }[]
+  models?: ModelStatus[]
   /** Whether a catalog refresh is in flight. */
   refreshing?: boolean
   /** The account's credit balance, when it could be read. */
@@ -271,6 +326,8 @@ export interface StatusDocument {
   usageProfile?: UsageProfileStatus
   /** The plan the account subscribes to, when there is one. */
   plan?: PlanStatus
+  /** The limited-time activity the account can take part in, when there is one. */
+  activity?: ActivityStatus
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
@@ -299,7 +356,7 @@ export interface StatusDeps {
   region: string
   catalogSource: 'live' | 'fallback'
   catalogError?: string
-  models: { id: string; name: string; contextWindow: number }[]
+  models: ModelStatus[]
   refreshing: boolean
   /** The account's credit balance, when the account API could be reached. */
   credits?: CreditStatus
@@ -315,6 +372,8 @@ export interface StatusDeps {
   usageProfile?: UsageProfileStatus
   /** The plan the account subscribes to, when there is one. */
   plan?: PlanStatus
+  /** The limited-time activity the account can take part in, when there is one. */
+  activity?: ActivityStatus
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
@@ -364,6 +423,7 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.login === undefined ? {} : { login: deps.login },
     ...deps.usageProfile === undefined ? {} : { usageProfile: deps.usageProfile },
     ...deps.plan === undefined ? {} : { plan: deps.plan },
+    ...deps.activity === undefined ? {} : { activity: deps.activity },
     ...deps.diagnostics === undefined ? {} : { diagnostics: deps.diagnostics },
     ...deps.showPill === undefined ? {} : { showPill: deps.showPill },
     ...deps.imageDefaults === undefined ? {} : { imageDefaults: deps.imageDefaults },

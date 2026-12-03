@@ -340,6 +340,30 @@ export interface PlanSummary {
   expiresAtMs?: number
   /** Whether the upstream reports an active plan at all. */
   active: boolean
+  /** The upstream's numeric kind of plan. */
+  planType?: number
+  /** Whether the plan renews by itself. */
+  willRenewal?: boolean
+  /** Whether the account may move to another plan. */
+  canUpgrade?: boolean
+  /** The plan the account would move to, when upstream names one. */
+  nextPlanName?: string
+  /** What an upgrade would be, in the upstream's own words ("Month"). */
+  upgradeAction?: string
+  /** Whether the account is a pro builder. */
+  isProBuilder?: boolean
+  /** Whether the account has moved onto the credit pool. */
+  migratedToOp?: boolean
+  /** The upstream's identifier for the account's credit group. */
+  opGroupId?: string
+  /** The upstream's identifier for the plan combination held. */
+  comboId?: string
+  /** Credits granted but not yet usable. */
+  pendingCredit?: number
+  /** Where the plan was bought. */
+  purchaseSource?: number
+  /** The daily login gift the account has left to claim. */
+  dailyGiftCredit?: number
 }
 
 /**
@@ -368,6 +392,132 @@ export function parsePlanSummary(document: unknown): PlanSummary | undefined {
     tier,
     expiresAtMs,
     active: hasTokenPlan === true || tier !== undefined,
+    ...readPlanExtras(record),
+  }
+}
+
+/**
+ * The plan fields the upstream added, read as they are.
+ *
+ * Upstream publishes more about the plan than the tier and the end date: what
+ * kind of plan it is, whether it renews, what the next plan would be, whether
+ * the account may upgrade, and the identifiers the upstream's own pages use.
+ * None of it changes what the plugin does, so it is read as the upstream
+ * spells it and shown as it stands.
+ *
+ * @param record - The membership document.
+ * @returns The extra plan fields the document carries.
+ */
+function readPlanExtras(record: Record<string, unknown>): Partial<PlanSummary> {
+  const extras: Partial<PlanSummary> = {}
+  const planType = toNumber(record.plan_type)
+  if (planType !== undefined) extras.planType = planType
+  if (typeof record.will_renewal === 'boolean') extras.willRenewal = record.will_renewal
+  if (typeof record.can_upgrade === 'boolean') extras.canUpgrade = record.can_upgrade
+  if (typeof record.next_plan_name === 'string' && record.next_plan_name.length > 0) {
+    extras.nextPlanName = record.next_plan_name
+  }
+  if (typeof record.upgrade_action === 'string' && record.upgrade_action.length > 0) {
+    extras.upgradeAction = record.upgrade_action
+  }
+  if (typeof record.is_pro_builder === 'boolean') extras.isProBuilder = record.is_pro_builder
+  if (typeof record.is_migrated_to_op === 'boolean') extras.migratedToOp = record.is_migrated_to_op
+  if (typeof record.op_group_id === 'string' && record.op_group_id.length > 0) {
+    extras.opGroupId = record.op_group_id
+  }
+  if (typeof record.token_plan_combo_id === 'string' && record.token_plan_combo_id.length > 0) {
+    extras.comboId = record.token_plan_combo_id
+  }
+  const pending = toNumber(record.pending_credit)
+  if (pending !== undefined) extras.pendingCredit = pending
+  const source = toNumber(record.purchase_source)
+  if (source !== undefined) extras.purchaseSource = source
+  const gift = toNumber(record.daily_login_gift_credit_remaining)
+  if (gift !== undefined) extras.dailyGiftCredit = gift
+  return extras
+}
+
+/**
+ * What the account may use of one model.
+ *
+ * Upstream publishes a `model_display` map beside the plan, keyed
+ * `<provider>/<model id>`, e.g.
+ * `{"minimax/MiniMax-M4": {"access_state": "available"}}`.
+ *
+ * The state is the upstream's own word and is carried through unchanged: the
+ * plugin does not invent a vocabulary for it, because a state the plugin
+ * guessed at would be wrong the moment upstream adds another one.
+ */
+export interface ModelAccess {
+  /** The model id, without the provider prefix. */
+  modelId: string
+  /** Upstream's own access state, e.g. `available`. */
+  accessState: string
+  /** The upstream's own subtitle, when it sends one. */
+  subtitle?: string
+}
+
+/**
+ * Read the per-model access states out of a membership response.
+ *
+ * @param document - The membership document.
+ * @returns One entry per model the upstream names, or an empty list.
+ */
+export function parseModelAccess(document: unknown): ModelAccess[] {
+  if (typeof document !== 'object' || document === null) return []
+  const display = (document as Record<string, unknown>).model_display
+  if (typeof display !== 'object' || display === null) return []
+  const access: ModelAccess[] = []
+  for (const [key, value] of Object.entries(display as Record<string, unknown>)) {
+    if (typeof value !== 'object' || value === null) continue
+    const entry = value as Record<string, unknown>
+    const state = entry.access_state
+    if (typeof state !== 'string' || state.length === 0) continue
+    const modelId = key.includes('/') ? key.slice(key.indexOf('/') + 1) : key
+    access.push({
+      modelId,
+      accessState: state,
+      ...typeof entry.mobile_upgrade_subtitle === 'string' && entry.mobile_upgrade_subtitle.length > 0
+        ? { subtitle: entry.mobile_upgrade_subtitle }
+        : {},
+    })
+  }
+  return access
+}
+
+/**
+ * A limited-time activity the account can take part in.
+ *
+ * Upstream publishes this beside the plan as `managed_model_group_display`,
+ * e.g. `{"activity_subtitle": "闲时 0.5× 消耗",
+ * "tooltip": "限时活动：每日 23:00 至次日 09:00，语言模型额度消耗减半。"}`.
+ *
+ * It is worth showing because it changes what a request costs: the same
+ * conversation costs half during the hours the notice names.
+ */
+export interface ActivityNotice {
+  /** The upstream's own headline. */
+  subtitle: string
+  /** The upstream's own explanation. */
+  tooltip?: string
+}
+
+/**
+ * Read the activity notice out of a membership response.
+ *
+ * @param document - The membership document.
+ * @returns The notice, or `undefined` when upstream publishes none.
+ */
+export function parseActivityNotice(document: unknown): ActivityNotice | undefined {
+  if (typeof document !== 'object' || document === null) return undefined
+  const display = (document as Record<string, unknown>).managed_model_group_display
+  if (typeof display !== 'object' || display === null) return undefined
+  const entry = display as Record<string, unknown>
+  const subtitle = entry.activity_subtitle
+  if (typeof subtitle !== 'string' || subtitle.length === 0) return undefined
+  return {
+    subtitle,
+    ...typeof entry.tooltip === 'string' && entry.tooltip.length > 0 ? { tooltip: entry.tooltip } : {},
   }
 }
 
@@ -938,6 +1088,8 @@ export class MinimaxCredits {
   #usageProfile: UsageProfile | undefined
   #usageProfileError: string | undefined
   #apiKey: string | undefined
+  #modelAccess: ModelAccess[] = []
+  #activity: ActivityNotice | undefined
 
   /** The balance as last read. */
   get snapshot(): CreditSnapshot | undefined {
@@ -984,6 +1136,26 @@ export class MinimaxCredits {
     return this.#plan
   }
 
+  /**
+   * What the account may use of each model, as the last read found it.
+   *
+   * Upstream publishes this beside the plan, keyed `<provider>/<model id>`.
+   * The states are the upstream's own words.
+   */
+  get modelAccess(): readonly ModelAccess[] {
+    return this.#modelAccess
+  }
+
+  /**
+   * The limited-time activity the account can take part in, when there is one.
+   *
+   * Upstream publishes it beside the plan; it is worth showing because it
+   * changes what a request costs.
+   */
+  get activity(): ActivityNotice | undefined {
+    return this.#activity
+  }
+
   /** Why the plan has no windows, when the upstream said so plainly. */
   get rateLimitAbsence(): 'no-subscription' | undefined {
     return this.#rateLimitAbsence
@@ -1025,8 +1197,13 @@ export class MinimaxCredits {
     try {
       const document = await fetchMembershipDocument(credential, region, fetchImpl)
       // The same answer carries the plan, so it is read here rather than by
-      // asking the account a second time.
-      if (document !== undefined) this.#plan = parsePlanSummary(document)
+      // asking the account a second time. It carries the per-model access
+      // states and the activity notice as well, for the same reason.
+      if (document !== undefined) {
+        this.#plan = parsePlanSummary(document)
+        this.#modelAccess = parseModelAccess(document)
+        this.#activity = parseActivityNotice(document)
+      }
       const summary = document === undefined ? undefined : parseCreditSummary(document)
       if (summary === undefined) {
         this.#error = 'membership response carried no credit summary'

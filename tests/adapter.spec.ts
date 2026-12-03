@@ -74,7 +74,7 @@ function build(catalog: MinimaxCatalog, bearer: () => string | undefined = () =>
 }
 
 /** The profile the adapter resolves right now. */
-function profile(): { piProvider?: { getModels?: () => { id: string; headers?: Record<string, string> }[] }; configuredMaxTokens?: Map<string, number>; modelErrors?: Map<string, Error> } {
+function profile(): { piProvider?: { getModels?: () => { id: string; headers?: Record<string, string>; reasoning?: boolean; thinkingLevelMap?: Record<string, string | null>; compat?: { forceAdaptiveThinking?: boolean } }[] }; configuredMaxTokens?: Map<string, number>; modelErrors?: Map<string, Error> } {
   expect(lastProfiles, 'PiAiAdapter was never constructed').toBeDefined()
   return [...lastProfiles!().values()][0] as never
 }
@@ -87,6 +87,97 @@ function publishedIds(): string[] {
 function publishedModels(): { id: string; headers?: Record<string, string> }[] {
   return profile().piProvider?.getModels?.() ?? []
 }
+
+/** Descriptors with the fields the thinking form is carried on. */
+function publishedDescriptors(): {
+  id: string
+  reasoning?: boolean
+  thinkingLevelMap?: Record<string, string | null>
+  compat?: { forceAdaptiveThinking?: boolean }
+}[] {
+  return profile().piProvider?.getModels?.() ?? []
+}
+
+describe('the thinking form the adapter publishes', () => {
+  beforeEach(() => {
+    lastProfiles = undefined
+  })
+
+  it('keeps the budget form for a model upstream declares no effort levels for', () => {
+    // Upstream says nothing about effort for this model, so the plugin invents
+    // nothing: the request keeps the shape it had, and no level is offered.
+    build(fakeCatalog([model('M-A')]))
+    const descriptor = publishedDescriptors()[0]!
+    expect(descriptor.compat?.forceAdaptiveThinking).toBeUndefined()
+    // The map carries only the "reasoning cannot be turned off" marker; no
+    // effort level is named.
+    expect(Object.keys(descriptor.thinkingLevelMap ?? {})).toEqual(['off'])
+  })
+
+  it('asks for the adaptive form for a model upstream declares effort levels for', () => {
+    build(fakeCatalog([{
+      ...model('M-A'),
+      variants: { adaptive: true, noneThinking: true },
+      effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+    }]))
+    expect(publishedDescriptors()[0]!.compat?.forceAdaptiveThinking).toBe(true)
+  })
+
+  it('does not ask for the adaptive form when upstream lists no adaptive variant', () => {
+    build(fakeCatalog([{
+      ...model('M-A'),
+      variants: { adaptive: false, noneThinking: true },
+      effortLevels: ['default', 'high'],
+    }]))
+    expect(publishedDescriptors()[0]!.compat?.forceAdaptiveThinking).toBeUndefined()
+  })
+
+  it('offers exactly the effort levels upstream declares', () => {
+    build(fakeCatalog([{
+      ...model('M-A'),
+      reasoningOptional: false,
+      variants: { adaptive: true, noneThinking: true },
+      effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+    }]))
+    // `minimal` is a pi-ai level upstream does not serve, so it is hidden;
+    // `off` is hidden because this model's reasoning is mandatory.
+    expect(publishedDescriptors()[0]!.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: null,
+      low: 'low',
+      medium: 'medium',
+      high: 'high',
+      xhigh: 'xhigh',
+      max: 'max',
+    })
+  })
+
+  it('leaves the option to turn reasoning off on a model whose reasoning is optional', () => {
+    build(fakeCatalog([{
+      ...model('M-A'),
+      reasoningOptional: true,
+      variants: { adaptive: true, noneThinking: true },
+      effortLevels: ['default', 'high'],
+    }]))
+    const map = publishedDescriptors()[0]!.thinkingLevelMap!
+    // `off` is left unmentioned, which is how pi-ai is told the option exists.
+    expect('off' in map).toBe(false)
+    expect(map.minimal).toBeNull()
+    expect(map.low).toBeNull()
+    expect(map.high).toBe('high')
+    expect(map.xhigh).toBeNull()
+  })
+
+  it('hides the option to turn reasoning off on a model whose reasoning is mandatory', () => {
+    build(fakeCatalog([{
+      ...model('M-A'),
+      reasoningOptional: false,
+      variants: { adaptive: true, noneThinking: true },
+      effortLevels: ['default', 'high'],
+    }]))
+    expect(publishedDescriptors()[0]!.thinkingLevelMap!.off).toBeNull()
+  })
+})
 
 describe('adapter model publication', () => {
   beforeEach(() => {

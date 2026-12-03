@@ -12,6 +12,50 @@
 
 import { catalogUrl, type Credential, type MinimaxRegion } from './auth.ts'
 
+/**
+ * The capability limits upstream declares for one model.
+ *
+ * Upstream publishes these per model since the 2026-12-03 catalog refresh, and
+ * they are the numbers the gateway enforces: a request that carries more
+ * attachments, or a larger inline image, than the model declares is refused.
+ * The plugin's own image budget (20MiB, 2048px) is a *transport* limit; these
+ * are the model's, and the smaller of the two is what a request may use.
+ */
+export interface ModelCapabilities {
+  /** How many attachments one request may carry. */
+  maxAttachmentsCount?: number
+  /** The largest inline image, in bytes. */
+  maxImageBytesInline?: number
+  /** The largest inline video, in bytes. */
+  maxVideoBytesInline?: number
+  /** The largest request body, in bytes. */
+  maxRequestBodyBytes?: number
+  /** Whether the model accepts files uploaded through the files API. */
+  supportFilesApi?: boolean
+  /** Where a file is uploaded, when the files API is supported. */
+  filesApiUploadEndpoint?: string
+}
+
+/**
+ * The thinking request forms upstream declares for one model.
+ *
+ * The catalog lists the forms the desktop app itself offers, e.g.
+ * `{"none-thinking": {"thinking": {"type": "disabled"}},
+ *   "thinking": {"thinking": {"type": "adaptive"}}}`.
+ *
+ * The *adaptive* form is the one that matters here: it is what upstream now
+ * asks for, and it is the form that carries a reasoning effort. The presence of
+ * the disabled form is deliberately not treated as permission — the gateway
+ * refuses it for a model whose `thinking_config.mode` is `forced_on`, which
+ * upstream states separately and which the plugin honours.
+ */
+export interface ThinkingVariants {
+  /** Upstream accepts `thinking: {type: "adaptive"}`. */
+  adaptive: boolean
+  /** Upstream lists a form that turns reasoning off. */
+  noneThinking: boolean
+}
+
 /** One model as the upstream describes it. */
 export interface CatalogModel {
   id: string
@@ -26,6 +70,16 @@ export interface CatalogModel {
   inputModalities: string[]
   /** Whether the model accepts images at all. */
   attachment: boolean
+  /** The capability limits upstream declares for this model. */
+  capabilities?: ModelCapabilities
+  /** The thinking request forms upstream declares for this model. */
+  variants?: ThinkingVariants
+  /** Upstream's default reasoning effort, when it names one. */
+  defaultEffort?: string
+  /** Whether upstream marks this model as the one it recommends. */
+  recommended?: boolean
+  /** Upstream's hint for each context window it offers, e.g. `higher_usage`. */
+  contextWindowHints?: Record<string, string>
   /**
    * Whether reasoning can be turned off for this model.
    *
@@ -39,13 +93,12 @@ export interface CatalogModel {
   /**
    * The reasoning effort levels upstream declares (`effort_options`).
    *
-   * Recorded rather than acted on. pi-ai's own level mapping still dispatches
-   * the budget form (`thinking: {type: "enabled", budget_tokens}`) for these
-   * models, so naming the levels here changes no request; the names are kept
-   * so the information is not lost when it becomes usable. Reaching them on
-   * the wire would need pi-ai's `compat.forceAdaptiveThinking`, which switches
-   * the request to the adaptive form — a change of shape this plugin does not
-   * make on the strength of a catalog field alone.
+   * Upstream publishes these per model since the 2026-12-03 catalog refresh,
+   * e.g. `["default", "low", "medium", "high", "xhigh", "max"]`. They are
+   * acted on: the adapter turns them into pi-ai's level map, so the host
+   * offers exactly the levels the gateway declares and no others. The names
+   * are kept as upstream spells them, so a level the plugin does not know can
+   * still be recognised and passed through.
    */
   effortLevels?: string[]
 }
@@ -61,22 +114,48 @@ export const MINIMAXCODE_PROVIDER_ID = 'minimaxcode'
  * models the desktop app is known to ship.
  *
  * Deliberately small and conservative: a fallback entry overstates nothing we
- * could not confirm. Last verified against the live catalog on 2026-10-19,
- * when upstream retired `MiniMax-M2.7` and `MiniMax-M2.7-highspeed` and
- * promoted the model previously served anonymously (internally "space bunny")
- * as `MiniMax-M3.1-Flash`.
+ * could not confirm. Last verified against the live catalog on 2026-12-03,
+ * when upstream added `MiniMax-M4` — marked `advisor_recommended` — and kept
+ * `MiniMax-M3` and `MiniMax-M3.1-Flash` beside it.
  *
  * The window is 1,000,000 rather than the 512,000 the upstream `limit` block
  * reports: 512k is the billing tier boundary, and the gateway itself was
  * measured serving 946,206 tokens before refusing ~1,050,000 with
  * `invalid params, context window exceeds limit (2013)`.
  *
- * The reasoning modes are the upstream ones measured on 2026-11-10: `M3` is
- * `switchable` and accepts `thinking: {type: "disabled"}`, `M3.1-Flash` is
- * `forced_on` and refuses it. Encoding them here keeps the fallback honest
- * about what the gateway accepts even when no catalog could be fetched.
+ * The reasoning modes are the upstream ones measured on 2026-12-03: `M3` is
+ * `switchable` and accepts `thinking: {type: "disabled"}`, while `M3.1-Flash`
+ * and `M4` are `forced_on` and refuse it with
+ * `400 ... requires adaptive thinking`. Encoding them here keeps the fallback
+ * honest about what the gateway accepts even when no catalog could be fetched.
+ *
+ * `M4` declares a 400,000-token default window and the same 1,000,000 ceiling
+ * as the others, and its effort levels are the six upstream names.
  */
 export const FALLBACK_MODELS: readonly CatalogModel[] = [
+  {
+    id: 'MiniMax-M4',
+    name: 'M4',
+    contextWindow: 1000000,
+    maxOutputTokens: 128000,
+    toolCall: true,
+    reasoning: true,
+    inputModalities: ['text', 'image', 'video'],
+    attachment: true,
+    reasoningOptional: false,
+    recommended: true,
+    variants: { adaptive: true, noneThinking: false },
+    effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'default',
+    capabilities: {
+      maxAttachmentsCount: 4,
+      maxImageBytesInline: 10485760,
+      maxVideoBytesInline: 52428800,
+      maxRequestBodyBytes: 67108864,
+      supportFilesApi: true,
+      filesApiUploadEndpoint: '/v1/files/upload',
+    },
+  },
   {
     id: 'MiniMax-M3',
     name: 'M3',
@@ -87,6 +166,15 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
     inputModalities: ['text', 'image', 'video'],
     attachment: true,
     reasoningOptional: true,
+    variants: { adaptive: true, noneThinking: true },
+    capabilities: {
+      maxAttachmentsCount: 9,
+      maxImageBytesInline: 10485760,
+      maxVideoBytesInline: 52428800,
+      maxRequestBodyBytes: 67108864,
+      supportFilesApi: true,
+      filesApiUploadEndpoint: '/v1/files/upload',
+    },
   },
   {
     id: 'MiniMax-M3.1-Flash',
@@ -98,6 +186,17 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
     inputModalities: ['text', 'image', 'video'],
     attachment: true,
     reasoningOptional: false,
+    variants: { adaptive: true, noneThinking: true },
+    effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: 'default',
+    capabilities: {
+      maxAttachmentsCount: 4,
+      maxImageBytesInline: 10485760,
+      maxVideoBytesInline: 52428800,
+      maxRequestBodyBytes: 67108864,
+      supportFilesApi: true,
+      filesApiUploadEndpoint: '/v1/files/upload',
+    },
   },
 ]
 
@@ -111,12 +210,31 @@ export interface CatalogSnapshot {
   fetchedAtMs?: number
   /** Set when a live fetch failed and the fallback is being served. */
   error?: string
+  /**
+   * How long upstream says the answer may be kept, in seconds.
+   *
+   * Upstream publishes this beside the catalog (300 seconds as of
+   * 2026-12-03). The plugin serves the list for that long before asking
+   * again, rather than for a span of its own choosing.
+   */
+  ttlSeconds?: number
 }
 
 /** Whether two effort level lists name the same levels in the same order. */
 function sameEffortLevels(a: string[] | undefined, b: string[] | undefined): boolean {
   if (a === undefined || b === undefined) return a === b
   return a.length === b.length && a.every((value, index) => value === b[index])
+}
+
+/** Whether two capability blocks declare the same limits. */
+function sameCapabilities(a: ModelCapabilities | undefined, b: ModelCapabilities | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b
+  return a.maxAttachmentsCount === b.maxAttachmentsCount
+    && a.maxImageBytesInline === b.maxImageBytesInline
+    && a.maxVideoBytesInline === b.maxVideoBytesInline
+    && a.maxRequestBodyBytes === b.maxRequestBodyBytes
+    && a.supportFilesApi === b.supportFilesApi
+    && a.filesApiUploadEndpoint === b.filesApiUploadEndpoint
 }
 
 /** Model with the same id, from a newer snapshot. */
@@ -135,6 +253,13 @@ function sameCatalog(a: readonly CatalogModel[], b: readonly CatalogModel[]): bo
       // form, or starts declaring levels, publishes a different model.
       && model.reasoningOptional === other.reasoningOptional
       && sameEffortLevels(model.effortLevels, other.effortLevels)
+      // The declared thinking form changes the shape of every request, so a
+      // model that switches to the adaptive form is a different model.
+      && model.variants?.adaptive === other.variants?.adaptive
+      && model.variants?.noneThinking === other.variants?.noneThinking
+      && model.defaultEffort === other.defaultEffort
+      && model.recommended === other.recommended
+      && sameCapabilities(model.capabilities, other.capabilities)
     )
   })
 }
@@ -198,9 +323,9 @@ function readReasoningOptional(raw: Record<string, unknown>): boolean | undefine
 /**
  * Read upstream's `effort_options`.
  *
- * The levels are recorded as upstream names them; nothing maps them onto a
- * request yet, because pi-ai's level mapping dispatches the budget form for
- * these models and the effort levels would need the adaptive form to travel.
+ * The levels are recorded as upstream names them; the adapter turns them into
+ * pi-ai's level map, so a level the plugin does not know is still carried
+ * through rather than dropped.
  *
  * @param raw - The upstream model entry.
  * @returns The declared levels, or undefined when upstream declares none.
@@ -212,12 +337,107 @@ function readEffortLevels(raw: Record<string, unknown>): string[] | undefined {
   return names.length > 0 ? names : undefined
 }
 
+/**
+ * Read upstream's `capabilities` block.
+ *
+ * The limits are the gateway's own, measured against the live endpoint on
+ * 2026-12-03: `MiniMax-M3` accepts 9 attachments per request, `M3.1-Flash`
+ * and `M4` accept 4, an inline image may be 10MiB, an inline video 50MiB, and
+ * the whole request body 64MiB.
+ *
+ * @param raw - The upstream model entry.
+ * @returns The declared limits, or undefined when upstream declares none.
+ */
+function readCapabilities(raw: Record<string, unknown>): ModelCapabilities | undefined {
+  const block = raw.capabilities
+  if (typeof block !== 'object' || block === null) return undefined
+  const source = block as Record<string, unknown>
+  const capabilities: ModelCapabilities = {}
+  if (typeof source.max_attachments_count === 'number') {
+    capabilities.maxAttachmentsCount = source.max_attachments_count
+  }
+  if (typeof source.max_image_bytes_inline === 'number') {
+    capabilities.maxImageBytesInline = source.max_image_bytes_inline
+  }
+  if (typeof source.max_video_bytes_inline === 'number') {
+    capabilities.maxVideoBytesInline = source.max_video_bytes_inline
+  }
+  if (typeof source.max_request_body_bytes === 'number') {
+    capabilities.maxRequestBodyBytes = source.max_request_body_bytes
+  }
+  if (typeof source.support_files_api === 'boolean') {
+    capabilities.supportFilesApi = source.support_files_api
+  }
+  if (typeof source.files_api_upload_endpoint === 'string') {
+    capabilities.filesApiUploadEndpoint = source.files_api_upload_endpoint
+  }
+  return Object.keys(capabilities).length > 0 ? capabilities : undefined
+}
+
+/**
+ * Read upstream's `variants` block.
+ *
+ * The block lists the thinking forms the desktop app offers for the model,
+ * keyed by its own name: `none-thinking` carries
+ * `{"thinking": {"type": "disabled"}}` and `thinking` carries
+ * `{"thinking": {"type": "adaptive"}}`.
+ *
+ * Only the adaptive form is reported as usable. The disabled form is listed
+ * even for a model whose `thinking_config.mode` is `forced_on` — upstream
+ * offers the entry, but the gateway refuses it with
+ * `400 ... requires adaptive thinking` (measured on 2026-12-03), so the
+ * catalog's own list is not the authority on that and `thinking_config` is.
+ *
+ * @param raw - The upstream model entry.
+ * @returns The declared forms, or undefined when upstream declares none.
+ */
+function readThinkingVariants(raw: Record<string, unknown>): ThinkingVariants | undefined {
+  const block = raw.variants
+  if (typeof block !== 'object' || block === null) return undefined
+  const variants: ThinkingVariants = { adaptive: false, noneThinking: false }
+  for (const value of Object.values(block as Record<string, unknown>)) {
+    if (typeof value !== 'object' || value === null) continue
+    const thinking = (value as Record<string, unknown>).thinking
+    if (typeof thinking !== 'object' || thinking === null) continue
+    const type = (thinking as Record<string, unknown>).type
+    if (type === 'adaptive') variants.adaptive = true
+    if (type === 'disabled') variants.noneThinking = true
+  }
+  return variants.adaptive || variants.noneThinking ? variants : undefined
+}
+
+/**
+ * Read upstream's `context_window_option_hints`.
+ *
+ * Upstream annotates each window it offers — e.g. the 1,000,000-token window
+ * is hinted `higher_usage`, meaning a request that long costs more. The hints
+ * are keyed by the window size, so the plugin keeps them keyed the same way.
+ *
+ * @param raw - The upstream model entry.
+ * @returns The hints, or undefined when upstream declares none.
+ */
+function readContextWindowHints(raw: Record<string, unknown>): Record<string, string> | undefined {
+  const block = raw.context_window_option_hints
+  if (typeof block !== 'object' || block === null) return undefined
+  const hints: Record<string, string> = {}
+  for (const [size, hint] of Object.entries(block as Record<string, unknown>)) {
+    if (typeof hint === 'string') hints[size] = hint
+  }
+  return Object.keys(hints).length > 0 ? hints : undefined
+}
+
 /** Read the fields the upstream sends, tolerating their absence. */
 function readModel(id: string, raw: Record<string, unknown>): CatalogModel {
   const limit = (raw.limit ?? {}) as Record<string, unknown>
   const modalities = (raw.modalities ?? {}) as Record<string, unknown>
   const input = Array.isArray(modalities.input) ? modalities.input.filter((m): m is string => typeof m === 'string') : ['text']
   const contextWindow = readContextWindow(raw, limit)
+  const capabilities = readCapabilities(raw)
+  const variants = readThinkingVariants(raw)
+  const defaultEffort = typeof raw.default_effort === 'string' && raw.default_effort.length > 0
+    ? raw.default_effort
+    : undefined
+  const contextWindowHints = readContextWindowHints(raw)
   return {
     id,
     name: typeof raw.name === 'string' ? raw.name : id,
@@ -229,7 +449,43 @@ function readModel(id: string, raw: Record<string, unknown>): CatalogModel {
     attachment: raw.attachment === true || input.includes('image'),
     reasoningOptional: readReasoningOptional(raw),
     effortLevels: readEffortLevels(raw),
+    ...capabilities === undefined ? {} : { capabilities },
+    ...variants === undefined ? {} : { variants },
+    ...defaultEffort === undefined ? {} : { defaultEffort },
+    ...raw.advisor_recommended === true ? { recommended: true } : {},
+    ...contextWindowHints === undefined ? {} : { contextWindowHints },
   }
+}
+
+/**
+ * Order the models the way upstream asks for.
+ *
+ * Upstream publishes a `model_order` beside the models themselves — on
+ * 2026-12-03 it read `MiniMax-M4, MiniMax-M3.1-Flash, MiniMax-M3`, putting
+ * the model it recommends first. The order the models happen to be keyed in
+ * is not that order, and the picker shows them in the order it receives them,
+ * so upstream's own order is applied here.
+ *
+ * A model upstream orders but does not describe, or describes but does not
+ * order, keeps a sane place: ordered models first in upstream's order, then
+ * the rest in the order they were keyed.
+ *
+ * @param models - The models as upstream keyed them.
+ * @param order - Upstream's `model_order`, when it published one.
+ * @returns The models in upstream's order.
+ */
+function orderModels(models: CatalogModel[], order: string[] | undefined): CatalogModel[] {
+  if (order === undefined || order.length === 0) return models
+  const byId = new Map(models.map((model) => [model.id, model]))
+  const ordered: CatalogModel[] = []
+  for (const id of order) {
+    const model = byId.get(id)
+    if (model !== undefined) {
+      ordered.push(model)
+      byId.delete(id)
+    }
+  }
+  return [...ordered, ...byId.values()]
 }
 
 /**
@@ -240,7 +496,7 @@ function readModel(id: string, raw: Record<string, unknown>): CatalogModel {
  * this plugin's picker.
  *
  * @param document - Decoded response body.
- * @returns Models in upstream order, or an empty list when none qualify.
+ * @returns Models in upstream's order, or an empty list when none qualify.
  */
 export function parseCatalog(document: unknown): CatalogModel[] {
   if (typeof document !== 'object' || document === null) return []
@@ -254,12 +510,33 @@ export function parseCatalog(document: unknown): CatalogModel[] {
     const config = (provider.config ?? {}) as Record<string, unknown>
     const declared = config.models
     if (typeof declared !== 'object' || declared === null) continue
+    const order = Array.isArray(config.model_order)
+      ? config.model_order.filter((value): value is string => typeof value === 'string')
+      : undefined
+    const found: CatalogModel[] = []
     for (const [id, raw] of Object.entries(declared as Record<string, unknown>)) {
       if (!usable(id, raw as Record<string, unknown>)) continue
-      models.push(readModel(id, raw as Record<string, unknown>))
+      found.push(readModel(id, raw as Record<string, unknown>))
     }
+    models.push(...orderModels(found, order))
   }
   return models
+}
+
+/**
+ * Read the catalog document's own TTL.
+ *
+ * Upstream serves the catalog behind a short TTL — 300 seconds as of
+ * 2026-12-03 — and says so in the answer. The plugin keeps the list for that
+ * long before asking again, rather than for a span of its own choosing.
+ *
+ * @param document - Decoded response body.
+ * @returns The TTL in seconds, or undefined when upstream states none.
+ */
+export function parseCatalogTtlSeconds(document: unknown): number | undefined {
+  if (typeof document !== 'object' || document === null) return undefined
+  const ttl = (document as Record<string, unknown>).ttlSeconds
+  return typeof ttl === 'number' && Number.isFinite(ttl) && ttl > 0 ? ttl : undefined
 }
 
 /**
@@ -295,16 +572,35 @@ export class MinimaxCatalog {
   }
 
   /**
+   * How long upstream says the served list may be kept, in seconds.
+   *
+   * Absent when the list is the built-in fallback or when upstream stated no
+   * TTL; the caller then falls back to its own interval.
+   */
+  get ttlSeconds(): number | undefined {
+    return this.#snapshot.ttlSeconds
+  }
+
+  /**
    * Replace the served list, adopting upstream's own ordering.
    *
    * @returns Whether anything changed, so callers can skip a needless reload.
    */
-  set(models: readonly CatalogModel[], source: CatalogSource, fetchedAtMs?: number): boolean {
+  set(models: readonly CatalogModel[], source: CatalogSource, fetchedAtMs?: number, ttlSeconds?: number): boolean {
     if (source === this.#snapshot.source && sameCatalog(this.#snapshot.models, models)) {
-      if (source === 'live') this.#snapshot.fetchedAtMs = fetchedAtMs ?? this.#snapshot.fetchedAtMs
+      if (source === 'live') {
+        this.#snapshot.fetchedAtMs = fetchedAtMs ?? this.#snapshot.fetchedAtMs
+        this.#snapshot.ttlSeconds = ttlSeconds ?? this.#snapshot.ttlSeconds
+      }
       return false
     }
-    this.#snapshot = { models: [...models], source, fetchedAtMs, error: undefined }
+    this.#snapshot = {
+      models: [...models],
+      source,
+      fetchedAtMs,
+      error: undefined,
+      ...ttlSeconds === undefined ? {} : { ttlSeconds },
+    }
     return true
   }
 
@@ -334,9 +630,10 @@ export class MinimaxCatalog {
           headers: { authorization: `Bearer ${credential.token}` },
         })
         if (!response.ok) throw new Error(`HTTP ${response.status}`)
-        const models = parseCatalog(await response.json())
+        const document = await response.json()
+        const models = parseCatalog(document)
         if (models.length === 0) throw new Error('catalog contained no MiniMax models')
-        this.set(models, 'live', Date.now())
+        this.set(models, 'live', Date.now(), parseCatalogTtlSeconds(document))
       } catch (error) {
         // Keep serving whatever we had; only record why the refresh failed.
         //
