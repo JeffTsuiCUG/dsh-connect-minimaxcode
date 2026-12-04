@@ -13,16 +13,24 @@
  * carries `op_credit_summary` — the same three numbers the app's own settings
  * page renders ("remaining credits", free vs purchased).
  *
- * Nothing here performs a login. The plugin may refresh an *expired* token
- * with the refresh token the app already stored, and writes the rotated pair
- * back in the app's own format so the app keeps working; it never starts a
- * sign-in, never revokes, and never touches the app's accounts.
+ * Nothing here performs a login, a refresh, or any write. The desktop app owns
+ * the lifetime of its own grant: renewing it means the app refreshing it, which
+ * happens when the app runs. This module reads the stored credential and the
+ * app's own sign-in state beside it, and reports what it finds — it never
+ * starts a sign-in, never revokes, and never touches the app's accounts.
+ *
+ * Reading is not a lesser choice than refreshing, it is the only safe one. The
+ * authorization server rotates the refresh token, so a refresh that succeeds
+ * must be written back; and since the 3.1.23 app the credential is only
+ * believed when its `generation` matches the one in `auth-state.json`, so a
+ * pair written back from outside the app's own lock leaves the app reporting
+ * `error` and asking for a fresh sign-in. A plugin that cannot break the user's
+ * login is worth more than one that renews a token behind the app's back.
  *
  * @module dsh-connect-minimaxcode/credits
  */
 
-import { readFile, rename, writeFile } from 'node:fs/promises'
-import { homedir } from 'node:os'
+import { readFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { dataDir, type MinimaxRegion } from './auth.ts'
 
@@ -87,13 +95,12 @@ export const TOKEN_PLAN_REMAINS_PATH = '/v1/token_plan/remains'
  */
 export const REMAINS_PERCENT_PATH = '/backend/account/token_plan/remains_percent'
 
-/** OAuth token endpoint. */
-export const TOKEN_PATH = '/oauth2/token'
-
-/** How long before expiry a token counts as stale and worth refreshing. */
-export const TOKEN_REFRESH_MARGIN_MS = 2 * 60 * 1000
-
-/** The OAuth credential the account endpoints accept. */
+/**
+ * The OAuth credential the account endpoints accept.
+ *
+ * `loginEpoch` is the app's own marker for the sign-in this credential belongs
+ * to; it is read only to describe the record, never written back.
+ */
 export interface OAuthCredential {
   /** The `mmoat_` bearer token. */
   token: string
@@ -107,19 +114,58 @@ export interface OAuthCredential {
   scopes: string[]
   /** Audience the token was issued for. */
   audience: string
-  /** The app's login generation; preserved verbatim on write-back. */
+  /** The app's login generation; the app only trusts a credential that matches its own. */
   generation?: number
 }
 
-/** Why the account data may be unavailable. */
+/**
+ * Why the account data may be unavailable.
+ *
+ * `store-not-file` and `inconsistent` are the two states the 3.1.23 app's own
+ * state file makes visible: a credential the app keeps somewhere this plugin
+ * cannot read, and a credential file that no longer belongs to the app's
+ * current sign-in.
+ */
 export type OAuthState =
   | { state: 'signed-in'; credential: OAuthCredential }
   | { state: 'expired'; credential: OAuthCredential }
-  | { state: 'signed-out'; reason: 'app-missing' | 'not-signed-in' | 'unreadable' | 'malformed' }
+  | {
+      state: 'signed-out'
+      reason: 'app-missing' | 'not-signed-in' | 'unreadable' | 'malformed' | 'store-not-file' | 'inconsistent'
+    }
 
 /** Absolute path of the app's credential file for a region. */
 export function oauthAuthPath(region: MinimaxRegion, env: NodeJS.ProcessEnv = process.env): string {
   return join(dataDir(env), 'auth', 'prod', region, 'mcode-public', 'auth.json')
+}
+
+/** Absolute path of the app's own sign-in state file for a region. */
+export function oauthStatePath(region: MinimaxRegion, env: NodeJS.ProcessEnv = process.env): string {
+  return join(dataDir(env), 'auth', 'prod', region, 'mcode-public', 'auth-state.json')
+}
+
+/**
+ * What the app's `auth-state.json` says about the credential beside it.
+ *
+ * The app added the file in 3.1.23 and trusts a stored credential only when the
+ * two agree, so this is the app's own verdict on whether the credential file is
+ * the one in use.
+ */
+export interface DesktopAuthState {
+  /** The app's own status word, e.g. `authenticated`, `refreshing`, `anonymous`. */
+  status?: string
+  /** Where the app keeps the credential; `file` is the only kind it ships today. */
+  storeKind?: string
+  /** The login generation the app currently considers current. */
+  generation?: number
+  /** When the credential the state describes expires, in milliseconds. */
+  expiresAtMs?: number
+  /** The build environment the sign-in belongs to. */
+  buildEnv?: string
+  /** The region the sign-in belongs to. */
+  region?: string
+  /** The client the sign-in belongs to. */
+  clientId?: string
 }
 
 /** Milliseconds until the credential expires; negative once it has. */
@@ -127,19 +173,29 @@ export function expiresInMs(credential: OAuthCredential, now = Date.now()): numb
   return credential.expiresAtMs === undefined ? undefined : credential.expiresAtMs - now
 }
 
-/** Whether the credential is close enough to expiry to be worth refreshing. */
-export function needsRefresh(credential: OAuthCredential, now = Date.now()): boolean {
-  const remaining = expiresInMs(credential, now)
-  return remaining !== undefined && remaining <= TOKEN_REFRESH_MARGIN_MS
+/** Which record of a credential document to read, when the caller knows. */
+export interface OAuthRecordPreference {
+  /** The client the record must have been issued to. */
+  clientId?: string
+  /** The login generation the record must carry. */
+  generation?: number
 }
 
 /**
  * Parse the app's credential document.
  *
  * The record key is generated per install, so the record is found by value
- * rather than by a hard-coded name.
+ * rather than by a hard-coded name — and, where the caller knows more, by the
+ * client and generation it belongs to. A file can hold more than one record
+ * (an older sign-in beside a newer one), and reading the first one by position
+ * is how a working machine ends up reporting someone else's token.
+ *
+ * @param text - Raw file contents.
+ * @param now - Clock, injected so expiry is testable.
+ * @param preferred - Which record to prefer, when the caller knows.
+ * @returns The credential, or why there is none.
  */
-export function parseOAuthDocument(text: string, now = Date.now()): OAuthState {
+export function parseOAuthDocument(text: string, now = Date.now(), preferred?: OAuthRecordPreference): OAuthState {
   let parsed: Record<string, unknown>
   try {
     parsed = JSON.parse(text) as Record<string, unknown>
@@ -150,11 +206,10 @@ export function parseOAuthDocument(text: string, now = Date.now()): OAuthState {
   if (typeof records !== 'object' || records === null) {
     return { state: 'signed-out', reason: 'not-signed-in' }
   }
-  const record = Object.values(records as Record<string, unknown>)[0]
-  if (typeof record !== 'object' || record === null) {
+  const entry = pickRecord(records as Record<string, unknown>, preferred)
+  if (entry === undefined) {
     return { state: 'signed-out', reason: 'not-signed-in' }
   }
-  const entry = record as Record<string, unknown>
   const token = entry.accessToken
   if (typeof token !== 'string' || token.length === 0) {
     return { state: 'signed-out', reason: 'not-signed-in' }
@@ -175,6 +230,36 @@ export function parseOAuthDocument(text: string, now = Date.now()): OAuthState {
 }
 
 /**
+ * The record to read out of a credential document.
+ *
+ * A record that carries no access token cannot be used at all, so it is not a
+ * candidate. Among the rest, the one issued to this plugin's client wins, and
+ * the one whose generation matches the app's current sign-in wins over that;
+ * with nothing to choose between them, the first in the file's own order does.
+ */
+function pickRecord(
+  records: Record<string, unknown>,
+  preferred: OAuthRecordPreference | undefined,
+): Record<string, unknown> | undefined {
+  const clientId = preferred?.clientId ?? MINIMAX_OAUTH_CLIENT_ID
+  let best: Record<string, unknown> | undefined
+  let bestScore = -1
+  for (const value of Object.values(records)) {
+    if (typeof value !== 'object' || value === null) continue
+    const entry = value as Record<string, unknown>
+    if (typeof entry.accessToken !== 'string' || entry.accessToken.length === 0) continue
+    let score = 0
+    if (entry.clientId === clientId) score += 2
+    if (preferred?.generation !== undefined && entry.generation === preferred.generation) score += 1
+    if (score > bestScore) {
+      best = entry
+      bestScore = score
+    }
+  }
+  return best
+}
+
+/**
  * Read the desktop app's OAuth credential.
  *
  * Every failure is a state, not an exception: an app that is not installed, or
@@ -185,6 +270,7 @@ export async function readOAuthCredential(
   region: MinimaxRegion,
   env: NodeJS.ProcessEnv = process.env,
   now = Date.now(),
+  preferred?: OAuthRecordPreference,
 ): Promise<OAuthState> {
   let text: string
   try {
@@ -192,127 +278,96 @@ export async function readOAuthCredential(
   } catch {
     return { state: 'signed-out', reason: 'app-missing' }
   }
-  return parseOAuthDocument(text, now)
+  return parseOAuthDocument(text, now, preferred)
 }
 
 /**
- * Exchange the stored refresh token for a fresh access token.
+ * Read the app's own sign-in state, when it keeps one.
  *
- * The authorization server rotates the refresh token, so the new pair is
- * written back into the app's own file, in the app's own format, with an
- * atomic replace. `generation` is left untouched on purpose: the app uses it
- * to decide whether a stored credential still belongs to its own login, and
- * raising it would make the app believe it had been signed in elsewhere.
- */
-export async function refreshOAuthCredential(
-  region: MinimaxRegion,
-  credential: OAuthCredential,
-  env: NodeJS.ProcessEnv = process.env,
-  now = Date.now(),
-  fetchImpl: typeof fetch = fetch,
-): Promise<OAuthState> {
-  if (credential.refreshToken === undefined) {
-    return { state: 'expired', credential }
-  }
-  const body = new URLSearchParams({
-    grant_type: 'refresh_token',
-    refresh_token: credential.refreshToken,
-    client_id: credential.clientId,
-    scope: credential.scopes.join(' '),
-    audience: credential.audience,
-  })
-  const response = await fetchImpl(`${MINIMAX_AUTH_HOSTS[region]}${TOKEN_PATH}`, {
-    method: 'POST',
-    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-    body,
-  })
-  if (!response.ok) {
-    throw new Error(`OAuth refresh failed: HTTP ${response.status}`)
-  }
-  const document = (await response.json()) as Record<string, unknown>
-  const token = document.access_token
-  if (typeof token !== 'string' || token.length === 0) {
-    throw new Error('OAuth refresh returned no access token')
-  }
-  const expiresInSec = typeof document.expires_in === 'number' ? document.expires_in : undefined
-  const next: OAuthCredential = {
-    ...credential,
-    token,
-    refreshToken: typeof document.refresh_token === 'string' ? document.refresh_token : credential.refreshToken,
-    expiresAtMs: expiresInSec === undefined ? undefined : now + expiresInSec * 1000,
-  }
-  await writeOAuthCredential(region, next, env)
-  return { state: 'signed-in', credential: next }
-}
-
-/**
- * Write a rotated credential back into the app's store.
+ * The file arrived in app 3.1.23; an older install has none, and its absence is
+ * not a problem — the credential file alone is then the whole answer.
  *
- * The document is rewritten as a whole so the app's own reader keeps seeing
- * the shape it wrote, and the replace is atomic so a crash mid-write cannot
- * leave a truncated credential file behind.
+ * @returns The state, or `undefined` when there is no readable state file.
  */
-export async function writeOAuthCredential(
+export async function readDesktopAuthState(
   region: MinimaxRegion,
-  credential: OAuthCredential,
   env: NodeJS.ProcessEnv = process.env,
-): Promise<void> {
-  const path = oauthAuthPath(region, env)
-  let document: Record<string, unknown>
+): Promise<DesktopAuthState | undefined> {
+  let text: string
   try {
-    document = JSON.parse(await readFile(path, 'utf8')) as Record<string, unknown>
+    text = await readFile(oauthStatePath(region, env), 'utf8')
   } catch {
-    return
+    return undefined
   }
-  const records = document.records
-  if (typeof records !== 'object' || records === null) return
-  const entries = Object.entries(records as Record<string, unknown>)
-  const first = entries[0]
-  if (first === undefined) return
-  const [key, record] = first
-  if (typeof record !== 'object' || record === null) return
-  const existing = record as Record<string, unknown>
-  const updated: Record<string, unknown> = {
-    ...existing,
-    accessToken: credential.token,
-    refreshToken: credential.refreshToken ?? existing.refreshToken,
-    tokenType: 'Bearer',
-    clientId: credential.clientId,
-    scopes: credential.scopes,
-    audience: credential.audience,
-    expiresAtMs: credential.expiresAtMs,
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    return undefined
   }
-  const payload = { ...document, records: { ...(records as Record<string, unknown>), [key]: updated } }
-  const temporary = `${path}.dsh-connect-minimaxcode.tmp`
-  await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
-  await rename(temporary, path)
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return undefined
+  const record = parsed as Record<string, unknown>
+  return {
+    ...typeof record.status === 'string' ? { status: record.status } : {},
+    ...typeof record.storeKind === 'string' ? { storeKind: record.storeKind } : {},
+    ...typeof record.generation === 'number' ? { generation: record.generation } : {},
+    ...typeof record.expiresAtMs === 'number' ? { expiresAtMs: record.expiresAtMs } : {},
+    ...typeof record.buildEnv === 'string' ? { buildEnv: record.buildEnv } : {},
+    ...typeof record.region === 'string' ? { region: record.region } : {},
+    ...typeof record.clientId === 'string' ? { clientId: record.clientId } : {},
+  }
 }
 
 /**
- * Read the credential, refreshing it when it is close to expiry.
+ * Read the credential the account endpoints may be called with.
  *
- * A refresh is only attempted for a credential the app already stored, and
- * only when it is actually stale: a fresh token is left alone, so the plugin
- * never competes with the app for the same grant.
+ * This is a read and nothing else: an expired token stays expired, because
+ * renewing it would mean writing a rotated pair back into a store the app now
+ * validates against its own state file. What the app's state file adds is the
+ * reason — a credential the app is not currently using, a store this plugin
+ * cannot read, or a sign-in the app is in the middle of replacing — so the card
+ * can say which of those it is instead of showing a bare expiry.
+ *
+ * @param region - Region whose credential file to read.
+ * @param env - Environment used to locate the data directory.
+ * @param now - Clock, injected so expiry is testable.
+ * @returns The credential, or why there is none.
  */
 export async function ensureOAuthCredential(
   region: MinimaxRegion,
   env: NodeJS.ProcessEnv = process.env,
   now = Date.now(),
-  fetchImpl: typeof fetch = fetch,
 ): Promise<OAuthState> {
-  const state = await readOAuthCredential(region, env, now)
-  if (state.state === 'signed-in' && !needsRefresh(state.credential, now)) {
-    return state
+  const desktop = await readDesktopAuthState(region, env)
+  // A credential the app keeps somewhere other than this file is one this
+  // plugin cannot read, whatever the file beside it still holds.
+  if (desktop?.storeKind !== undefined && desktop.storeKind !== 'file') {
+    return { state: 'signed-out', reason: 'store-not-file' }
   }
-  if (state.state === 'signed-out') return state
-  try {
-    return await refreshOAuthCredential(region, state.credential, env, now, fetchImpl)
-  } catch {
-    // A failed refresh leaves the stored credential untouched; the UI reports
-    // the expiry instead of a refresh error.
-    return state
+  const state = await readOAuthCredential(region, env, now, {
+    clientId: MINIMAX_OAUTH_CLIENT_ID,
+    ...desktop?.generation === undefined ? {} : { generation: desktop.generation },
+  })
+  if (state.state === 'signed-out' || desktop === undefined) return state
+  const status = desktop.status
+  if (status === 'anonymous' || status === 'logging_out' || status === 'logout_pending') {
+    return { state: 'signed-out', reason: 'not-signed-in' }
   }
+  // The app is replacing the credential right now, so whatever the file holds
+  // is about to be stale. Reporting it as expired is the honest answer: the
+  // plugin cannot serve it, and opening the app is what fixes it.
+  if (status === 'authorizing' || status === 'refreshing' || status === 'expired') {
+    return { state: 'expired', credential: state.credential }
+  }
+  // The app trusts a credential only when the two files agree on the sign-in;
+  // when they disagree the credential belongs to a login the app has moved on
+  // from, and sending it would be sending a token the app itself rejects.
+  if (desktop.generation !== undefined
+    && state.credential.generation !== undefined
+    && desktop.generation !== state.credential.generation) {
+    return { state: 'signed-out', reason: 'inconsistent' }
+  }
+  return state
 }
 
 /** The credit balance the desktop app shows. */

@@ -307,6 +307,67 @@ describe('client bundle', () => {
     expect(tree).toMatch(/11[,.]?326[.,]88/)
   })
 
+  it('states the plan rule on the plugin page too', async () => {
+    // The same sentence has to reach the page's Plan box: a reader who only
+    // opens the page must not be left with a low 5-hour window and no reason
+    // for it.
+    const page = async (plan: unknown): Promise<string> => {
+      const loaded = loadClient({ ...STATUS, plan })
+      const harness = reactHarness()
+      const plugin = loaded.registrations[0]!.factory(() => harness.react)
+      let rendered: ((props: unknown) => unknown) | undefined
+      plugin.apply({
+        slots: {
+          inject: (_name: string, register: () => unknown) => register(),
+          register: (_options: unknown, component: (props: unknown) => unknown) => {
+            rendered = component
+            return () => {}
+          },
+        },
+        locale: { register: () => {}, bind: () => (key: string) => key },
+        effect: (effect: () => unknown) => effect(),
+      })
+      // Without a `t` prop the page falls back to its own copy, so the text
+      // read here is the one a reader sees.
+      harness.render(rendered!, { view: 'page' })
+      await new Promise(resolve => setTimeout(resolve, 10))
+      return JSON.stringify(harness.render(rendered!, { view: 'page' }))
+    }
+
+    expect(await page({ active: true, tier: 'Go' })).toContain('M4、图片、视频只消耗周额度')
+    expect(await page({ active: true, tier: 'Scale' })).toContain('所有模型都只消耗周额度')
+    expect(await page(undefined)).not.toContain('只消耗周额度')
+  })
+
+  it('says why the balance cannot be read', async () => {
+    // The status route's own reason reaches the page: an expired desktop grant
+    // is fixed by opening the app once, and "unavailable" alone would send the
+    // reader the wrong way.
+    const loaded = loadClient({
+      ...STATUS,
+      credits: { state: 'expired' },
+      hint: 'MiniMax Code 桌面 App 的登录态已过期。请打开一次 MiniMax Code 桌面 App 让它自行刷新令牌，然后重试。',
+    })
+    const harness = reactHarness()
+    const plugin = loaded.registrations[0]!.factory(() => harness.react)
+    let rendered: ((props: unknown) => unknown) | undefined
+    plugin.apply({
+      slots: {
+        inject: (_name: string, register: () => unknown) => register(),
+        register: (_options: unknown, component: (props: unknown) => unknown) => {
+          rendered = component
+          return () => {}
+        },
+      },
+      locale: { register: () => {}, bind: () => (key: string) => key },
+      effect: (effect: () => unknown) => effect(),
+    })
+    harness.render(rendered!, { view: 'page' })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const tree = JSON.stringify(harness.render(rendered!, { view: 'page' }))
+    expect(tree).toContain('让它自行刷新')
+  })
+
   it('renders the balance it was given', async () => {
     const loaded = loadClient()
     const harness = reactHarness()
@@ -443,6 +504,42 @@ describe('client bundle', () => {
     if (component === undefined) throw new Error('no readout component registered')
     return component
   }
+
+  /**
+   * The pill's detail panel, opened, once the status route has answered.
+   *
+   * The panel is drawn only while the pill is open, so the tree has to be read
+   * after a hover opened it — which is what a reader does before they can see
+   * anything the panel says.
+   */
+  async function pillDetail(status: unknown): Promise<string> {
+    const loaded = loadClient(status)
+    const harness = reactHarness()
+    const component = registeredComponent(loaded, harness)
+    renderDeep(harness, component, {})
+    await new Promise(resolve => setTimeout(resolve, 10))
+    const closed = renderDeep(harness, component, {}) as { children?: unknown[] }
+    const button = (closed.children?.[0] ?? {}) as { props?: { onMouseEnter?: () => void } }
+    button.props?.onMouseEnter?.()
+    return JSON.stringify(renderDeep(harness, component, {}))
+  }
+
+  it('says in the pill detail which window an M4 request draws on', async () => {
+    // The rule belongs to the plan, so the wording follows the tier rather than
+    // being one sentence for everyone; without a plan there are no windows to
+    // explain, and nothing is claimed.
+    const go = await pillDetail({ ...STATUS, plan: { active: true, tier: 'Go' } })
+    expect(go).toContain('M4、图片、视频只消耗周额度')
+    expect(go).not.toContain('所有模型都只消耗周额度')
+
+    expect(await pillDetail({ ...STATUS, plan: { active: true, tier: 'Scale' } })).toContain('所有模型都只消耗周额度')
+    // The tier's spelling is upstream's, so case and padding must not turn a
+    // Scale account into the other wording.
+    expect(await pillDetail({ ...STATUS, plan: { active: true, tier: ' SCALE ' } })).toContain('所有模型都只消耗周额度')
+
+    expect(await pillDetail(STATUS)).not.toContain('只消耗周额度')
+    expect(await pillDetail({ ...STATUS, plan: { active: false, tier: 'Go' } })).not.toContain('只消耗周额度')
+  })
 
   it('hides the readout while another provider is selected', async () => {
     const loaded = loadClient()

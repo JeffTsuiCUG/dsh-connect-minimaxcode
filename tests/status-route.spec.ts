@@ -49,6 +49,23 @@ describe('statusDocument', () => {
     expect(doc.hint).toContain('登录 MiniMax Code')
   })
 
+  it('tells the three desktop-credential reasons apart', () => {
+    // Each of these is a different thing the app's own state file says, so the
+    // remedy differs: an expired grant is the app's to refresh, a store this
+    // plugin cannot read needs a sign-in from the card, and a credential file
+    // the app has moved on from needs the app to settle it.
+    const expired = statusDocument(base({ auth: { state: 'expired', reason: 'desktop-token-expired' } }))
+    const store = statusDocument(base({ auth: { state: 'signed-out', reason: 'store-not-file' } }))
+    const inconsistent = statusDocument(base({ auth: { state: 'signed-out', reason: 'inconsistent' } }))
+    expect(expired.hint).toContain('让它自行刷新')
+    expect(store.hint).toContain('设备码')
+    expect(inconsistent.hint).toContain('不一致')
+    expect(new Set([expired.hint, store.hint, inconsistent.hint]).size).toBe(3)
+    // The desktop grant's expiry is not the generic one: "sign in again" would
+    // send the user the wrong way when opening the app once is all it takes.
+    expect(expired.hint).not.toBe(statusDocument(base({ auth: { state: 'expired' } })).hint)
+  })
+
   it('reports a catalog failure while still listing models', () => {
     const doc = statusDocument(base({ catalogSource: 'fallback', catalogError: 'HTTP 503' }))
     expect(doc.catalogError).toBe('HTTP 503')

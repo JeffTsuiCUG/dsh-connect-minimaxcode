@@ -78,13 +78,43 @@ const PI_THINKING_LEVELS = ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] 
  * for the models upstream declares effort levels for, and only for those: a
  * model upstream says nothing about keeps the form it had.
  *
+ * A `forced_off` model is excluded outright: every request it serves must
+ * leave reasoning off, and asking for the adaptive form is the one thing that
+ * could turn it on.
+ *
  * @param model - Catalog entry to describe.
  * @returns Whether the adaptive form is used for this model.
  */
 function usesAdaptiveThinking(model: CatalogModel): boolean {
+  if (model.thinkingMode === 'forced_off') return false
   return model.variants?.adaptive === true
     && model.effortLevels !== undefined
     && model.effortLevels.length > 0
+}
+
+/**
+ * Whether the descriptor may claim this model reasons.
+ *
+ * A `forced_off` model is one upstream refuses to reason with — the app's own
+ * resolver answers `invalid parameter` for an enabled request — so a descriptor
+ * that still claimed reasoning would let the host ask for a level the gateway
+ * refuses. When upstream lists the `none-thinking` form the request is allowed
+ * to say so explicitly, so reasoning stays declared and the level map offers
+ * nothing but `off`; without that form there is no form to send at all, and the
+ * model is published as one that does not reason.
+ *
+ * @param model - Catalog entry to describe.
+ * @returns The `reasoning` flag the descriptor carries.
+ */
+function declaredReasoning(model: CatalogModel): boolean {
+  if (model.reasoning !== true) return false
+  if (model.thinkingMode !== 'forced_off') return true
+  return model.variants?.noneThinking === true
+}
+
+/** Every effort level pi-ai knows, hidden. */
+function hiddenEffortLevels(): Record<string, string | null> {
+  return Object.fromEntries(PI_THINKING_LEVELS.map(level => [level, null]))
 }
 
 /**
@@ -101,11 +131,23 @@ function usesAdaptiveThinking(model: CatalogModel): boolean {
  * model — hiding the option and keeping the refusal out of the conversation —
  * and left unmentioned for a model whose reasoning can be turned off.
  *
+ * Two modes the 3.1.23 app added decide the map outright, because neither is a
+ * question about levels:
+ *
+ * - `forced_off` leaves `off` as the only level there is, so the request the
+ *   gateway accepts is the only request the host can ask for.
+ * - `hidden` offers no level at all, which is what upstream means by hiding the
+ *   control; reasoning then follows the model's own flag at upstream's default
+ *   effort.
+ *
  * @param model - Catalog entry to describe.
- * @returns The map, or undefined when the model declares no effort levels.
+ * @returns The map, or undefined when the model offers no thinking control.
  */
 function toThinkingLevelMap(model: CatalogModel): Record<string, string | null> | undefined {
-  if (model.reasoning !== true) return undefined
+  if (!declaredReasoning(model)) return undefined
+  const mode = model.thinkingMode
+  if (mode === 'forced_off') return hiddenEffortLevels()
+  if (mode === 'hidden') return { off: null, ...hiddenEffortLevels() }
   const levels = model.effortLevels
   if (levels === undefined || levels.length === 0) {
     // Upstream declares no levels for this model, so the plugin invents none:
@@ -151,6 +193,11 @@ function toThinkingLevelMap(model: CatalogModel): Record<string, string | null> 
  *   `output_config.effort`. The gateway accepts that pair (measured on
  *   2026-12-03), and the levels it declares are the only ones the host is
  *   offered.
+ * - `reasoning` is narrowed for a `forced_off` model, because a model upstream
+ *   refuses to reason with must not advertise reasoning at all unless it also
+ *   declares the `none-thinking` form the request is then allowed to send. The
+ *   two modes the 3.1.23 app added (`forced_off`, `hidden`) are why the
+ *   descriptor is built from the mode rather than from "is reasoning optional".
  *
  * @param model - Catalog entry to describe.
  * @param baseUrl - Region gateway base the anthropic client extends.
@@ -170,7 +217,7 @@ function toPiModel(
     api: 'anthropic-messages',
     provider: MINIMAXCODE_PROVIDER_ID,
     baseUrl,
-    reasoning: model.reasoning,
+    reasoning: declaredReasoning(model),
     input: [...input],
     cost: { ...NO_COST },
     contextWindow: model.contextWindow,

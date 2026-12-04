@@ -48,7 +48,7 @@
 - **复用官方适配器**：上游为标准 Anthropic Messages 协议，直接复用 DSH 自带 provider，工具调用、推理块、上下文压缩均由 DSH 托管
 - **不用装桌面 App 也能用**：插件可以自己走 OAuth 设备码流登录，你在自己的浏览器里确认即可，插件从不接触密码
 - **每日签到**：MiniMax Code 每天送积分，客户端**不会自动领**；插件可以显示七天一签的进度，并代领当天的额度
-- **只读为主**：除「续期已过期的桌面 App 登录态」和「你自己发起的登录」外，不写入、不修改 MiniMax 的任何文件
+- **对桌面 App 完全只读**：插件只**读**桌面 App 的登录态，**不续期、不写回**；除「你自己发起的登录」外，不写入、不修改 MiniMax 的任何文件
 - **跟随所选模型**：余额显示在**输入框工具行（模型选择器旁）**，且**只在选中 MiniMax 模型时出现** —— 切到其他反代插件的模型就整体隐藏，不会拿着 MiniMax 的余额误导你
 - **插件页有自己的图标与中英文**：随包发布一张 48×48 的 SVG，插件页不再显示默认占位图；标题与简介按宿主语言给中英文两版，界面文案也跟着宿主语言走
 - **能看图**：模型目录里声明了 `image` 输入模态的模型（`M4`、`M3`、`M3.1-Flash`）可以直接发图；图片由宿主的附件服务读成请求字节，插件只负责把持久化的附件引用接上去
@@ -175,15 +175,15 @@ dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.5.6.tgz
    |---|---|---|
    | 正常使用 | 两份凭证都有效 | — |
    | 模型报鉴权错误 | JWT 已失效 | 在 MiniMax Code 中**重新登录**，然后重启 DSH |
-   | 积分胶囊显示「登录态已过期」 | OAuth 令牌过期 | 插件会用 App 自己的 refresh token 续期并写回；若续期失败，请打开一次 MiniMax Code 桌面 App 让它自行续期 |
+   | 积分胶囊显示「登录态已过期」 | OAuth 令牌过期 | 插件**不会**替 App 续期；请打开一次 MiniMax Code 桌面 App，让它自己刷新令牌 |
 
    > OAuth 令牌过期**不会**影响模型对话：JWT 仍然有效，模型照常可用，只是积分胶囊暂时拿不到余额。
    >
-   > 续期会**轮换** refresh token。插件因此把新的一对令牌按客户端**原格式原子写回**同一个文件，并保持 `generation` 不变——客户端靠它判断「这份凭据是否仍属于本次登录」，擅自抬高会让桌面 App 误判为异地登录。
+   > 插件**不再**用 App 的 refresh token 续期。续期会**轮换** refresh token，所以续期成功就必须写回；而 3.1.23 起 App 会用同目录的 `auth-state.json` 校验 `auth.json` 的 `generation`，在 App 自己的锁之外写回会让两个文件对不上，App 直接报 `error` 要求重新登录。**读不会花用户任何东西，续期可能让用户掉登录** —— 所以过期时请打开一次 App。
 
 ### 关于响应速度
 
-MiniMax 的这些模型**强制要求先推理再输出**，思考无法关闭。因此：
+当前目录里的 `M4` 与 `M3.1-Flash` **强制要求先推理再输出**，思考无法关闭（`M3` 声明为可开关，默认开着）。因此：
 
 - 首个字符出现前会有一段等待（实测 M3.1-Flash 约 3 秒）
 - 推理过程会以 `thinking` 块实时返回，可以在界面中看到模型"在想什么"
@@ -194,9 +194,9 @@ MiniMax 的这些模型**强制要求先推理再输出**，思考无法关闭�
 ## 工作原理
 
 1. 读取 `~/.minimax/local-runtime.auth.json`（MiniMax Code 写入的明文登录信息），**仅在内存中**解析其 JWT
-2. 调用 `GET /mavis/api/v1/models` 获取实时模型目录（含上下文长度、多模态、工具调用等能力声明）
+2. 调用 `GET /mavis/api/v1/models?region=<region>&buildEnv=prod` 获取实时模型目录（含上下文长度、多模态、工具调用等能力声明；参数与桌面 App 一致）
 3. 注册 `minimaxcode` provider，指向 `POST /mavis/api/v1/llm/v1/messages`（标准 Anthropic Messages 协议）
-4. 读取 `~/.minimax/auth/prod/<region>/mcode-public/auth.json` 的 OAuth 令牌，按需续期
+4. 读取 `~/.minimax/auth/prod/<region>/mcode-public/auth.json` 的 OAuth 令牌（**只读，不续期**），并读同目录的 `auth-state.json` 判断它是否仍是 App 当前的那一份
 5. 调用 `POST /matrix/api/v1/commerce/get_membership_info` 获取积分余额，通过插件自己的状态接口 `/plugins/dsh-connect-minimaxcode/status` 交给界面胶囊
 
 ### 与网关对接时的四个兼容处理
@@ -207,7 +207,7 @@ MiniMax 的这些模型**强制要求先推理再输出**，思考无法关闭�
 |---|---|---|
 | 1 | 网关只认 `Authorization: Bearer`，而 pi-ai 默认发 `x-api-key`，后者单独出现会返回 `401 token is required` | 在模型描述符上附带 `Authorization` 头（网关同时接受两个头） |
 | 2 | Anthropic SDK 会自己在 `baseUrl` 后追加 `/v1/messages`；若 `baseUrl` 已以 `/v1` 结尾，请求路径会变成 `/v1/v1/messages`，网关返回 `503 direct_route_not_configured` | `baseUrl` 收到版本段之前，由 SDK 补齐 |
-| 3 | 所有模型强制要求推理，而"关闭推理"会让 pi-ai 发出 `thinking: {type: "disabled"}`，网关返回 `400 ... requires adaptive thinking` | 将"关闭"级别标记为不支持，使该字段被省略（网关接受） |
+| 3 | 上游声明 `forced_on` 的模型不接受关闭推理，而"关闭推理"会让 pi-ai 发出 `thinking: {type: "disabled"}`，网关返回 `400 ... requires adaptive thinking` | 将"关闭"级别只对这类模型标记为不支持，使该字段被省略（网关接受）；`switchable` 的模型照常提供"关闭" |
 | 4 | 上游现在为声明了 `effort_options` 的模型列出 `adaptive` 思考形式，并按 `output_config.effort` 收档位；而 pi-ai 默认发的是预算形式 `thinking: {type: "enabled", budget_tokens}`，那条路**带不了档位** | 对这类模型置 `compat.forceAdaptiveThinking`，让 pi-ai 发 `thinking: {type: "adaptive"}` 并把档位放进 `output_config.effort`（网关接受，见 `docs/ACCOUNT-ENDPOINTS.md`） |
 
 插件**不**包含任何硬编码的 Token、账号或接口密钥。
@@ -358,6 +358,8 @@ Authorization: Bearer <API Key>
 - **没有订阅就没有窗口，且这不算错误**：上游对未订阅 M Plan 的账户明确回 `2062 no active token plan subscription`，插件会如实标为「无订阅」而不是「读取失败」—— 积分包本身不带滚动窗口
 - **接口异常时其余显示不受影响**：限额读不到，胶囊与卡片仍显示余额、签到与本机用量
 - 上游还发 `current_*_count` 计数字段（无计数制时为 `-1`），插件只读百分比与起止时刻
+- **两个窗口消耗的东西不一样**：Go / Explore / Build 档下 **M4、图片、视频只消耗周额度**，不占用 5 小时额度，其他模型两个都消耗；Scale 档所有模型都只消耗周额度。插件会把这条规则显示在插件页的 Plan 框与胶囊明细里（规则出自[官方用量规则](https://platform.minimax.io/docs/m-plan/usage-rules)，不是插件自己编的）
+
 ### 账户用量画像
 
 账户的**用量历史**由开放平台的用量汇总接口给出，与「本机累计 token」是两回事 —— 后者只统计这台机器发起的请求：
@@ -413,19 +415,21 @@ GET  https://api.minimax.cn/v2/query/video_generation/{id}  # 轮询任务
 
 ### 关于续期
 
-OAuth 令牌有效期约 1 小时，由客户端自动续期。插件**只在自己的令牌已过期时**才用 App 已存的 refresh token 续一次，并把轮换后的新令牌按客户端**原格式原子写回**同一个文件（`generation` 保持不变），因此桌面 App 的登录态不受影响。插件不会发起登录、不会登出、也不会调用任何付费/订阅类接口。
+OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只读不写**：它读 `auth.json`，并读同目录的 `auth-state.json`（3.1.23 起 App 用它记录当前登录的 `generation`、`status`、`storeKind`）判断这份凭据是否仍属于 App 当前那次登录。插件**不会**发起登录、不会登出、也不会调用任何付费/订阅类接口。
+
+> 为什么不再替 App 续期：授权服务器会**轮换** refresh token，所以续期成功就必须把新的一对写回；而 App 现在只在 `auth.json` 与 `auth-state.json` 的 `generation` 一致时才信任这份凭据，在 App 自己的锁之外写回会让两者对不上，App 随即报 `error` 并要求重新登录。**代价**是：App 没开且令牌已过期时，插件不再自动续期，需要打开一次 App。
 
 > 这一节的结论与 0.2.x 的「无法显示额度」相反。当时的调查按 `credits` / `quota` / `summary` 这类英文语义猜路径，真实接口用的是 `commerce` / `membership` 这套计费域词汇，因此全部落空；后来是从桌面 App 自己的运行日志（`%APPDATA%\MiniMax\logs\api-*.log`）里读出它每天真实调用的 URL，才定位到这条路径。
 
 ## 已知限制
 
 - **仅支持国内版（`agent.minimax.cn`）**。国际版网关是否可用**未经验证**，请勿据此推断其他区域可用。
-- **必须开启推理**。MiniMax 的全部模型都声明需要推理，关不掉。首字延迟因此高于非推理模型。
+- **推理能否关闭由上游逐模型声明，插件只照做**。当前目录里 `M3` 声明为 `switchable`（可以关），`M4` 与 `M3.1-Flash` 声明为 `forced_on`（关不掉，首字延迟因此高于非推理模型）；上游若给出 `forced_off`（必须关）或 `hidden`（不提供思考控件）的模型，插件会按声明发布，不给与之矛盾的档位。
 - **未登录时模型列表是内置兜底**。此时选择器中仍会显示 `M3`、`M3.1-Flash` 两个内置条目，但它们无法真正调用；登录后才会切换为上游实时目录。判断是否可用，请以实际调用结果为准。
 - **积分只覆盖 MiniMax Code 的赠送/购买积分**，不包含开放平台钱包余额与已购积分池，插件也不会把金额折算成积分。
 - **余额是账户级数值**，两次读取的差值包含 MiniMax Code 其它客户端的并发消耗；本机单独的消耗看胶囊里的 token 数与等效金额。
 - **等效金额是按公开价目表折算的估值**，不是实际扣费；官方未公开 token 与积分的换算关系。
-- **OAuth 令牌过期时积分胶囊会暂时失效**。复用桌面 App 登录态时，打开一次 MiniMax Code 让它自行续期即可；用插件自己登录的，插件会用自己的 refresh token 续期（服务端会轮转 refresh token，插件会把新的一对写回自己的文件）。这不影响模型对话。
+- **OAuth 令牌过期时积分胶囊会暂时失效**。复用桌面 App 登录态时，打开一次 MiniMax Code 让它自行续期即可（插件只读，不替 App 续期）；用插件自己登录的，插件会用自己的 refresh token 续期（服务端会轮转 refresh token，插件会把新的一对写回自己的文件）。这不影响模型对话。
 - **签到需要账号能领**。签到是上游给账号的权益，插件只是替你按那个按钮；服务端判定「暂不可签到」时插件只会如实显示，不会重试或绕过。
 - **自动签到默认关闭**，且只在服务端明确说「当天可领」时才发请求、每天至多一次。是否开启、以及这样做是否符合 MiniMax 的服务条款，请自行判断。
 - **不提供设置界面卡片**。插件不在 DSH 设置页注册卡片；界面只在输入框工具行增加一枚胶囊（**仅选中本插件的模型时显示**），以及插件页面里的一张小卡片。
@@ -446,6 +450,45 @@ OAuth 令牌有效期约 1 小时，由客户端自动续期。插件**只在自
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.10.0（2026-12-04）
+
+> 版本号是 **minor**：这一版**新增**了用户可见的额度规则提醒与模型字段，并**改变**了插件对桌面 App 登录态的处理方式（**不再替 App 续期**）。`status.models` 只**新增**字段，既有键含义不变。**唯一一处破坏性变化在模块导出面上**：`refreshOAuthCredential` 与 `writeOAuthCredential` 被删除 —— 它们存在的全部意义就是往桌面 App 的凭据文件里写，而那正是这一版不再做的事。
+
+#### 上游这次改了什么
+
+2026-12-04 对着本机 **MiniMax Code 3.1.23**（`app.asar`）读源码 + 重测上游接口（国内区）：
+
+- **接口本身零变化**：模型目录 118 条路径、会员 39 条、`credit/details` 11 条、`token_plan_credit` 12 条、`usage_summary` 26 条，与 12-03 的基线逐字节相同。变的是**App 怎么读这些答案**。
+- **`thinking_config.mode` 多两个值**：`forced_off`（必须关推理）与 `hidden`（不提供思考控件）。此前插件只认 `switchable` / `forced_on`，其余一律当「推理强制开」—— 对这两个新值是**方向相反**的错。
+- **字段有两种拼写**：`contextWindowOptions` / `contextWindowOptionHints` / `advisorRecommended`，以及 `thinking.effortOptions` / `thinking.defaultEffort`；两种拼写都在且不一致时，App **整个字段丢弃**。
+- **App 会过滤 `enabled: false` 的模型**，`model_order` 只对过滤后的模型生效。
+- **App 的校验是「整块拒绝」**：档位列表有重复或非字符串 → 整块丢，并连带丢掉 `default_effort`；窗口提示必须指向模型真提供的窗口且值必须是 `higher_usage`；`variants` 里标了 `disabled: true` 的形式不可用。
+- **`capabilities` 多两个键**：`max_images_per_request`（每请求图片上限，与附件数是两件事）与 `support_json_object_output`。
+- **App 的凭据多了状态文件**：`auth-state.json`（`status` / `storeKind` / `generation` / `expiresAtMs`），App 只在 `auth.json` 的 `generation` 与它一致时才信任凭据，不一致直接报 `error`。
+- **目录请求带参数**：App 用 `?region=<region>&buildEnv=prod` 请求模型目录。带与不带，12-04 当天答案逐字节相同。
+
+#### 新增
+
+- **插件里加了「周额度 ≠ 5 小时额度」的提醒**：Go / Explore / Build 档下 **M4、图片、视频只消耗周额度，不占用 5 小时额度**，其他模型两个都消耗；Scale 档所有模型都只消耗周额度。提醒按 `plan.tier` 分两套文案，显示在插件页的 Plan 框与胶囊明细里（规则出自[官方用量规则](https://platform.minimax.io/docs/m-plan/usage-rules)与 [M Plan 概览](http://platform.minimax.cn/docs/m-plan/intro)，不是插件自己编的）。
+- **目录按 App 的方式请求**：`?region=<region>&buildEnv=prod`。上游哪天按环境给不同答案，插件拿到的就是同一个答案。
+- **模型清单显示更多上游字段**：每请求图片上限（`max_images_per_request`）与上游自己的 `hint` 原文。
+- **M4 进价目表**：等效金额折算补上 `MiniMax-M4`（输入 5 元 / 输出 20 元 / 缓存读取 0.3 元，每百万 tokens，国内官方价目）。**没有**为它虚构高档位 —— 官方只公布了 M3 的 >512k 翻倍规则。
+- **两种拼写都读**，冲突时与 App 一样整块丢弃；`thinking.effortOptions` / `thinking.defaultEffort` 也读。
+- **`enabled: false` 的模型不再出现在选择器里**。
+
+#### 修复
+
+- **`forced_off` / `hidden` 不再被当成「推理强制开」**：`forced_off` 的模型只提供「关」，若上游列了 `none-thinking` 形式就发 `thinking: {type: "disabled"}`，没列就按「不推理」发布；`hidden` 的模型**一个档位都不给**（含「关」）。App 自己的解析器对与模式矛盾的请求直接回 `invalid parameter`，所以插件必须让那个请求**发不出去**。
+- **插件不再替桌面 App 续期**（这是这一版最重要的行为变化）：续期会轮换 refresh token，成功就必须写回；而 3.1.23 起 App 用 `auth-state.json` 校验 `generation`，在 App 的锁之外写回会让两个文件对不上，App 报 `error` 要求重登。**代价**：App 没开且令牌已过期时，插件不再自动续期，需要打开一次 App。插件现在**读** `auth-state.json`，并据此给出具体提示（`desktop-token-expired` / `store-not-file` / `inconsistent`），而不是一句笼统的「已过期」；插件页上会把这句话显示出来。
+- **凭据文件里有多条记录时读错一条**：原先取 `Object.values(records)[0]`；现在优先取 `clientId` 为 `mcode-public`、且 `generation` 与 App 状态文件一致的那条。
+- **上游校验与 App 对齐**：重复/非法的档位列表、指向不存在窗口的提示、标了 `disabled` 的思考形式，都不再被半读半用。
+
+#### 刻意没做
+
+- **没有实现「带锁续期 + 同步写 `auth-state.json` + 处理 `refresh/` 日志」的完整协议**。那需要与 App 的跨进程锁协作，且一旦失败仍可能让用户掉登录；只读是唯一不会破坏登录态的做法。
+- **没有把 `options.reasoningSummary` 发到线上**：pi-ai 用每次请求的 `thinkingDisplay` 携带它，而插件的 provider profile 够不到那个选项。**读了、在 `status.models` 里报出来了，但既不发也不显示在界面上** —— 猜一个值发出去不如不发。
+- **没有改动 M3 的推理开关**：它仍是 `switchable`，行为与 0.9.0 相同。
 
 ### 0.9.0（2026-12-03）
 

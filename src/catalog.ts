@@ -10,6 +10,7 @@
  * @module dsh-connect-minimaxcode/catalog
  */
 
+import { isDeepStrictEqual } from 'node:util'
 import { catalogUrl, type Credential, type MinimaxRegion } from './auth.ts'
 
 /**
@@ -34,6 +35,24 @@ export interface ModelCapabilities {
   supportFilesApi?: boolean
   /** Where a file is uploaded, when the files API is supported. */
   filesApiUploadEndpoint?: string
+  /**
+   * How many images one request may carry.
+   *
+   * Upstream added this beside the attachment limits (the app's own catalog
+   * declares 20 for the models it ships). It is a *per-request image ceiling*
+   * and is not the same number as {@link maxAttachmentsCount}: an attachment
+   * may be a video or a file, so the two limits apply to different things and
+   * both are enforced.
+   */
+  maxImagesPerRequest?: number
+  /**
+   * Whether the model accepts a JSON-object response format.
+   *
+   * Declared per model since the 3.1.23 app; the plugin reports it rather than
+   * acting on it, because the host — not this plugin — decides the response
+   * format a request asks for.
+   */
+  supportJsonObjectOutput?: boolean
 }
 
 /**
@@ -55,6 +74,22 @@ export interface ThinkingVariants {
   /** Upstream lists a form that turns reasoning off. */
   noneThinking: boolean
 }
+
+/**
+ * The thinking modes upstream declares in `thinking_config.mode`.
+ *
+ * The app's own reader accepts exactly these four and drops the field for
+ * anything else (measured in the 3.1.23 app on 2026-12-04), so a mode this
+ * plugin does not know is read as "upstream said nothing" rather than guessed
+ * at.
+ *
+ * - `switchable` — reasoning may be turned on and off.
+ * - `forced_on` — reasoning is mandatory; a disabled form is refused.
+ * - `forced_off` — reasoning must stay off; an enabled form is refused.
+ * - `hidden` — no thinking control is offered at all, and reasoning follows
+ *   the model's own `reasoning` flag at upstream's default effort.
+ */
+export type ThinkingMode = 'switchable' | 'forced_on' | 'forced_off' | 'hidden'
 
 /** One model as the upstream describes it. */
 export interface CatalogModel {
@@ -88,8 +123,28 @@ export interface CatalogModel {
    * it with `400 ... requires adaptive thinking` (both measured against the live
    * gateway on 2026-11-10). Absent means upstream did not say, which is read as
    * "reasoning is mandatory".
+   *
+   * This is the derived, two-valued view kept for the models that only ever
+   * said one of those two things; {@link thinkingMode} is the full answer and
+   * is what the adapter decides on.
    */
   reasoningOptional?: boolean
+  /**
+   * Upstream's own `thinking_config.mode`, when it names one this plugin knows.
+   *
+   * Read since the 3.1.23 app added `forced_off` and `hidden` to the two modes
+   * that were there before: treating both as "reasoning is mandatory" would be
+   * wrong in opposite directions, so the mode itself is carried.
+   */
+  thinkingMode?: ThinkingMode
+  /**
+   * Upstream's `thinking_config.default_value`, when it says one.
+   *
+   * The app accepts only the *strings* `'true'` and `'false'` here and reads a
+   * `switchable` model's default reasoning state from it, so anything else is
+   * left unread rather than coerced.
+   */
+  thinkingDefault?: boolean
   /**
    * The reasoning effort levels upstream declares (`effort_options`).
    *
@@ -101,6 +156,16 @@ export interface CatalogModel {
    * still be recognised and passed through.
    */
   effortLevels?: string[]
+  /** Upstream's own free-text hint for the model, when it sends one. */
+  hint?: string
+  /**
+   * Upstream's `options.reasoningSummary`, when it sends one.
+   *
+   * Reported, not applied: it describes how reasoning is summarised in the
+   * answer, and pi-ai carries that on a per-request option the plugin's
+   * profile does not reach.
+   */
+  reasoningSummary?: string
 }
 
 /** The provider block this plugin serves. */
@@ -143,6 +208,7 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
     inputModalities: ['text', 'image', 'video'],
     attachment: true,
     reasoningOptional: false,
+    thinkingMode: 'forced_on',
     recommended: true,
     variants: { adaptive: true, noneThinking: false },
     effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
@@ -166,6 +232,8 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
     inputModalities: ['text', 'image', 'video'],
     attachment: true,
     reasoningOptional: true,
+    thinkingMode: 'switchable',
+    thinkingDefault: true,
     variants: { adaptive: true, noneThinking: true },
     capabilities: {
       maxAttachmentsCount: 9,
@@ -186,6 +254,7 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
     inputModalities: ['text', 'image', 'video'],
     attachment: true,
     reasoningOptional: false,
+    thinkingMode: 'forced_on',
     variants: { adaptive: true, noneThinking: true },
     effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
     defaultEffort: 'default',
@@ -235,6 +304,15 @@ function sameCapabilities(a: ModelCapabilities | undefined, b: ModelCapabilities
     && a.maxRequestBodyBytes === b.maxRequestBodyBytes
     && a.supportFilesApi === b.supportFilesApi
     && a.filesApiUploadEndpoint === b.filesApiUploadEndpoint
+    && a.maxImagesPerRequest === b.maxImagesPerRequest
+    && a.supportJsonObjectOutput === b.supportJsonObjectOutput
+}
+
+/** Whether two hint maps name the same windows with the same hints. */
+function sameHints(a: Record<string, string> | undefined, b: Record<string, string> | undefined): boolean {
+  if (a === undefined || b === undefined) return a === b
+  const keys = Object.keys(a)
+  return keys.length === Object.keys(b).length && keys.every(key => a[key] === b[key])
 }
 
 /** Model with the same id, from a newer snapshot. */
@@ -252,6 +330,8 @@ function sameCatalog(a: readonly CatalogModel[], b: readonly CatalogModel[]): bo
       // upstream describes: a model that starts accepting a disabled thinking
       // form, or starts declaring levels, publishes a different model.
       && model.reasoningOptional === other.reasoningOptional
+      && model.thinkingMode === other.thinkingMode
+      && model.thinkingDefault === other.thinkingDefault
       && sameEffortLevels(model.effortLevels, other.effortLevels)
       // The declared thinking form changes the shape of every request, so a
       // model that switches to the adaptive form is a different model.
@@ -259,14 +339,73 @@ function sameCatalog(a: readonly CatalogModel[], b: readonly CatalogModel[]): bo
       && model.variants?.noneThinking === other.variants?.noneThinking
       && model.defaultEffort === other.defaultEffort
       && model.recommended === other.recommended
+      && model.hint === other.hint
+      && model.reasoningSummary === other.reasoningSummary
+      && sameHints(model.contextWindowHints, other.contextWindowHints)
       && sameCapabilities(model.capabilities, other.capabilities)
     )
   })
 }
 
-/** Keep only models whose id the upstream keys them by. */
+/**
+ * Keep only the models this plugin may serve.
+ *
+ * A model upstream marks `enabled: false` is one the app itself withholds
+ * (`model-availability` filters on exactly that field, measured in the 3.1.23
+ * app on 2026-12-04), so serving it here would offer a model the account
+ * cannot reach.
+ */
 function usable(id: string, raw: Record<string, unknown>): boolean {
-  return id.length > 0 && id.startsWith('MiniMax-') && typeof raw === 'object' && raw !== null
+  return id.length > 0
+    && id.startsWith('MiniMax-')
+    && typeof raw === 'object'
+    && raw !== null
+    && raw.enabled !== false
+}
+
+/**
+ * One field that upstream may spell two ways.
+ *
+ * The app's own reader accepts a snake_case field and its camelCase twin, and
+ * rejects the field outright when both are present and disagree — so a
+ * conflicting pair is read as "upstream said nothing" here too, rather than
+ * one of the two winning by accident.
+ *
+ * @param primary - The snake_case spelling.
+ * @param legacy - The camelCase spelling.
+ * @returns The value, or `undefined` when absent or contradictory.
+ */
+function aliasValue(primary: unknown, legacy: unknown): unknown {
+  if (primary !== undefined && legacy !== undefined && !isDeepStrictEqual(primary, legacy)) return undefined
+  return primary !== undefined ? primary : legacy
+}
+
+/** A non-empty string, trimmed, or `undefined`. */
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim().length > 0 ? value.trim() : undefined
+}
+
+/**
+ * The windows upstream offers for a model, in tokens.
+ *
+ * Read the way the app reads them: positive integers only, no duplicates, and
+ * an empty list means "upstream offers none" rather than "upstream offers
+ * nothing usable". A list that breaks those rules is rejected whole, so a
+ * malformed entry cannot quietly become the model's ceiling.
+ *
+ * @param raw - The upstream model entry.
+ * @returns The offered windows, or `undefined` when upstream offers none.
+ */
+function readContextWindowOptions(raw: Record<string, unknown>): number[] | undefined {
+  const value = aliasValue(raw.context_window_options, raw.contextWindowOptions)
+  if (!Array.isArray(value)) return undefined
+  const sizes: number[] = []
+  for (const item of value) {
+    if (typeof item !== 'number' || !Number.isSafeInteger(item) || item <= 0 || item > 2_147_483_647) return undefined
+    sizes.push(item)
+  }
+  if (new Set(sizes).size !== sizes.length) return undefined
+  return sizes.length > 0 ? sizes : undefined
 }
 
 /**
@@ -287,54 +426,127 @@ function usable(id: string, raw: Record<string, unknown>): boolean {
  * conversation that runs past 512k is reported as a context overflow on every
  * turn even though the gateway answers it perfectly well.
  *
- * @param raw - The upstream model entry.
  * @param limit - The upstream `limit` block, already read.
+ * @param options - The windows upstream offers, already read.
  * @returns The window to declare, in tokens.
  */
-function readContextWindow(raw: Record<string, unknown>, limit: Record<string, unknown>): number {
-  const options = raw.context_window_options
-  if (Array.isArray(options)) {
-    const sizes = options.filter(
-      (value): value is number => typeof value === 'number' && Number.isInteger(value) && value > 0,
-    )
-    if (sizes.length > 0) return Math.max(...sizes)
-  }
+function readContextWindow(limit: Record<string, unknown>, options: number[] | undefined): number {
+  if (options !== undefined) return Math.max(...options)
   return typeof limit.context === 'number' ? limit.context : 200000
 }
 
 /**
- * Read upstream's `thinking_config.mode`.
+ * What upstream's `thinking_config` says, read the way the app reads it.
  *
- * `switchable` is the only mode whose reasoning can be turned off; every
- * other value — including a missing block, which the gateway treats as
- * mandatory reasoning — leaves the model's reasoning required.
+ * The app accepts four modes and drops `mode` for anything else, and it accepts
+ * `default_value` only as the *string* `'true'` or `'false'` — a boolean there
+ * is rejected, not coerced. Both rules are mirrored so the plugin and the app
+ * can never disagree about what a model allows.
  *
  * @param raw - The upstream model entry.
- * @returns Whether reasoning is optional, or undefined when upstream said nothing.
+ * @returns The mode and default, each present only when upstream stated one.
  */
-function readReasoningOptional(raw: Record<string, unknown>): boolean | undefined {
-  const config = (raw.thinking_config ?? {}) as Record<string, unknown>
+function readThinkingConfig(raw: Record<string, unknown>): { mode?: ThinkingMode; defaultValue?: boolean } {
+  const block = raw.thinking_config
+  if (typeof block !== 'object' || block === null || Array.isArray(block)) return {}
+  const config = block as Record<string, unknown>
   const mode = config.mode
+  const known = mode === 'switchable' || mode === 'forced_on' || mode === 'forced_off' || mode === 'hidden'
+  const rawDefault = aliasValue(config.default_value, config.defaultValue)
+  const defaultValue = rawDefault === 'true' ? true : rawDefault === 'false' ? false : undefined
+  return {
+    ...known ? { mode: mode as ThinkingMode } : {},
+    ...defaultValue === undefined ? {} : { defaultValue },
+  }
+}
+
+/**
+ * The two-valued view of a thinking mode, kept for the models that only ever
+ * said one of two things.
+ *
+ * `switchable` is the only mode whose reasoning can be turned off; `forced_on`
+ * leaves it required. `forced_off` and `hidden` answer a different question
+ * than "is it optional", so they leave this `undefined` and are decided on
+ * through {@link ThinkingMode} instead.
+ */
+function reasoningOptionalFor(mode: ThinkingMode | undefined): boolean | undefined {
   if (mode === 'switchable') return true
   if (mode === 'forced_on') return false
   return undefined
 }
 
 /**
- * Read upstream's `effort_options`.
+ * Upstream's own `thinking` block, when it sends one.
+ *
+ * The app reads the effort fields from here as well as from the model's top
+ * level (`thinking.effortOptions`, `thinking.defaultEffort`), so the block is
+ * handed to those readers rather than ignored.
+ *
+ * @param raw - The upstream model entry.
+ * @returns The block, or an empty record when upstream sends none.
+ */
+function readThinkingBlock(raw: Record<string, unknown>): Record<string, unknown> {
+  const block = raw.thinking
+  return typeof block === 'object' && block !== null && !Array.isArray(block)
+    ? block as Record<string, unknown>
+    : {}
+}
+
+/**
+ * Read upstream's effort levels.
  *
  * The levels are recorded as upstream names them; the adapter turns them into
  * pi-ai's level map, so a level the plugin does not know is still carried
- * through rather than dropped.
+ * through rather than dropped. A list that repeats a level, or carries
+ * something that is not a name, is rejected whole — the app rejects it too, and
+ * a half-read list would offer the host levels the gateway does not serve.
+ *
+ * A rejected list is reported as rejected rather than as absent, because the
+ * app also refuses to read a default effort beside it: a default chosen from a
+ * list that never arrived is a default nobody declared.
  *
  * @param raw - The upstream model entry.
- * @returns The declared levels, or undefined when upstream declares none.
+ * @param thinking - Upstream's `thinking` block, already read.
+ * @returns The declared levels, and whether upstream's list was rejected.
  */
-function readEffortLevels(raw: Record<string, unknown>): string[] | undefined {
-  const options = raw.effort_options
-  if (!Array.isArray(options)) return undefined
-  const names = options.filter((value): value is string => typeof value === 'string')
-  return names.length > 0 ? names : undefined
+function readEffortLevels(
+  raw: Record<string, unknown>,
+  thinking: Record<string, unknown>,
+): { levels?: string[]; rejected: boolean } {
+  const value = aliasValue(raw.effort_options, thinking.effortOptions)
+  if (value === undefined) return { rejected: false }
+  if (!Array.isArray(value)) return { rejected: true }
+  const names: string[] = []
+  for (const item of value) {
+    const name = nonEmptyString(item)
+    if (name === undefined) return { rejected: true }
+    names.push(name)
+  }
+  if (new Set(names).size !== names.length) return { rejected: true }
+  return names.length > 0 ? { levels: names, rejected: false } : { rejected: false }
+}
+
+/**
+ * Read upstream's default effort.
+ *
+ * The app refuses a default the model does not declare among its levels, and
+ * refuses to read one at all when the level list itself was rejected — so a
+ * default that names a level the model does not serve is dropped rather than
+ * published as something the gateway would answer with a 400.
+ *
+ * @param raw - The upstream model entry.
+ * @param thinking - Upstream's `thinking` block, already read.
+ * @param levels - The levels upstream declares, already read.
+ * @returns The default effort, or undefined when upstream names none.
+ */
+function readDefaultEffort(
+  raw: Record<string, unknown>,
+  thinking: Record<string, unknown>,
+  levels: string[] | undefined,
+): string | undefined {
+  const effort = nonEmptyString(aliasValue(raw.default_effort, thinking.defaultEffort))
+  if (effort === undefined) return undefined
+  return levels !== undefined && !levels.includes(effort) ? undefined : effort
 }
 
 /**
@@ -371,6 +583,17 @@ function readCapabilities(raw: Record<string, unknown>): ModelCapabilities | und
   if (typeof source.files_api_upload_endpoint === 'string') {
     capabilities.filesApiUploadEndpoint = source.files_api_upload_endpoint
   }
+  // The per-request image ceiling the 3.1.23 app added beside the attachment
+  // limits. It is a positive integer upstream, so anything else is left out
+  // rather than published as a limit nobody declared.
+  if (typeof source.max_images_per_request === 'number'
+    && Number.isSafeInteger(source.max_images_per_request)
+    && source.max_images_per_request > 0) {
+    capabilities.maxImagesPerRequest = source.max_images_per_request
+  }
+  if (typeof source.support_json_object_output === 'boolean') {
+    capabilities.supportJsonObjectOutput = source.support_json_object_output
+  }
   return Object.keys(capabilities).length > 0 ? capabilities : undefined
 }
 
@@ -397,7 +620,12 @@ function readThinkingVariants(raw: Record<string, unknown>): ThinkingVariants | 
   const variants: ThinkingVariants = { adaptive: false, noneThinking: false }
   for (const value of Object.values(block as Record<string, unknown>)) {
     if (typeof value !== 'object' || value === null) continue
-    const thinking = (value as Record<string, unknown>).thinking
+    const entry = value as Record<string, unknown>
+    // The app skips a variant it marks `disabled`, and refuses a request that
+    // names one. Counting it here would offer a form the gateway answers with
+    // a refusal.
+    if (entry.disabled === true) continue
+    const thinking = entry.thinking
     if (typeof thinking !== 'object' || thinking === null) continue
     const type = (thinking as Record<string, unknown>).type
     if (type === 'adaptive') variants.adaptive = true
@@ -413,17 +641,54 @@ function readThinkingVariants(raw: Record<string, unknown>): ThinkingVariants | 
  * is hinted `higher_usage`, meaning a request that long costs more. The hints
  * are keyed by the window size, so the plugin keeps them keyed the same way.
  *
+ * The app accepts a hint block only when every key names a window the model
+ * actually offers and every value is `higher_usage`, and rejects the whole
+ * block otherwise. The same rule is applied here: a half-valid block would
+ * tell the person a window costs more (or less) than upstream says it does.
+ *
  * @param raw - The upstream model entry.
+ * @param options - The windows upstream offers, already read.
  * @returns The hints, or undefined when upstream declares none.
  */
-function readContextWindowHints(raw: Record<string, unknown>): Record<string, string> | undefined {
-  const block = raw.context_window_option_hints
-  if (typeof block !== 'object' || block === null) return undefined
+function readContextWindowHints(
+  raw: Record<string, unknown>,
+  options: number[] | undefined,
+): Record<string, string> | undefined {
+  const block = aliasValue(raw.context_window_option_hints, raw.contextWindowOptionHints)
+  if (typeof block !== 'object' || block === null || Array.isArray(block)) return undefined
+  const entries = Object.entries(block as Record<string, unknown>)
+  if (options === undefined || entries.length === 0) return undefined
   const hints: Record<string, string> = {}
-  for (const [size, hint] of Object.entries(block as Record<string, unknown>)) {
-    if (typeof hint === 'string') hints[size] = hint
+  for (const [size, hint] of entries) {
+    const window = Number(size)
+    if (!Number.isSafeInteger(window) || window <= 0 || String(window) !== size) return undefined
+    if (!options.includes(window) || hint !== 'higher_usage') return undefined
+    hints[size] = hint
   }
-  return Object.keys(hints).length > 0 ? hints : undefined
+  return hints
+}
+
+/** Upstream's own free-text hint for the model, when it sends one. */
+function readHint(raw: Record<string, unknown>): string | undefined {
+  return nonEmptyString(raw.hint)
+}
+
+/**
+ * Upstream's `options.reasoningSummary`, when it sends one.
+ *
+ * Read and reported, never applied: it says how reasoning is summarised in the
+ * answer, and pi-ai carries that on a per-request option the plugin's profile
+ * does not reach.
+ */
+function readReasoningSummary(raw: Record<string, unknown>): string | undefined {
+  const options = raw.options
+  if (typeof options !== 'object' || options === null || Array.isArray(options)) return undefined
+  return nonEmptyString((options as Record<string, unknown>).reasoningSummary)
+}
+
+/** Whether upstream marks this model as the one it recommends. */
+function readRecommended(raw: Record<string, unknown>): boolean {
+  return aliasValue(raw.advisor_recommended, raw.advisorRecommended) === true
 }
 
 /** Read the fields the upstream sends, tolerating their absence. */
@@ -431,13 +696,19 @@ function readModel(id: string, raw: Record<string, unknown>): CatalogModel {
   const limit = (raw.limit ?? {}) as Record<string, unknown>
   const modalities = (raw.modalities ?? {}) as Record<string, unknown>
   const input = Array.isArray(modalities.input) ? modalities.input.filter((m): m is string => typeof m === 'string') : ['text']
-  const contextWindow = readContextWindow(raw, limit)
+  const options = readContextWindowOptions(raw)
+  const contextWindow = readContextWindow(limit, options)
   const capabilities = readCapabilities(raw)
   const variants = readThinkingVariants(raw)
-  const defaultEffort = typeof raw.default_effort === 'string' && raw.default_effort.length > 0
-    ? raw.default_effort
-    : undefined
-  const contextWindowHints = readContextWindowHints(raw)
+  const thinking = readThinkingBlock(raw)
+  const thinkingConfig = readThinkingConfig(raw)
+  const efforts = readEffortLevels(raw, thinking)
+  const effortLevels = efforts.levels
+  const defaultEffort = efforts.rejected ? undefined : readDefaultEffort(raw, thinking, effortLevels)
+  const contextWindowHints = readContextWindowHints(raw, options)
+  const hint = readHint(raw)
+  const reasoningSummary = readReasoningSummary(raw)
+  const recommended = readRecommended(raw)
   return {
     id,
     name: typeof raw.name === 'string' ? raw.name : id,
@@ -447,13 +718,17 @@ function readModel(id: string, raw: Record<string, unknown>): CatalogModel {
     reasoning: raw.reasoning === true,
     inputModalities: input,
     attachment: raw.attachment === true || input.includes('image'),
-    reasoningOptional: readReasoningOptional(raw),
-    effortLevels: readEffortLevels(raw),
+    reasoningOptional: reasoningOptionalFor(thinkingConfig.mode),
+    ...thinkingConfig.mode === undefined ? {} : { thinkingMode: thinkingConfig.mode },
+    ...thinkingConfig.defaultValue === undefined ? {} : { thinkingDefault: thinkingConfig.defaultValue },
+    ...effortLevels === undefined ? {} : { effortLevels },
     ...capabilities === undefined ? {} : { capabilities },
     ...variants === undefined ? {} : { variants },
     ...defaultEffort === undefined ? {} : { defaultEffort },
-    ...raw.advisor_recommended === true ? { recommended: true } : {},
+    ...recommended ? { recommended: true } : {},
     ...contextWindowHints === undefined ? {} : { contextWindowHints },
+    ...hint === undefined ? {} : { hint },
+    ...reasoningSummary === undefined ? {} : { reasoningSummary },
   }
 }
 

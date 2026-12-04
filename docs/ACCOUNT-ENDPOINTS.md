@@ -161,8 +161,16 @@ The answer carries `providers[].config.models`, each with `name`,
 `attachment`, `reasoning`, `limit.context`, `limit.output` and `modalities`.
 
 On **2026-12-03** it carried **three** models — `MiniMax-M4`,
-`MiniMax-M3.1-Flash` and `MiniMax-M3` — with a 512,000-token default context
-and a 128,000-token output limit each.
+`MiniMax-M3.1-Flash` and `MiniMax-M3` — each with a 128,000-token output limit.
+The **default** context is not the same for all three: `M3` and `M3.1-Flash`
+report 512,000, while `M4` reports **400,000** and offers
+`context_window_options` of `[400000, 1000000]`. The plugin serves the largest
+window upstream offers, so all three are published at 1,000,000.
+
+Since **2026-12-04** the plugin asks for the catalog the way the desktop app
+does — `?region=<region>&buildEnv=prod` — so an answer upstream ever serves per
+environment is the answer this plugin gets. With and without the parameters the
+answer was byte-identical on that day, so nothing changes today.
 
 ### What the 2026-12-03 catalog added
 
@@ -176,18 +184,57 @@ The catalog now describes each model in considerably more detail.
 | `version` | the catalog's own version (`1.0`) |
 | `model.context_window_options` | every window the gateway accepts |
 | `model.context_window_option_hints` | a hint per window, e.g. `higher_usage` |
-| `model.thinking_config.mode` | `switchable` or `forced_on` |
+| `model.thinking_config.mode` | `switchable`, `forced_on`, `forced_off` or `hidden` |
 | `model.thinking_config.default_value` | whether reasoning is on by default |
 | `model.variants` | the thinking forms the desktop app offers |
 | `model.effort_options` | the reasoning effort levels the model serves |
 | `model.default_effort` | the effort used when the client names none |
 | `model.capabilities` | the attachment and body limits the model enforces |
 | `model.advisor_recommended` | whether upstream recommends the model |
+| `model.hint` | upstream's own free-text hint for the model |
+| `model.enabled` | `false` withholds the model from the picker |
+| `model.options.reasoningSummary` | how reasoning is summarised in the answer |
 
 `config.model_order` read `MiniMax-M4, MiniMax-M3.1-Flash, MiniMax-M3` on that
 day — the recommended model first — while the models themselves were keyed in
 a different order. The plugin now follows upstream's order rather than the
 order the models happen to be keyed in.
+
+### What the 3.1.23 app reads that the plugin did not (2026-12-04)
+
+Read out of the 3.1.23 bundle (`official-model-config-sync`,
+`model-availability`, `model-ref`), and mirrored in `src/catalog.ts`:
+
+- **Two spellings per field.** `context_window_options` / `contextWindowOptions`,
+  `context_window_option_hints` / `contextWindowOptionHints`,
+  `advisor_recommended` / `advisorRecommended`, `effort_options` /
+  `thinking.effortOptions`, `default_effort` / `thinking.defaultEffort`, and
+  `thinking_config.default_value` / `thinking_config.defaultValue`. When both
+  spellings are present and disagree, the app rejects the field outright — so
+  the plugin rejects it too rather than picking one.
+- **A model upstream marks `enabled: false` is withheld.** `model-availability`
+  filters on exactly that field, and `model_order` applies only to the models
+  that survive the filter.
+- **Two more thinking modes.** `forced_off` (reasoning must stay off; the app's
+  resolver answers `invalid parameter` for an enabled request) and `hidden` (no
+  thinking control is offered at all, and reasoning follows the model's own
+  `reasoning` flag at upstream's default effort). Reading either as "reasoning
+  is mandatory" was wrong in opposite directions.
+- **Validation that rejects a block rather than half-reading it.** An effort
+  list must be unique non-empty names, and a rejected list takes
+  `default_effort` with it; a default effort must be one of the declared
+  levels; a window hint must name a window the model actually offers and carry
+  the value `higher_usage`; a variant marked `disabled: true` is not a form the
+  request may name.
+- **Two more capability fields.** `max_images_per_request` (a per-request image
+  ceiling, separate from `max_attachments_count`) and
+  `support_json_object_output`.
+
+`options.reasoningSummary` is read and reported in the status document, but
+**neither applied nor shown**: pi-ai carries the equivalent on a per-request
+option (`thinkingDisplay`) that the plugin's provider profile does not reach, so
+sending nothing is honest and sending a guess would not be.
+
 
 ### The thinking forms
 
@@ -211,7 +258,9 @@ thinking={"type":"disabled"} on MiniMax-M4         -> 400 (same wording)
 ```
 
 `thinking_config.mode` is the field that states the rule — `switchable` for
-`M3`, `forced_on` for the other two — so that is what the plugin follows.
+`M3`, `forced_on` for the other two — so that is what the plugin follows. The
+app also accepts `forced_off` and `hidden` there since 3.1.23; neither appears
+in the live catalog yet, and the plugin handles both (see above).
 
 The **adaptive** form is the one that matters for the effort levels, and it
 works on all three models:
@@ -249,4 +298,9 @@ plugin invents none for it.
 These are the model's limits, and are separate from the plugin's own
 transport budget (20MiB of base64, a 2048px pixel budget, 1MiB per inline
 image). The smaller of the two is what a request may use.
+
+The 3.1.23 app's **built-in** catalog adds `max_images_per_request: 20` to
+these models, and reads `support_json_object_output` when the live answer
+declares it; the live endpoint declared neither on 2026-12-04, so the plugin
+reads both and shows what it finds rather than assuming the built-in numbers.
 

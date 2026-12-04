@@ -91,13 +91,13 @@ export {
   parsePlanSummary,
   parseOAuthDocument,
   parseRateLimitWindows,
+  readDesktopAuthState,
   readOAuthCredential,
-  refreshOAuthCredential,
-  writeOAuthCredential,
   MEMBERSHIP_PATH,
   MINIMAX_OAUTH_CLIENT_ID,
   REMAINS_PERCENT_PATH,
   type CreditSummary,
+  type DesktopAuthState,
   type OAuthCredential,
   type PlanSummary,
   type OAuthState,
@@ -288,6 +288,16 @@ function apply(ctx: Context) {
   let signinError: string | undefined
   /** Where the sign-in came from. */
   let loginSource: 'plugin' | 'desktop-app' | undefined
+  /**
+   * What the desktop app's own credential last read as.
+   *
+   * Kept because it is the only thing that can say *why* there is no usable
+   * credential: an expired grant, a store this plugin cannot read, or a
+   * credential file the app has moved on from. Without it the card would fall
+   * back to the legacy JWT's verdict, which is "not signed in" on every current
+   * install.
+   */
+  let desktopOauth: OAuthState | undefined
   /** Whether a device login is waiting to be authorized. */
   let loginPending = false
   /** Whether the server refused the plugin's own credential. */
@@ -377,6 +387,7 @@ function apply(ctx: Context) {
       }
     }
     const oauth = await ensureOAuthCredential(region, process.env)
+    desktopOauth = oauth
     if (oauth.state === 'signed-in') {
       loginSource = 'desktop-app'
       modelToken = oauth.credential.token
@@ -492,8 +503,9 @@ function apply(ctx: Context) {
    *
    * The account API needs the desktop app's own OAuth token, not the model
    * gateway's JWT, so this reads a second credential file. A stale token is
-   * refreshed through the app's own grant and written back in the app's own
-   * format, which keeps the app signed in.
+   * left stale on purpose: renewing it would mean writing a rotated pair back
+   * into a store the app now checks against its own state file, so the remedy is
+   * opening the app, which refreshes it there.
    */
   const refreshCredits = async (): Promise<void> => {
     const now = Date.now()
@@ -771,6 +783,13 @@ function apply(ctx: Context) {
         ...model.capabilities?.maxAttachmentsCount === undefined
           ? {}
           : { maxAttachments: model.capabilities.maxAttachmentsCount },
+        ...model.capabilities?.maxImagesPerRequest === undefined
+          ? {}
+          : { maxImages: model.capabilities.maxImagesPerRequest },
+        ...model.thinkingMode === undefined ? {} : { thinkingMode: model.thinkingMode },
+        ...model.thinkingDefault === undefined ? {} : { thinkingDefault: model.thinkingDefault },
+        ...model.hint === undefined ? {} : { hint: model.hint },
+        ...model.reasoningSummary === undefined ? {} : { reasoningSummary: model.reasoningSummary },
         ...state === undefined ? {} : { accessState: state.accessState },
       }
     })
@@ -953,6 +972,15 @@ function apply(ctx: Context) {
         daysRemaining: Math.ceil(remaining / (24 * 60 * 60 * 1000)),
         expiry: expiryLevel(current.claims),
       }
+    }
+    // The desktop app's own credential is the one current installs hold, so its
+    // verdict is the specific one: an expired grant is fixed by opening the app,
+    // a store this plugin cannot read needs a sign-in from the card, and a
+    // credential file the app has moved on from needs the app to settle it.
+    if (desktopOauth?.state === 'expired') return { state: 'expired', reason: 'desktop-token-expired' }
+    if (desktopOauth?.state === 'signed-out'
+      && (desktopOauth.reason === 'store-not-file' || desktopOauth.reason === 'inconsistent')) {
+      return { state: 'signed-out', reason: desktopOauth.reason }
     }
     const state = await readCredential()
     if (state.state === 'expired') return { state: 'expired' }

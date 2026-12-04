@@ -370,3 +370,82 @@ describe('the thinking requirement', () => {
     expect(descriptor.thinkingLevelMap).toBeUndefined()
   })
 })
+
+/**
+ * The two thinking modes the 3.1.23 app added.
+ *
+ * Both were read as "reasoning is mandatory" before, which is wrong in opposite
+ * directions: a `forced_off` model must never be asked to reason, and a
+ * `hidden` model must not be offered a control at all. The app's own resolver
+ * answers `invalid parameter` for a request that contradicts the mode, so the
+ * descriptor has to make the contradicting request impossible to send.
+ */
+describe('the thinking modes the 3.1.23 app added', () => {
+  beforeEach(() => {
+    lastProfiles = undefined
+  })
+
+  it('offers nothing but "off" for a model upstream forces reasoning off', () => {
+    // Upstream lists the `none-thinking` form, so the request may say so
+    // explicitly: `off` is left unmentioned, which is how pi-ai is told the
+    // level is supported, and every other level is hidden.
+    build(fakeCatalog([{
+      ...model('M-A'),
+      thinkingMode: 'forced_off',
+      variants: { adaptive: true, noneThinking: true },
+      effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
+    }]))
+    const descriptor = publishedDescriptors()[0]!
+    expect(descriptor.reasoning).toBe(true)
+    expect('off' in (descriptor.thinkingLevelMap ?? {})).toBe(false)
+    expect(descriptor.thinkingLevelMap).toEqual({
+      minimal: null,
+      low: null,
+      medium: null,
+      high: null,
+      xhigh: null,
+      max: null,
+    })
+    // The adaptive form is the one thing that could turn reasoning back on.
+    expect(descriptor.compat?.forceAdaptiveThinking).toBeUndefined()
+  })
+
+  it('publishes a forced-off model without reasoning when upstream lists no disabled form', () => {
+    // With no form to send, the only honest descriptor is one that does not
+    // reason: pi-ai then omits `thinking` altogether rather than sending a
+    // form the gateway refuses.
+    build(fakeCatalog([{
+      ...model('M-A'),
+      thinkingMode: 'forced_off',
+      variants: { adaptive: true, noneThinking: false },
+      effortLevels: ['default', 'high'],
+    }]))
+    const descriptor = publishedDescriptors()[0]!
+    expect(descriptor.reasoning).toBe(false)
+    expect(descriptor.thinkingLevelMap).toBeUndefined()
+    expect(descriptor.compat?.forceAdaptiveThinking).toBeUndefined()
+  })
+
+  it('offers no thinking control at all for a hidden model', () => {
+    // "Hidden" is upstream hiding the control: reasoning follows the model's
+    // own flag at upstream's default effort, and no level is the host's to
+    // choose — including the one that would turn reasoning off.
+    build(fakeCatalog([{
+      ...model('M-A'),
+      thinkingMode: 'hidden',
+      variants: { adaptive: true, noneThinking: true },
+      effortLevels: ['default', 'low', 'high'],
+    }]))
+    const descriptor = publishedDescriptors()[0]!
+    expect(descriptor.reasoning).toBe(true)
+    expect(descriptor.thinkingLevelMap).toEqual({
+      off: null,
+      minimal: null,
+      low: null,
+      medium: null,
+      high: null,
+      xhigh: null,
+      max: null,
+    })
+  })
+})

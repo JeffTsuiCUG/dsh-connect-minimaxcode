@@ -48,7 +48,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **Reuses the official adapter**: upstream speaks the standard Anthropic Messages protocol, so DSH's built-in provider is reused as is; tool calls, reasoning blocks and context compaction are all handled by DSH
 - **Works without the desktop app**: the plugin can sign in on its own with the OAuth device code flow; you confirm in your own browser and the plugin never sees a password
 - **Daily check-in**: MiniMax Code grants credits every day and the desktop app does **not** claim them for you; the plugin shows the seven-day cycle and can claim the day's grant
-- **Read-mostly**: apart from "refreshing an expired desktop app login state" and the sign-in you start yourself, the plugin does not write to or modify any MiniMax file
+- **Read-only towards the desktop app**: the plugin only **reads** the app's login state — it **never renews it and never writes it back**; apart from a sign-in you start yourself, it writes to and modifies no MiniMax file
 - **Follows the selected model**: the balance sits in the **composer tool row beside the model picker**, and is drawn **only while a MiniMax model is selected** — picking another connector's model hides it entirely instead of misleading you with MiniMax's balance
 - **An icon and two languages of its own**: a 48×48 SVG ships with the package, so the plugin page no longer shows the default placeholder; the title and the introduction come in Chinese and English, and the interface follows the host's language
 - **Image input**: models whose catalog entry declares the `image` input modality (`M4`, `M3`, `M3.1-Flash`) take pictures directly; the host's attachment service reads the image into request bytes, and the plugin only has to connect the durable reference to it
@@ -169,15 +169,15 @@ it means you are on **a commit older than `0.2.1`** (those versions did not comm
    |---|---|---|
    | Everything works | Both credentials are valid | — |
    | The model reports an auth error | The JWT has expired | **Sign in again** in MiniMax Code, then restart DSH |
-   | The credit pill says "login state expired" | The OAuth token expired | The plugin refreshes it with the app's own refresh token and writes it back; if the refresh fails, open the MiniMax Code desktop app once and let it refresh itself |
+   | The credit pill says "login state expired" | The OAuth token expired | The plugin does **not** refresh it for the app; open the MiniMax Code desktop app once and let it refresh the token itself |
 
    > An expired OAuth token does **not** affect model traffic: the JWT is still valid and the model works as usual — only the credit pill cannot fetch a balance for a while.
    >
-   > The refresh **rotates** the refresh token. The plugin therefore writes the new token pair back to the same file atomically, in the client's **original format**, and leaves `generation` unchanged — the client relies on it to decide "does this credential still belong to the current login", and raising it on its own would make the desktop app think the login came from another machine.
+   > The plugin no longer renews the app's token with the app's own refresh token. A renewal **rotates** the refresh token, so a successful renewal has to be written back; and since 3.1.23 the app trusts `auth.json` only when its `generation` matches the `auth-state.json` beside it, so writing back outside the app's own lock would leave the two files disagreeing and the app would report `error` and ask you to sign in again. **Reading costs the user nothing; renewing can cost them their login** — so when the token has expired, open the app once.
 
 ### About response latency
 
-These MiniMax models **require reasoning before any output and cannot turn it off**. Therefore:
+In today's catalog, `M4` and `M3.1-Flash` **require reasoning before any output and cannot turn it off** (`M3` declares its reasoning as switchable, on by default). Therefore:
 
 - There is a wait before the first character appears (measured: about 3 seconds for M3.1-Flash)
 - The reasoning is streamed back live as `thinking` blocks, so you can see the model "thinking" in the interface
@@ -190,7 +190,7 @@ If you care more about the immediacy of streaming feedback, keep one of DSH's of
 1. Read `~/.minimax/local-runtime.auth.json` (the plaintext login information the MiniMax Code app writes) and **parse its JWT in memory only**
 2. Call `GET /mavis/api/v1/models` to fetch the live model catalog (including context length, multimodal support, tool calling and other capability declarations)
 3. Register the `minimaxcode` provider, pointing at `POST /mavis/api/v1/llm/v1/messages` (the standard Anthropic Messages protocol)
-4. Read the OAuth token from `~/.minimax/auth/prod/<region>/mcode-public/auth.json` and refresh it when needed
+4. Read the OAuth token from `~/.minimax/auth/prod/<region>/mcode-public/auth.json` (**read-only, no renewal**), and read the `auth-state.json` beside it to judge whether that credential is still the app's current one
 5. Call `POST /matrix/api/v1/commerce/get_membership_info` for the credit balance, and hand it to the UI pill through the plugin's own status endpoint `/plugins/dsh-connect-minimaxcode/status`
 
 ### Four compatibility fixes for the gateway
@@ -201,7 +201,7 @@ These are the differences that had to be handled in practice, and they are the m
 |---|---|---|
 | 1 | The gateway only accepts `Authorization: Bearer`, while pi-ai sends `x-api-key` by default; the latter on its own returns `401 token is required` | Attach an `Authorization` header to the model descriptor (the gateway accepts both headers) |
 | 2 | The Anthropic SDK appends `/v1/messages` to `baseUrl` itself; if `baseUrl` already ends with `/v1`, the request path becomes `/v1/v1/messages` and the gateway returns `503 direct_route_not_configured` | Cut `baseUrl` before the version segment and let the SDK complete it |
-| 3 | Every model requires reasoning, and "disable reasoning" makes pi-ai send `thinking: {type: "disabled"}`, which the gateway rejects with `400 ... requires adaptive thinking` | Mark the "off" level as unsupported so the field is omitted (which the gateway accepts) |
+| 3 | A model upstream declares `forced_on` refuses to have reasoning disabled, and "disable reasoning" makes pi-ai send `thinking: {type: "disabled"}`, which the gateway rejects with `400 ... requires adaptive thinking` | Mark the "off" level as unsupported only for those models, so the field is omitted (which the gateway accepts); a `switchable` model keeps its "off" level |
 | 4 | Upstream now lists the `adaptive` thinking form for the models that declare `effort_options`, and takes the level in `output_config.effort`; pi-ai's default sends the budget form `thinking: {type: "enabled", budget_tokens}`, which carries **no** effort | Set `compat.forceAdaptiveThinking` for those models, so pi-ai sends `thinking: {type: "adaptive"}` with the level in `output_config.effort` (the gateway accepts it — see `docs/ACCOUNT-ENDPOINTS.md`) |
 
 The plugin contains **no** hardcoded token, account or API key.
@@ -409,19 +409,21 @@ done in 0.6.1 (see below).
 
 ### About token refresh
 
-The OAuth token is valid for about an hour and is refreshed automatically by the client. The plugin **only refreshes it once, with the refresh token the app already stored, when its own token has expired**, and writes the rotated new tokens back to the same file atomically, in the client's **original format** (with `generation` unchanged), so the desktop app's login state is unaffected. The plugin never starts a login, never signs out, and never calls any paid or subscription endpoint.
+The OAuth token is valid for about an hour and **the desktop app renews it itself**. The plugin is **read-only** here: it reads `auth.json`, and reads the `auth-state.json` beside it (since 3.1.23 the app records the current login's `generation`, `status` and `storeKind` there) to judge whether that credential still belongs to the app's current login. The plugin never starts a login, never signs out, and never calls any paid or subscription endpoint.
+
+> Why it no longer renews the token for the app: the authorization server **rotates** the refresh token, so a successful renewal has to be written back; and the app now trusts the credential only when `auth.json` and `auth-state.json` agree on `generation`, so writing back outside the app's own lock leaves the two files disagreeing and the app reports `error` and asks you to sign in again. **The cost**: when the app is closed and the token has expired, the plugin no longer renews it on its own — open the app once.
 
 > The conclusion of this section is the opposite of what 0.2.x reported ("the quota cannot be displayed"). The investigation at the time guessed endpoint paths from English semantics like `credits` / `quota` / `summary`, but the real API uses the `commerce` / `membership` vocabulary of the billing domain, so every guess missed; the path was later pinned down by reading the URL the desktop app really calls every day out of its own runtime logs (`%APPDATA%\MiniMax\logs\api-*.log`).
 
 ## Known limitations
 
 - **Only the China region (`agent.minimax.cn`) is supported**. Whether the international gateway works is **unverified** — please do not infer that other regions are supported from this.
-- **Reasoning must stay enabled**. All MiniMax models declare that they need reasoning and it cannot be turned off. The time to first token is therefore higher than for non-reasoning models.
+- **Whether reasoning can be turned off is declared per model upstream, and the plugin only follows it**. Today's catalog declares `M3` as `switchable` (it can be turned off) and `M4` and `M3.1-Flash` as `forced_on` (it cannot, so the time to first token is higher than for non-reasoning models); if upstream declares a model `forced_off` (it must stay off) or `hidden` (no thinking control is offered), the plugin publishes it that way and offers no level that would contradict the declaration.
 - **The model list is a built-in fallback when you are not signed in**. The picker still shows the two built-in entries `M3` and `M3.1-Flash` in that state, but they cannot really be called; once you sign in, the list switches to the live upstream catalog. Judge availability by the result of an actual call.
 - **Credits only cover the granted/purchased MiniMax Code credits**; they do not include the Open Platform wallet balance or the purchased credit pool, and the plugin never converts money into credits.
 - **The balance is an account-level number**, so the difference between two reads includes concurrent spend from the other MiniMax Code clients; the consumption of this machine alone is the token count and the equivalent cost in the pill.
 - **The equivalent cost is an estimate converted at the public price list**, not an actual charge; MiniMax publishes no exchange rate between tokens and credits.
-- **When the OAuth token expires the credit pill is temporarily unavailable**. With the desktop app's sign-in, open MiniMax Code once and let it refresh itself; with the plugin's own sign-in, the plugin renews it with its refresh token (the server rotates the refresh token, and the plugin writes the new pair back to its own file). This does not affect model traffic.
+- **When the OAuth token expires the credit pill is temporarily unavailable**. With the desktop app's sign-in, open MiniMax Code once and let it refresh itself (the plugin only reads; it does not refresh for the app); with the plugin's own sign-in, the plugin renews it with its own refresh token (the server rotates the refresh token, and the plugin writes the new pair back to its own file). This does not affect model traffic.
 - **The check-in needs an account that is entitled to it.** The check-in is an upstream entitlement; the plugin only presses the button for you. When the server says "not claimable now", the plugin says so — it does not retry or work around it.
 - **The automatic claim is off by default**, and it only asks when the server explicitly says the day can be claimed, at most once a day. Whether to turn it on, and whether that is within MiniMax's terms of service, is your call.
 - **No settings card is provided**. The plugin does not register a card on the DSH settings page; the interface it adds is a single pill in the composer tool row (**drawn only while this plugin's model is selected**) and a small card on the plugin page.
@@ -442,6 +444,119 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.10.0 (2026-12-04)
+
+> This is a **minor** release: it **adds** a user-visible quota-rule notice and
+> new model fields, and **changes** how the plugin treats the desktop app's
+> login state (**it no longer renews it for the app**). `status.models` only
+> **gains** fields, and no existing key changes meaning. **The one breaking
+> change is on the module's export surface**: `refreshOAuthCredential` and
+> `writeOAuthCredential` are gone — their entire purpose was to write into the
+> desktop app's credential file, which is exactly what this release stopped
+> doing.
+
+#### What upstream changed
+
+Read from this machine's **MiniMax Code 3.1.23** (`app.asar`) and re-measured
+against the upstream APIs (China region) on 2026-12-04:
+
+- **The APIs themselves did not change at all**: 118 model-catalog paths, 39
+  membership paths, 11 `credit/details` paths, 12 `token_plan_credit` paths and
+  26 `usage_summary` paths, byte-for-byte identical to the 12-03 baseline. What
+  changed is **how the app reads those answers**.
+- **`thinking_config.mode` gained two values**: `forced_off` (reasoning must
+  stay off) and `hidden` (no thinking control is offered). The plugin used to
+  recognise only `switchable` / `forced_on` and treated everything else as
+  "reasoning forced on" — for these two values that is **wrong in the opposite
+  direction**.
+- **Some fields have two spellings**: `contextWindowOptions` /
+  `contextWindowOptionHints` / `advisorRecommended`, and
+  `thinking.effortOptions` / `thinking.defaultEffort`; when both spellings are
+  present and disagree, the app **drops the whole field**.
+- **The app filters out models with `enabled: false`**, and `model_order` only
+  applies to what survives the filter.
+- **The app's validation rejects whole blocks**: a level list with duplicates or
+  non-strings is dropped entirely, and `default_effort` goes with it; a window
+  hint must point at a window the model really offers and its value must be
+  `higher_usage`; a thinking form marked `disabled: true` in `variants` is not
+  usable.
+- **`capabilities` gained two keys**: `max_images_per_request` (a per-request
+  image ceiling, which is not the same thing as the attachment count) and
+  `support_json_object_output`.
+- **The app's credential gained a state file**: `auth-state.json` (`status` /
+  `storeKind` / `generation` / `expiresAtMs`). The app trusts `auth.json` only
+  when its `generation` matches, and reports `error` when it does not.
+- **The catalog request carries parameters**: the app asks for the model
+  catalog with `?region=<region>&buildEnv=prod`. With and without them, the
+  answer on 12-04 was byte-for-byte identical.
+
+#### Added
+
+- **A notice that "the weekly allowance is not the 5-hour allowance"**: on Go /
+  Explore / Build, **M4, image and video draw on the weekly allowance only and
+  leave the 5-hour window untouched**, while every other model draws on both;
+  on Scale every model is weekly-only. The notice has one wording per
+  `plan.tier` and appears in the plugin page's Plan box and in the pill's
+  detail panel (the rule comes from the
+  [official usage rules](https://platform.minimax.io/docs/m-plan/usage-rules)
+  and the [M Plan overview](http://platform.minimax.cn/docs/m-plan/intro), not
+  from the plugin).
+- **The catalog is requested the way the app requests it**:
+  `?region=<region>&buildEnv=prod`. The day upstream answers differently per
+  environment, the plugin gets the same answer the app does.
+- **The model list shows more upstream fields**: the per-request image ceiling
+  (`max_images_per_request`) and upstream's own `hint` text.
+- **M4 is in the price list**: the equivalent-cost conversion now covers
+  `MiniMax-M4` (input ¥5 / output ¥20 / cache read ¥0.3, per million tokens,
+  official China-region prices). **No** high tier was invented for it — only
+  M3's ">512k doubles" rule is published.
+- **Both spellings are read**, and a conflict drops the whole field exactly as
+  the app does; `thinking.effortOptions` / `thinking.defaultEffort` are read
+  too.
+- **Models with `enabled: false` no longer appear in the picker**.
+
+#### Fixed
+
+- **`forced_off` / `hidden` are no longer treated as "reasoning forced on"**: a
+  `forced_off` model offers only "off" — if upstream lists a `none-thinking`
+  form the request carries `thinking: {type: "disabled"}`, and if it does not
+  the model is published as one that does not reason; a `hidden` model is given
+  **no level at all** (not even "off"). The app's own parser answers `invalid
+  parameter` to a request that contradicts the mode, so the plugin has to make
+  that request **impossible to send**.
+- **The plugin no longer renews the desktop app's token** (the most important
+  behaviour change in this release): a renewal rotates the refresh token, so a
+  successful one has to be written back; and since 3.1.23 the app validates
+  `generation` against `auth-state.json`, so writing back outside the app's
+  lock leaves the two files disagreeing and the app reports `error` and asks
+  you to sign in again. **The cost**: when the app is closed and the token has
+  expired, the plugin no longer renews it on its own — open the app once. The
+  plugin now **reads** `auth-state.json` and gives a specific reason
+  (`desktop-token-expired` / `store-not-file` / `inconsistent`) instead of one
+  vague "expired" — and the plugin page shows that sentence.
+- **The wrong record was read when the credential file held several**: it used
+  to take `Object.values(records)[0]`; it now prefers the record whose
+  `clientId` is `mcode-public` and whose `generation` matches the app's state
+  file.
+- **Validation now matches the app's**: a duplicated or invalid level list, a
+  hint pointing at a window that does not exist, and a thinking form marked
+  `disabled` are no longer half-read and half-used.
+
+#### Deliberately not done
+
+- **The full "locked renewal + write `auth-state.json` in step + handle the
+  `refresh/` log" protocol was not implemented**. It would have to cooperate
+  with the app's cross-process lock, and a failure could still cost the user
+  their login; read-only is the only approach that cannot break the login
+  state.
+- **`options.reasoningSummary` is not sent upstream**: pi-ai carries it in each
+  request's `thinkingDisplay`, and the plugin's provider profile cannot reach
+  that option. **Read and reported in `status.models`, but neither sent nor
+  shown in the interface** — sending a guessed value is worse than not sending
+  one.
+- **M3's reasoning switch was not changed**: it is still `switchable` and
+  behaves as in 0.9.0.
 
 ### 0.9.0 (2026-12-03)
 

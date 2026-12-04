@@ -58,9 +58,23 @@ export function messagesUrl(region: MinimaxRegion): string {
   return `${chatBaseUrl(region)}/v1/messages`
 }
 
+/**
+ * The build environment the catalog is asked for.
+ *
+ * The desktop app sends `region` and `buildEnv` beside the request (its
+ * `official-model-config-sync`, measured in the 3.1.23 app on 2026-12-04), and
+ * the plugin now sends the same pair so an answer upstream ever serves per
+ * environment is the answer this plugin gets. With and without the parameters
+ * the answer was byte-identical on that day, so this changes nothing today.
+ */
+export const CATALOG_BUILD_ENV = 'prod'
+
 /** Base URL of the authoritative model catalog on a region gateway. */
 export function catalogUrl(region: MinimaxRegion): string {
-  return `${MINIMAX_GATEWAYS[region]}/mavis/api/v1/models`
+  const url = new URL(`${MINIMAX_GATEWAYS[region]}/mavis/api/v1/models`)
+  url.searchParams.set('region', region)
+  url.searchParams.set('buildEnv', CATALOG_BUILD_ENV)
+  return url.toString()
 }
 
 /** Default data directory, honouring the app's own override variables. */

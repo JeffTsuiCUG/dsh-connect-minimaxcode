@@ -169,6 +169,53 @@ describe('parseCatalog', () => {
     expect(models[3]!.reasoningOptional).toBeUndefined()
   })
 
+  it('carries the four thinking modes the 3.1.23 app accepts', () => {
+    // `forced_off` and `hidden` were added beside the two that were there
+    // before. Reading both as "reasoning is mandatory" would be wrong in
+    // opposite directions, so the mode itself is carried through.
+    const models = parseCatalog({
+      providers: [{
+        providerId: 'minimax',
+        config: {
+          models: {
+            'MiniMax-A': { name: 'A', reasoning: true, thinking_config: { mode: 'forced_off' } },
+            'MiniMax-B': { name: 'B', reasoning: true, thinking_config: { mode: 'hidden' } },
+            'MiniMax-C': { name: 'C', reasoning: true, thinking_config: { mode: 'switchable' } },
+            'MiniMax-D': { name: 'D', reasoning: true, thinking_config: { mode: 'forced_on' } },
+          },
+        },
+      }],
+    })
+    expect(models.map(model => model.thinkingMode)).toEqual(['forced_off', 'hidden', 'switchable', 'forced_on'])
+    // Neither of the new modes answers "can reasoning be turned off", so the
+    // derived two-valued view stays silent rather than guessing.
+    expect(models[0]!.reasoningOptional).toBeUndefined()
+    expect(models[1]!.reasoningOptional).toBeUndefined()
+  })
+
+  it('reads the thinking default only when upstream sends the string form', () => {
+    // The app accepts `default_value` as the string 'true' or 'false' and
+    // rejects anything else, so a boolean there is not coerced into one.
+    const models = parseCatalog({
+      providers: [{
+        providerId: 'minimax',
+        config: {
+          models: {
+            'MiniMax-A': { name: 'A', thinking_config: { mode: 'switchable', default_value: 'true' } },
+            'MiniMax-B': { name: 'B', thinking_config: { mode: 'switchable', default_value: 'false' } },
+            'MiniMax-C': { name: 'C', thinking_config: { mode: 'switchable', default_value: true } },
+            'MiniMax-D': { name: 'D', thinking_config: { mode: 'switchable', defaultValue: 'true' } },
+          },
+        },
+      }],
+    })
+    expect(models[0]!.thinkingDefault).toBe(true)
+    expect(models[1]!.thinkingDefault).toBe(false)
+    expect(models[2]!.thinkingDefault).toBeUndefined()
+    // The camelCase twin the app also reads is accepted.
+    expect(models[3]!.thinkingDefault).toBe(true)
+  })
+
   it('records the effort levels upstream declares', () => {
     // Recorded, not acted on: pi-ai's level mapping still dispatches the
     // budget form for these models, so the names change no request yet.
@@ -248,7 +295,11 @@ describe('MinimaxCatalog', () => {
     expect(catalog.current()).toHaveLength(3)
     expect(fetchImpl).toHaveBeenCalledOnce()
     const [url, init] = fetchImpl.mock.calls[0] as unknown as [string, { headers: Record<string, string> }]
-    expect(url).toBe('https://agent.minimax.cn/mavis/api/v1/models')
+    // The desktop app asks for the catalog with `region` and `buildEnv`
+    // beside it (its `official-model-config-sync`, measured in the 3.1.23 app
+    // on 2026-12-04), so the plugin asks the same way: an answer upstream ever
+    // serves per environment is then the answer this plugin gets.
+    expect(url).toBe('https://agent.minimax.cn/mavis/api/v1/models?region=cn&buildEnv=prod')
     expect(init.headers.authorization).toBe('Bearer test-token')
   })
 
@@ -494,5 +545,194 @@ describe('the 2026-12-03 catalog', () => {
       'MiniMax-M3.1-Flash',
       'MiniMax-M3',
     ])
+  })
+})
+
+/**
+ * What the 3.1.23 app reads that this plugin did not read before.
+ *
+ * Every rule here is the app's own, taken from its `official-model-config-sync`
+ * and `model-availability` in the 3.1.23 bundle (measured 2026-12-04): the
+ * camelCase twins, the effort fields inside the `thinking` block, the per-model
+ * `enabled` flag, and the validation that rejects a block outright rather than
+ * half-reading it.
+ */
+describe('the fields the 3.1.23 app reads', () => {
+  /** One MiniMax model, read from the given raw entry. */
+  function read(raw: Record<string, unknown>): CatalogModel {
+    const models = parseCatalog({
+      providers: [{ providerId: 'minimax', config: { models: { 'MiniMax-X': raw } } }],
+    })
+    expect(models).toHaveLength(1)
+    return models[0]!
+  }
+
+  it('reads the camelCase twins upstream may send instead', () => {
+    // The window and recommendation fields have a top-level camelCase twin;
+    // the effort fields have theirs inside the `thinking` block.
+    const model = read({
+      name: 'X',
+      limit: { context: 400000 },
+      contextWindowOptions: [400000, 1000000],
+      contextWindowOptionHints: { '1000000': 'higher_usage' },
+      advisorRecommended: true,
+      thinking: { effortOptions: ['default', 'high'], defaultEffort: 'high' },
+    })
+    expect(model.contextWindow).toBe(1000000)
+    expect(model.contextWindowHints).toEqual({ '1000000': 'higher_usage' })
+    expect(model.recommended).toBe(true)
+    expect(model.effortLevels).toEqual(['default', 'high'])
+    expect(model.defaultEffort).toBe('high')
+  })
+
+  it('rejects a field whose two spellings disagree', () => {
+    // The app throws on the pair, which drops the field; reading either one
+    // would be a guess about which of the two upstream meant.
+    const model = read({
+      name: 'X',
+      limit: { context: 400000 },
+      context_window_options: [400000],
+      contextWindowOptions: [1000000],
+      effort_options: ['default'],
+      thinking: { effortOptions: ['high'] },
+    })
+    expect(model.contextWindow).toBe(400000)
+    expect(model.effortLevels).toBeUndefined()
+  })
+
+  it('reads the effort fields from the thinking block', () => {
+    const model = read({
+      name: 'X',
+      thinking: { effortOptions: ['default', 'low', 'high'], defaultEffort: 'low' },
+    })
+    expect(model.effortLevels).toEqual(['default', 'low', 'high'])
+    expect(model.defaultEffort).toBe('low')
+  })
+
+  it('drops a default effort the model does not declare', () => {
+    // The app refuses a default that names a level the model does not serve,
+    // so publishing it would advertise something the gateway answers with 400.
+    const model = read({
+      name: 'X',
+      effort_options: ['default', 'low'],
+      default_effort: 'max',
+    })
+    expect(model.effortLevels).toEqual(['default', 'low'])
+    expect(model.defaultEffort).toBeUndefined()
+  })
+
+  it('rejects an effort list that repeats or misnames a level', () => {
+    expect(read({ name: 'X', effort_options: ['low', 'low'] }).effortLevels).toBeUndefined()
+    expect(read({ name: 'X', effort_options: ['low', 3] }).effortLevels).toBeUndefined()
+    // The app refuses to read a default beside a list it rejected: a default
+    // chosen from a list that never arrived is a default nobody declared.
+    const withDefault = read({ name: 'X', effort_options: ['low', 'low'], default_effort: 'low' })
+    expect(withDefault.effortLevels).toBeUndefined()
+    expect(withDefault.defaultEffort).toBeUndefined()
+  })
+
+  it('withholds a model upstream marks disabled', () => {
+    // `model-availability` filters on exactly this field, so serving it here
+    // would offer a model the account cannot reach.
+    const models = parseCatalog({
+      providers: [{
+        providerId: 'minimax',
+        config: {
+          model_order: ['MiniMax-A', 'MiniMax-B'],
+          models: {
+            'MiniMax-A': { name: 'A', enabled: false },
+            'MiniMax-B': { name: 'B' },
+          },
+        },
+      }],
+    })
+    expect(models.map(model => model.id)).toEqual(['MiniMax-B'])
+  })
+
+  it('reads the per-request image ceiling and the JSON-object capability', () => {
+    const model = read({
+      name: 'X',
+      capabilities: {
+        max_attachments_count: 4,
+        max_images_per_request: 20,
+        support_json_object_output: true,
+      },
+    })
+    expect(model.capabilities).toEqual({
+      maxAttachmentsCount: 4,
+      maxImagesPerRequest: 20,
+      supportJsonObjectOutput: true,
+    })
+  })
+
+  it('reads upstream’s own hint and reasoning-summary setting', () => {
+    const model = read({ name: 'X', hint: '  更省额度  ', options: { reasoningSummary: 'auto' } })
+    expect(model.hint).toBe('更省额度')
+    expect(model.reasoningSummary).toBe('auto')
+  })
+
+  it('rejects a window hint that names a window the model does not offer', () => {
+    // The app rejects the whole block for this, so a half-read block would
+    // tell the person a window costs more than upstream says it does.
+    const model = read({
+      name: 'X',
+      limit: { context: 400000 },
+      context_window_options: [400000, 1000000],
+      context_window_option_hints: { '2000000': 'higher_usage' },
+    })
+    expect(model.contextWindowHints).toBeUndefined()
+  })
+
+  it('rejects a window hint that is not higher_usage', () => {
+    const model = read({
+      name: 'X',
+      limit: { context: 400000 },
+      context_window_options: [400000, 1000000],
+      context_window_option_hints: { '1000000': 'cheaper' },
+    })
+    expect(model.contextWindowHints).toBeUndefined()
+  })
+
+  it('skips a thinking form upstream marks disabled', () => {
+    // The app refuses a request that names a disabled variant, so counting it
+    // here would offer a form the gateway answers with a refusal.
+    const model = read({
+      name: 'X',
+      reasoning: true,
+      variants: {
+        'none-thinking': { thinking: { type: 'disabled' }, disabled: true },
+        thinking: { thinking: { type: 'adaptive' } },
+      },
+    })
+    expect(model.variants).toEqual({ adaptive: true, noneThinking: false })
+  })
+
+  it('treats a changed thinking mode as a changed catalog', () => {
+    const catalog = new MinimaxCatalog()
+    const base = fallback('MiniMax-M3.1-Flash')
+    expect(catalog.set([base], 'live')).toBe(true)
+    expect(catalog.set([{ ...base, thinkingMode: 'hidden' }], 'live')).toBe(true)
+  })
+
+  it('treats every newly read upstream field as a catalog change', () => {
+    // Each of these reaches the descriptor or the card, so a change upstream has
+    // to invalidate what the host already resolved — otherwise the picker keeps
+    // serving the old answer until the plugin restarts.
+    const catalog = new MinimaxCatalog()
+    const base = fallback('MiniMax-M3.1-Flash')
+    expect(catalog.set([base], 'live')).toBe(true)
+    const patches: Partial<CatalogModel>[] = [
+      { capabilities: { ...base.capabilities, maxImagesPerRequest: 20 } },
+      { capabilities: { ...base.capabilities, supportJsonObjectOutput: true } },
+      { hint: 'a new upstream hint' },
+      { reasoningSummary: 'detailed' },
+      { thinkingDefault: false },
+      { contextWindowHints: { '1000000': 'higher_usage' } },
+    ]
+    for (const patch of patches) {
+      expect(catalog.set([{ ...base, ...patch }], 'live')).toBe(true)
+      // Put the catalog back, so the next patch is the only difference left.
+      expect(catalog.set([base], 'live')).toBe(true)
+    }
   })
 })

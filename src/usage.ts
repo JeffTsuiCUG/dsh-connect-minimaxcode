@@ -45,10 +45,19 @@ export interface ModelPrice {
   cacheRead: number
 }
 
-/** The published domestic prices of the models this plugin serves. */
+/**
+ * The published domestic prices of the models this plugin serves.
+ *
+ * `MiniMax-M4` was added on 2026-12-04 from MiniMax's own domestic price list
+ * (输入 5 元 / 输出 20 元 / 缓存读取 0.3 元，每百万 tokens). No second, larger
+ * tier is published for it, so none is invented here — a doubled price for a
+ * request the upstream bills at the base rate would be a wrong number, not a
+ * careful one.
+ */
 export const MODEL_PRICES: Readonly<Record<string, ModelPrice>> = {
   'MiniMax-M3.1-Flash': { input: 1.0, output: 4.0, cacheRead: 0.1 },
   'MiniMax-M3': { input: 2.1, output: 8.4, cacheRead: 0.42 },
+  'MiniMax-M4': { input: 5.0, output: 20.0, cacheRead: 0.3 },
 }
 
 /** The tier boundary above which M3 costs twice as much. */
@@ -59,7 +68,8 @@ export const M3_LARGE_TIER_TOKENS = 512_000
  *
  * M3 is billed in two tiers: requests above 512k input tokens cost double.
  * The tier is decided by the billed input, which is the uncached input plus
- * the cache read.
+ * the cache read. M4 publishes one rate only, so its price does not move with
+ * the input size.
  */
 export function priceFor(model: string, billedInputTokens: number): ModelPrice | undefined {
   const price = MODEL_PRICES[model]

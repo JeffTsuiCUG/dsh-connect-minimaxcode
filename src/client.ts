@@ -195,8 +195,22 @@ interface StatusDocument {
     recommended?: boolean
     effortLevels?: string[]
     maxAttachments?: number
+    /** How many images one request may carry, when upstream declares a ceiling. */
+    maxImages?: number
+    /** Upstream's own free-text hint for the model. */
+    hint?: string
     accessState?: string
   }[]
+  /**
+   * Why the credential or the balance is not usable, in the status route's own
+   * words.
+   *
+   * It names the specific reason — the desktop app's grant has expired, the app
+   * keeps its login somewhere this plugin cannot read, or the app's two files
+   * disagree — and what to do about it, so the page can say more than
+   * "unavailable".
+   */
+  hint?: string
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
@@ -372,6 +386,8 @@ interface GenerationFailure {
     usageRanking: '用量排名前 {percent}%',
     usageBestDay: '最活跃的一天 {date}',
     planNoSubscription: '未订阅 M Plan（仅积分包），因此没有限额窗口',
+    quotaNoticeModels: 'M4、图片、视频只消耗周额度，不占用 5 小时额度；其他模型两个额度都消耗。',
+    quotaNoticeAll: 'Scale 档：所有模型都只消耗周额度，不占用 5 小时额度。',
     displayTitle: '显示',
     showPill: '在对话输入框显示积分余额',
     diagnosticsTitle: '诊断信息',
@@ -399,6 +415,7 @@ interface GenerationFailure {
     modelRecommended: '推荐',
     modelEfforts: '思考档位 {levels}',
     modelAttachments: '最多 {count} 个附件',
+    modelImages: '最多 {count} 张图片',
     generateTitle: '生成',
     generateImage: '图片',
     generateVideo: '视频',
@@ -487,6 +504,8 @@ interface GenerationFailure {
     usageRanking: 'Top {percent}% by usage',
     usageBestDay: 'Busiest day {date}',
     planNoSubscription: 'No M Plan subscription (credits only), so there are no usage windows',
+    quotaNoticeModels: 'M4, image and video draw on the weekly allowance only — the 5-hour window does not apply to them. Every other model draws on both.',
+    quotaNoticeAll: 'Scale: every model draws on the weekly allowance only — the 5-hour window does not apply.',
     displayTitle: 'Display',
     showPill: 'Show the credit balance in the composer',
     diagnosticsTitle: 'Diagnostics',
@@ -515,6 +534,7 @@ interface GenerationFailure {
     modelRecommended: 'Recommended',
     modelEfforts: 'effort {levels}',
     modelAttachments: 'up to {count} attachments',
+    modelImages: 'up to {count} images',
     generateTitle: 'Generate',
     generateImage: 'Image',
     generateVideo: 'Video',
@@ -762,6 +782,23 @@ interface GenerationFailure {
       }
 
       /**
+       * Which window a request actually draws on.
+       *
+       * The two windows on the card are not interchangeable: on the Go,
+       * Explore and Build plans M4, image and video models spend the weekly
+       * allowance only and leave the 5-hour window untouched, while every other
+       * model spends both — so a 5-hour window that still reads low says nothing
+       * about an M4 conversation. On Scale every model is weekly-only. The rule
+       * is the plan's, not the plugin's, so it is stated per tier rather than
+       * once for everyone; an account without a plan has no windows to explain.
+       */
+      function quotaNotice(t: (key: string, params?: Record<string, unknown>) => string, plan?: StatusDocument['plan']): unknown {
+        if (plan === undefined || plan.active !== true) return null
+        const scale = typeof plan.tier === 'string' && plan.tier.trim().toLowerCase() === 'scale'
+        return h('div', { style: mutedStyle, 'data-minimax-quota-notice': true }, t(scale ? 'quotaNoticeAll' : 'quotaNoticeModels'))
+      }
+
+      /**
        * The sentence that says what to do about a failed generation call.
        *
        * The kind is the server's verdict on what the failure *is*, and each
@@ -983,7 +1020,12 @@ interface GenerationFailure {
                 model.maxAttachments === undefined
                   ? undefined
                   : t('modelAttachments', { count: model.maxAttachments }),
+                model.maxImages === undefined
+                  ? undefined
+                  : t('modelImages', { count: model.maxImages }),
                 model.accessState === undefined ? undefined : model.accessState,
+                // Upstream's own words about the model, shown as it sent them.
+                model.hint === undefined || model.hint.length === 0 ? undefined : model.hint,
               ].filter(part => part !== undefined).join(' · ')),
           )),
         )
@@ -1046,6 +1088,7 @@ interface GenerationFailure {
                   row(t('usageTotal'), `${tokens(usage.inputTokens + usage.outputTokens + usage.cacheReadTokens)} tokens(≈¥${money(usage.estimatedCny)})`))
                 : null,
               planNotice(t, status?.rateLimit),
+              quotaNotice(t, status?.plan),
               credits_!.updatedAtMs !== undefined
                 ? h('div', { style: mutedStyle }, t('updated', { time: new Date(credits_!.updatedAtMs).toLocaleTimeString() }))
                 : null,
@@ -1879,6 +1922,13 @@ interface GenerationFailure {
               h('div', { style: rowStyle },
                 h('span', null, t('unavailable')),
                 h('span', null, credits_?.state === 'expired' ? t('expired') : '')),
+              // The reason, in the status route's own words: an expired desktop
+              // grant is fixed by opening the app once, and a store this plugin
+              // cannot read needs a sign-in from the card. Saying only
+              // "unavailable" would send the reader the wrong way.
+              status?.hint === undefined
+                ? null
+                : h('div', { style: mutedStyle, 'data-minimax-hint': true }, status.hint),
               loginBlock(t, login, refresh),
             ),
             // The generation panel does not need the balance: it spends the
@@ -1931,7 +1981,11 @@ interface GenerationFailure {
                     : []),
                 ...(windows.length > 0
                   ? windows
-                  : [rateLimitFallback(t, status?.rateLimit)])),
+                  : [rateLimitFallback(t, status?.rateLimit)]),
+                // Which window a request draws on is the plan's rule, and it
+                // differs per model — the reason a 5-hour window can read low
+                // while an M4 conversation is still spending.
+                quotaNotice(t, status?.plan)),
               // The activity, above the rest of the grid: it says what a
               // request costs right now, which is the first thing worth
               // knowing before sending one.

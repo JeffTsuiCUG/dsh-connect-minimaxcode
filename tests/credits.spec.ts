@@ -7,19 +7,22 @@
  * balance, and how a missing split is handled.
  */
 
+import { mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   MinimaxCredits,
   ensureOAuthCredential,
   expiresInMs,
   fetchCreditLots,
-  needsRefresh,
   parseActivityNotice,
   parseCreditLots,
   parseCreditSummary,
   parseModelAccess,
   parseOAuthDocument,
   parsePlanSummary,
+  readDesktopAuthState,
   readOAuthCredential,
   summarizeExpiry,
   type OAuthCredential,
@@ -85,11 +88,59 @@ describe('token lifetime', () => {
   it('counts the remaining lifetime', () => {
     expect(expiresInMs(CREDENTIAL, 1_800_000_000_000 - 5000)).toBe(5000)
   })
+})
 
-  it('wants a refresh shortly before expiry', () => {
-    // Five minutes of life left is still plenty; one minute is not.
-    expect(needsRefresh(CREDENTIAL, 1_800_000_000_000 - 5 * 60_000)).toBe(false)
-    expect(needsRefresh(CREDENTIAL, 1_800_000_000_000 - 60_000)).toBe(true)
+describe('which record of a credential document is read', () => {
+  /** A document with two records: an older sign-in beside a newer one. */
+  const twoRecords = JSON.stringify({
+    schemaVersion: 1,
+    records: {
+      'older key': {
+        accessToken: 'mmoat_older',
+        clientId: 'mcode-public',
+        expiresAtMs: 1_800_000_000_000,
+        generation: 153,
+      },
+      'newer key': {
+        accessToken: 'mmoat_newer',
+        clientId: 'mcode-public',
+        expiresAtMs: 1_800_000_000_000,
+        generation: 154,
+      },
+    },
+  })
+
+  it('prefers the record the app currently considers current', () => {
+    // Reading the first record by position is how a working machine ends up
+    // reporting someone else's token once a file holds more than one sign-in.
+    const state = parseOAuthDocument(twoRecords, 1_700_000_000_000, { generation: 154 })
+    expect(state.state === 'signed-in' && state.credential.token).toBe('mmoat_newer')
+    const older = parseOAuthDocument(twoRecords, 1_700_000_000_000, { generation: 153 })
+    expect(older.state === 'signed-in' && older.credential.token).toBe('mmoat_older')
+  })
+
+  it('prefers the record issued to this plugin’s client', () => {
+    const state = parseOAuthDocument(JSON.stringify({
+      schemaVersion: 1,
+      records: {
+        'other client': { accessToken: 'mmoat_other', clientId: 'someone-else', expiresAtMs: 1_800_000_000_000 },
+        'ours': { accessToken: 'mmoat_ours', clientId: 'mcode-public', expiresAtMs: 1_800_000_000_000 },
+      },
+    }), 1_700_000_000_000)
+    expect(state.state === 'signed-in' && state.credential.token).toBe('mmoat_ours')
+  })
+
+  it('still reads a document with one record, with nothing to choose between', () => {
+    const state = parseOAuthDocument(credentialDocument(), 1_700_000_000_000)
+    expect(state.state === 'signed-in' && state.credential.token).toBe('mmoat_example')
+  })
+
+  it('reports a document whose records carry no token', () => {
+    const state = parseOAuthDocument(JSON.stringify({
+      schemaVersion: 1,
+      records: { key: { accessToken: '', clientId: 'mcode-public' } },
+    }))
+    expect(state).toEqual({ state: 'signed-out', reason: 'not-signed-in' })
   })
 })
 
@@ -376,7 +427,42 @@ describe('the account fields the upstream added on 2026-12-03', () => {
   })
 })
 
-describe('readOAuthCredential', () => {
+describe('the desktop app credential is read, never renewed', () => {
+  /** A data directory holding the app's credential file, and its state file. */
+  async function useAppStore(options: {
+    credential?: Record<string, unknown>
+    state?: Record<string, unknown>
+  } = {}): Promise<{ env: NodeJS.ProcessEnv; credentialPath: string }> {
+    const dir = await mkdtemp(join(tmpdir(), 'mmx-credits-'))
+    const namespace = join(dir, 'auth', 'prod', 'cn', 'mcode-public')
+    await mkdir(namespace, { recursive: true })
+    const credentialPath = join(namespace, 'auth.json')
+    await writeFile(credentialPath, JSON.stringify({
+      schemaVersion: 1,
+      records: {
+        key: {
+          schemaVersion: 1,
+          accessToken: 'mmoat_example',
+          refreshToken: 'mmort_example',
+          clientId: 'mcode-public',
+          scopes: ['agent.default'],
+          audience: 'agent-backend',
+          expiresAtMs: 1_800_000_000_000,
+          generation: 584,
+          ...options.credential,
+        },
+      },
+    }), 'utf8')
+    if (options.state !== undefined) {
+      await writeFile(
+        join(namespace, 'auth-state.json'),
+        JSON.stringify({ schemaVersion: 2, ...options.state }),
+        'utf8',
+      )
+    }
+    return { env: { MINIMAX_DATA_DIR: dir }, credentialPath }
+  }
+
   it('reports a missing app rather than throwing', async () => {
     const state = await readOAuthCredential('cn', { MINIMAX_DATA_DIR: 'D:/does-not-exist' })
     expect(state.state).toBe('signed-out')
@@ -385,5 +471,64 @@ describe('readOAuthCredential', () => {
   it('leaves a signed-out account alone', async () => {
     const state = await ensureOAuthCredential('cn', { MINIMAX_DATA_DIR: 'D:/does-not-exist' })
     expect(state.state).toBe('signed-out')
+  })
+
+  it('serves a credential the app and its state file agree on', async () => {
+    const { env } = await useAppStore({ state: { status: 'authenticated', storeKind: 'file', generation: 584 } })
+    const state = await ensureOAuthCredential('cn', env, 1_700_000_000_000)
+    expect(state.state).toBe('signed-in')
+  })
+
+  it('leaves the app’s own files byte-identical, whatever it reads', async () => {
+    // Nothing here writes: the app validates its credential against its own
+    // state file, so a pair written from outside would leave the app reporting
+    // an error and asking for a fresh sign-in.
+    const { env, credentialPath } = await useAppStore({
+      state: { status: 'authenticated', storeKind: 'file', generation: 584 },
+    })
+    const before = await readFile(credentialPath, 'utf8')
+    await ensureOAuthCredential('cn', env, 1_900_000_000_000)
+    expect(await readFile(credentialPath, 'utf8')).toBe(before)
+  })
+
+  it('reports an expired grant rather than renewing it', async () => {
+    const { env } = await useAppStore({ state: { status: 'authenticated', storeKind: 'file', generation: 584 } })
+    const state = await ensureOAuthCredential('cn', env, 1_900_000_000_000)
+    expect(state.state).toBe('expired')
+  })
+
+  it('reports a credential the app keeps somewhere this plugin cannot read', async () => {
+    const { env } = await useAppStore({ state: { status: 'authenticated', storeKind: 'keychain', generation: 584 } })
+    expect(await ensureOAuthCredential('cn', env, 1_700_000_000_000))
+      .toEqual({ state: 'signed-out', reason: 'store-not-file' })
+  })
+
+  it('reports a credential file the app has moved on from', async () => {
+    // The app trusts a credential only when both files name the same sign-in;
+    // sending the older one is sending a token the app itself rejects.
+    const { env } = await useAppStore({ state: { status: 'authenticated', storeKind: 'file', generation: 585 } })
+    expect(await ensureOAuthCredential('cn', env, 1_700_000_000_000))
+      .toEqual({ state: 'signed-out', reason: 'inconsistent' })
+  })
+
+  it('treats a credential the app is replacing as expired', async () => {
+    const { env } = await useAppStore({ state: { status: 'refreshing', storeKind: 'file', generation: 584 } })
+    const state = await ensureOAuthCredential('cn', env, 1_700_000_000_000)
+    expect(state.state).toBe('expired')
+  })
+
+  it('reports no sign-in when the app says there is none', async () => {
+    const { env } = await useAppStore({ state: { status: 'anonymous', storeKind: 'file', generation: 584 } })
+    expect(await ensureOAuthCredential('cn', env, 1_700_000_000_000))
+      .toEqual({ state: 'signed-out', reason: 'not-signed-in' })
+  })
+
+  it('falls back to the credential file when the app keeps no state file', async () => {
+    // An install older than 3.1.23 has none, and its absence is not a problem:
+    // the credential file alone is then the whole answer.
+    const { env } = await useAppStore()
+    expect(await readDesktopAuthState('cn', env)).toBeUndefined()
+    const state = await ensureOAuthCredential('cn', env, 1_700_000_000_000)
+    expect(state.state).toBe('signed-in')
   })
 })

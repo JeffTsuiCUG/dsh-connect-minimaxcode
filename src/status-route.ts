@@ -209,6 +209,16 @@ export interface ModelStatus {
   effortLevels?: string[]
   /** How many attachments one request may carry. */
   maxAttachments?: number
+  /** How many images one request may carry, when upstream declares a ceiling. */
+  maxImages?: number
+  /** Upstream's own thinking mode, when it names one this plugin knows. */
+  thinkingMode?: 'switchable' | 'forced_on' | 'forced_off' | 'hidden'
+  /** Whether reasoning is on by default, when upstream says so. */
+  thinkingDefault?: boolean
+  /** Upstream's own free-text hint for the model. */
+  hint?: string
+  /** Upstream's own reasoning-summary setting, reported rather than applied. */
+  reasoningSummary?: string
   /** The upstream's own access state for this model, when it says. */
   accessState?: string
 }
@@ -398,6 +408,12 @@ const HINTS: Record<string, string> = {
   malformed: '登录令牌格式无法解析。请在 MiniMax Code 中重新登录后重启 DSH。',
   'credential-revoked': '登录凭据已被服务器撤销，模型请求无法通过。请点击下方登录按钮重新登录 MiniMax Code。',
   'credential-expired': '登录凭据已过期。请点击下方登录按钮重新登录 MiniMax Code。',
+  // The desktop app's grant is the plugin's to read but not to renew: renewing
+  // it would mean writing into a store the app validates against its own state
+  // file, so the app is what has to refresh it.
+  'desktop-token-expired': 'MiniMax Code 桌面 App 的登录态已过期。请打开一次 MiniMax Code 桌面 App 让它自行刷新令牌，然后重试。',
+  'store-not-file': 'MiniMax Code 把登录态存放在本插件读不到的凭据库里。请点击下方登录按钮，用设备码登录 MiniMax Code。',
+  inconsistent: 'MiniMax Code 的登录文件与它当前的登录不一致（App 可能正在刷新，或已经重新登录）。请打开一次桌面 App 后重试。',
 }
 
 /**

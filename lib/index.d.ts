@@ -141,6 +141,24 @@ interface ModelCapabilities {
   supportFilesApi?: boolean;
   /** Where a file is uploaded, when the files API is supported. */
   filesApiUploadEndpoint?: string;
+  /**
+   * How many images one request may carry.
+   *
+   * Upstream added this beside the attachment limits (the app's own catalog
+   * declares 20 for the models it ships). It is a *per-request image ceiling*
+   * and is not the same number as {@link maxAttachmentsCount}: an attachment
+   * may be a video or a file, so the two limits apply to different things and
+   * both are enforced.
+   */
+  maxImagesPerRequest?: number;
+  /**
+   * Whether the model accepts a JSON-object response format.
+   *
+   * Declared per model since the 3.1.23 app; the plugin reports it rather than
+   * acting on it, because the host — not this plugin — decides the response
+   * format a request asks for.
+   */
+  supportJsonObjectOutput?: boolean;
 }
 /**
  * The thinking request forms upstream declares for one model.
@@ -161,6 +179,21 @@ interface ThinkingVariants {
   /** Upstream lists a form that turns reasoning off. */
   noneThinking: boolean;
 }
+/**
+ * The thinking modes upstream declares in `thinking_config.mode`.
+ *
+ * The app's own reader accepts exactly these four and drops the field for
+ * anything else (measured in the 3.1.23 app on 2026-12-04), so a mode this
+ * plugin does not know is read as "upstream said nothing" rather than guessed
+ * at.
+ *
+ * - `switchable` — reasoning may be turned on and off.
+ * - `forced_on` — reasoning is mandatory; a disabled form is refused.
+ * - `forced_off` — reasoning must stay off; an enabled form is refused.
+ * - `hidden` — no thinking control is offered at all, and reasoning follows
+ *   the model's own `reasoning` flag at upstream's default effort.
+ */
+type ThinkingMode = 'switchable' | 'forced_on' | 'forced_off' | 'hidden';
 /** One model as the upstream describes it. */
 interface CatalogModel {
   id: string;
@@ -193,8 +226,28 @@ interface CatalogModel {
    * it with `400 ... requires adaptive thinking` (both measured against the live
    * gateway on 2026-11-10). Absent means upstream did not say, which is read as
    * "reasoning is mandatory".
+   *
+   * This is the derived, two-valued view kept for the models that only ever
+   * said one of those two things; {@link thinkingMode} is the full answer and
+   * is what the adapter decides on.
    */
   reasoningOptional?: boolean;
+  /**
+   * Upstream's own `thinking_config.mode`, when it names one this plugin knows.
+   *
+   * Read since the 3.1.23 app added `forced_off` and `hidden` to the two modes
+   * that were there before: treating both as "reasoning is mandatory" would be
+   * wrong in opposite directions, so the mode itself is carried.
+   */
+  thinkingMode?: ThinkingMode;
+  /**
+   * Upstream's `thinking_config.default_value`, when it says one.
+   *
+   * The app accepts only the *strings* `'true'` and `'false'` here and reads a
+   * `switchable` model's default reasoning state from it, so anything else is
+   * left unread rather than coerced.
+   */
+  thinkingDefault?: boolean;
   /**
    * The reasoning effort levels upstream declares (`effort_options`).
    *
@@ -206,6 +259,16 @@ interface CatalogModel {
    * still be recognised and passed through.
    */
   effortLevels?: string[];
+  /** Upstream's own free-text hint for the model, when it sends one. */
+  hint?: string;
+  /**
+   * Upstream's `options.reasoningSummary`, when it sends one.
+   *
+   * Reported, not applied: it describes how reasoning is summarised in the
+   * answer, and pi-ai carries that on a per-request option the plugin's
+   * profile does not reach.
+   */
+  reasoningSummary?: string;
 }
 /** Provider id registered with DSH, distinct from the upstream one. */
 declare const MINIMAXCODE_PROVIDER_ID = "minimaxcode";
@@ -303,7 +366,12 @@ declare const MEMBERSHIP_PATH = "/matrix/api/v1/commerce/get_membership_info";
  * key, since the documented path needs one.
  */
 declare const REMAINS_PERCENT_PATH = "/backend/account/token_plan/remains_percent";
-/** The OAuth credential the account endpoints accept. */
+/**
+ * The OAuth credential the account endpoints accept.
+ *
+ * `loginEpoch` is the app's own marker for the sign-in this credential belongs
+ * to; it is read only to describe the record, never written back.
+ */
 interface OAuthCredential {
   /** The `mmoat_` bearer token. */
   token: string;
@@ -317,10 +385,17 @@ interface OAuthCredential {
   scopes: string[];
   /** Audience the token was issued for. */
   audience: string;
-  /** The app's login generation; preserved verbatim on write-back. */
+  /** The app's login generation; the app only trusts a credential that matches its own. */
   generation?: number;
 }
-/** Why the account data may be unavailable. */
+/**
+ * Why the account data may be unavailable.
+ *
+ * `store-not-file` and `inconsistent` are the two states the 3.1.23 app's own
+ * state file makes visible: a credential the app keeps somewhere this plugin
+ * cannot read, and a credential file that no longer belongs to the app's
+ * current sign-in.
+ */
 type OAuthState = {
   state: 'signed-in';
   credential: OAuthCredential;
@@ -329,15 +404,53 @@ type OAuthState = {
   credential: OAuthCredential;
 } | {
   state: 'signed-out';
-  reason: 'app-missing' | 'not-signed-in' | 'unreadable' | 'malformed';
+  reason: 'app-missing' | 'not-signed-in' | 'unreadable' | 'malformed' | 'store-not-file' | 'inconsistent';
 };
+/**
+ * What the app's `auth-state.json` says about the credential beside it.
+ *
+ * The app added the file in 3.1.23 and trusts a stored credential only when the
+ * two agree, so this is the app's own verdict on whether the credential file is
+ * the one in use.
+ */
+interface DesktopAuthState {
+  /** The app's own status word, e.g. `authenticated`, `refreshing`, `anonymous`. */
+  status?: string;
+  /** Where the app keeps the credential; `file` is the only kind it ships today. */
+  storeKind?: string;
+  /** The login generation the app currently considers current. */
+  generation?: number;
+  /** When the credential the state describes expires, in milliseconds. */
+  expiresAtMs?: number;
+  /** The build environment the sign-in belongs to. */
+  buildEnv?: string;
+  /** The region the sign-in belongs to. */
+  region?: string;
+  /** The client the sign-in belongs to. */
+  clientId?: string;
+}
+/** Which record of a credential document to read, when the caller knows. */
+interface OAuthRecordPreference {
+  /** The client the record must have been issued to. */
+  clientId?: string;
+  /** The login generation the record must carry. */
+  generation?: number;
+}
 /**
  * Parse the app's credential document.
  *
  * The record key is generated per install, so the record is found by value
- * rather than by a hard-coded name.
+ * rather than by a hard-coded name — and, where the caller knows more, by the
+ * client and generation it belongs to. A file can hold more than one record
+ * (an older sign-in beside a newer one), and reading the first one by position
+ * is how a working machine ends up reporting someone else's token.
+ *
+ * @param text - Raw file contents.
+ * @param now - Clock, injected so expiry is testable.
+ * @param preferred - Which record to prefer, when the caller knows.
+ * @returns The credential, or why there is none.
  */
-declare function parseOAuthDocument(text: string, now?: number): OAuthState;
+declare function parseOAuthDocument(text: string, now?: number, preferred?: OAuthRecordPreference): OAuthState;
 /**
  * Read the desktop app's OAuth credential.
  *
@@ -345,33 +458,32 @@ declare function parseOAuthDocument(text: string, now?: number): OAuthState;
  * not signed in, is a normal condition the UI renders rather than an error the
  * host logs on every request.
  */
-declare function readOAuthCredential(region: MinimaxRegion, env?: NodeJS.ProcessEnv, now?: number): Promise<OAuthState>;
+declare function readOAuthCredential(region: MinimaxRegion, env?: NodeJS.ProcessEnv, now?: number, preferred?: OAuthRecordPreference): Promise<OAuthState>;
 /**
- * Exchange the stored refresh token for a fresh access token.
+ * Read the app's own sign-in state, when it keeps one.
  *
- * The authorization server rotates the refresh token, so the new pair is
- * written back into the app's own file, in the app's own format, with an
- * atomic replace. `generation` is left untouched on purpose: the app uses it
- * to decide whether a stored credential still belongs to its own login, and
- * raising it would make the app believe it had been signed in elsewhere.
+ * The file arrived in app 3.1.23; an older install has none, and its absence is
+ * not a problem — the credential file alone is then the whole answer.
+ *
+ * @returns The state, or `undefined` when there is no readable state file.
  */
-declare function refreshOAuthCredential(region: MinimaxRegion, credential: OAuthCredential, env?: NodeJS.ProcessEnv, now?: number, fetchImpl?: typeof fetch): Promise<OAuthState>;
+declare function readDesktopAuthState(region: MinimaxRegion, env?: NodeJS.ProcessEnv): Promise<DesktopAuthState | undefined>;
 /**
- * Write a rotated credential back into the app's store.
+ * Read the credential the account endpoints may be called with.
  *
- * The document is rewritten as a whole so the app's own reader keeps seeing
- * the shape it wrote, and the replace is atomic so a crash mid-write cannot
- * leave a truncated credential file behind.
- */
-declare function writeOAuthCredential(region: MinimaxRegion, credential: OAuthCredential, env?: NodeJS.ProcessEnv): Promise<void>;
-/**
- * Read the credential, refreshing it when it is close to expiry.
+ * This is a read and nothing else: an expired token stays expired, because
+ * renewing it would mean writing a rotated pair back into a store the app now
+ * validates against its own state file. What the app's state file adds is the
+ * reason — a credential the app is not currently using, a store this plugin
+ * cannot read, or a sign-in the app is in the middle of replacing — so the card
+ * can say which of those it is instead of showing a bare expiry.
  *
- * A refresh is only attempted for a credential the app already stored, and
- * only when it is actually stale: a fresh token is left alone, so the plugin
- * never competes with the app for the same grant.
+ * @param region - Region whose credential file to read.
+ * @param env - Environment used to locate the data directory.
+ * @param now - Clock, injected so expiry is testable.
+ * @returns The credential, or why there is none.
  */
-declare function ensureOAuthCredential(region: MinimaxRegion, env?: NodeJS.ProcessEnv, now?: number, fetchImpl?: typeof fetch): Promise<OAuthState>;
+declare function ensureOAuthCredential(region: MinimaxRegion, env?: NodeJS.ProcessEnv, now?: number): Promise<OAuthState>;
 /** The credit balance the desktop app shows. */
 interface CreditSummary {
   /** Remaining credits, free plus purchased. */
@@ -759,14 +871,23 @@ interface ModelPrice {
   output: number;
   cacheRead: number;
 }
-/** The published domestic prices of the models this plugin serves. */
+/**
+ * The published domestic prices of the models this plugin serves.
+ *
+ * `MiniMax-M4` was added on 2026-12-04 from MiniMax's own domestic price list
+ * (输入 5 元 / 输出 20 元 / 缓存读取 0.3 元，每百万 tokens). No second, larger
+ * tier is published for it, so none is invented here — a doubled price for a
+ * request the upstream bills at the base rate would be a wrong number, not a
+ * careful one.
+ */
 declare const MODEL_PRICES: Readonly<Record<string, ModelPrice>>;
 /**
  * The price for one model at one input size.
  *
  * M3 is billed in two tiers: requests above 512k input tokens cost double.
  * The tier is decided by the billed input, which is the uncached input plus
- * the cache read.
+ * the cache read. M4 publishes one rate only, so its price does not move with
+ * the input size.
  */
 declare function priceFor(model: string, billedInputTokens: number): ModelPrice | undefined;
 /**
@@ -1243,6 +1364,16 @@ interface ModelStatus {
   effortLevels?: string[];
   /** How many attachments one request may carry. */
   maxAttachments?: number;
+  /** How many images one request may carry, when upstream declares a ceiling. */
+  maxImages?: number;
+  /** Upstream's own thinking mode, when it names one this plugin knows. */
+  thinkingMode?: 'switchable' | 'forced_on' | 'forced_off' | 'hidden';
+  /** Whether reasoning is on by default, when upstream says so. */
+  thinkingDefault?: boolean;
+  /** Upstream's own free-text hint for the model. */
+  hint?: string;
+  /** Upstream's own reasoning-summary setting, reported rather than applied. */
+  reasoningSummary?: string;
   /** The upstream's own access state for this model, when it says. */
   accessState?: string;
 }
@@ -1675,4 +1806,4 @@ declare const inject: string[];
  */
 declare function apply(ctx: Context): void;
 //#endregion
-export { type AuthState, type CatalogModel, type CatalogSource, type Credential, type CreditSummary, DEFAULT_IMAGE_AREA, DEFAULT_IMAGE_ASPECT_RATIO, DEVICE_CODE_GRANT, DEVICE_CODE_PATH, type DeviceLoginState, EMPTY_USAGE, FALLBACK_MODELS, IMAGE_MODEL_SPECS, MEMBERSHIP_PATH, MINIMAXCODE_PROVIDER_ID, MINIMAX_ACTION_PATH, MINIMAX_AUTH_FILENAME, MINIMAX_DATA_DIR, MINIMAX_GATEWAYS, MINIMAX_IMAGES_DIRNAME, MINIMAX_OAUTH_CLIENT_ID, MINIMAX_REGIONS, MINIMAX_STATUS_PATH, MINIMAX_STREAM_IDLE_TIMEOUT_MS, MODEL_PRICES, MinimaxCatalog, MinimaxCredits, type MinimaxRegion, type ModelUsage, type OAuthCredential, type OAuthState, PLUGIN_CREDENTIAL_FILENAME, PLUGIN_STATE_FILENAME, type PlanSummary, type PluginCredential, type PluginState, REMAINS_PERCENT_PATH, type RateLimitWindows, SIGNIN_CLAIM_PATH, SIGNIN_CLAIM_RESULT, SIGNIN_CYCLE_DAYS, SIGNIN_DAY_STATUS, SIGNIN_PANEL_PATH, type SigninClaim, type SigninDay, type SigninPanel, type StatusDocument, type TokenClaims, UsageMeter, apply, authPath, bearerToken, buildAuxiliaryReply, catalogUrl, chatBaseUrl, claimSignin, createMinimaxCodeAdapter, dataDir, daysRemaining, decodeClaims, deletePluginCredential, detectAuxiliaryPurpose, dshHome, ensureOAuthCredential, estimateCny, expiresInMs, expiryLevel, extractImagePrompt, fetchCreditSummary, fetchMembershipDocument, fetchRateLimitWindows, fetchSigninPanel, formatImageResponseMarkdown, inject, isImageGenerationModel, listImageModels, localDay, makePkce, materializeGeneratedImages, name, normalizeAspectRatio, normalizeImageArea, parseAuthDocument, parseCatalog, parseCreditSummary, parseImagePromptDirectives, parseOAuthDocument, parsePlanSummary, parseRateLimitWindows, parseSigninClaim, parseSigninPanel, pluginCredentialPath, pluginStatePath, pollDeviceLogin, priceFor, readCredential, readOAuthCredential, readPluginCredential, readPluginState, refreshOAuthCredential, refreshPluginCredential, resolveCanonicalImageModelId, resolveImageModelInfo, saveImageToLocalDir, startDeviceLogin, statusDocument, streamImageModelCall, stripInjectedBlocks, timezoneId, writeOAuthCredential, writePluginCredential, writePluginState };
+export { type AuthState, type CatalogModel, type CatalogSource, type Credential, type CreditSummary, DEFAULT_IMAGE_AREA, DEFAULT_IMAGE_ASPECT_RATIO, DEVICE_CODE_GRANT, DEVICE_CODE_PATH, type DesktopAuthState, type DeviceLoginState, EMPTY_USAGE, FALLBACK_MODELS, IMAGE_MODEL_SPECS, MEMBERSHIP_PATH, MINIMAXCODE_PROVIDER_ID, MINIMAX_ACTION_PATH, MINIMAX_AUTH_FILENAME, MINIMAX_DATA_DIR, MINIMAX_GATEWAYS, MINIMAX_IMAGES_DIRNAME, MINIMAX_OAUTH_CLIENT_ID, MINIMAX_REGIONS, MINIMAX_STATUS_PATH, MINIMAX_STREAM_IDLE_TIMEOUT_MS, MODEL_PRICES, MinimaxCatalog, MinimaxCredits, type MinimaxRegion, type ModelUsage, type OAuthCredential, type OAuthState, PLUGIN_CREDENTIAL_FILENAME, PLUGIN_STATE_FILENAME, type PlanSummary, type PluginCredential, type PluginState, REMAINS_PERCENT_PATH, type RateLimitWindows, SIGNIN_CLAIM_PATH, SIGNIN_CLAIM_RESULT, SIGNIN_CYCLE_DAYS, SIGNIN_DAY_STATUS, SIGNIN_PANEL_PATH, type SigninClaim, type SigninDay, type SigninPanel, type StatusDocument, type TokenClaims, UsageMeter, apply, authPath, bearerToken, buildAuxiliaryReply, catalogUrl, chatBaseUrl, claimSignin, createMinimaxCodeAdapter, dataDir, daysRemaining, decodeClaims, deletePluginCredential, detectAuxiliaryPurpose, dshHome, ensureOAuthCredential, estimateCny, expiresInMs, expiryLevel, extractImagePrompt, fetchCreditSummary, fetchMembershipDocument, fetchRateLimitWindows, fetchSigninPanel, formatImageResponseMarkdown, inject, isImageGenerationModel, listImageModels, localDay, makePkce, materializeGeneratedImages, name, normalizeAspectRatio, normalizeImageArea, parseAuthDocument, parseCatalog, parseCreditSummary, parseImagePromptDirectives, parseOAuthDocument, parsePlanSummary, parseRateLimitWindows, parseSigninClaim, parseSigninPanel, pluginCredentialPath, pluginStatePath, pollDeviceLogin, priceFor, readCredential, readDesktopAuthState, readOAuthCredential, readPluginCredential, readPluginState, refreshPluginCredential, resolveCanonicalImageModelId, resolveImageModelInfo, saveImageToLocalDir, startDeviceLogin, statusDocument, streamImageModelCall, stripInjectedBlocks, timezoneId, writePluginCredential, writePluginState };

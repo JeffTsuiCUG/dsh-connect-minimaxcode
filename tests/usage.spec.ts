@@ -41,6 +41,24 @@ describe('estimateCny', () => {
     expect(large?.input).toBe(4.2)
   })
 
+  it('prices M4 at the published domestic rate', () => {
+    const cny = estimateCny('MiniMax-M4', {
+      ...EMPTY_USAGE,
+      inputTokens: 1_000_000,
+      outputTokens: 1_000_000,
+      cacheReadTokens: 1_000_000,
+    })
+    // 5.00 + 20.00 + 0.30 元 per million tokens
+    expect(cny).toBeCloseTo(25.3, 6)
+  })
+
+  it('does not move M4 into a second tier', () => {
+    // Only M3 publishes a doubled rate above 512k input; inventing one for M4
+    // would report a number nobody is billed.
+    expect(priceFor('MiniMax-M4', 512_000)).toEqual({ input: 5, output: 20, cacheRead: 0.3 })
+    expect(priceFor('MiniMax-M4', 512_001)).toEqual({ input: 5, output: 20, cacheRead: 0.3 })
+  })
+
   it('counts cached reads as input for the tier decision', () => {
     const cny = estimateCny('MiniMax-M3', { ...EMPTY_USAGE, cacheReadTokens: 600_000 })
     expect(cny).toBeCloseTo(0.84 * 0.6, 6)

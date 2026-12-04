@@ -24,6 +24,43 @@ It is also what the **account endpoints** take — membership, the credit
 ledger, the usage profile, and the credit-package summary that hands out the
 open-platform key.
 
+### The state file beside the credential (app 3.1.23 and later)
+
+`auth-state.json` sits next to `auth.json` in the same directory and says which
+sign-in the app currently considers current:
+
+```json
+{ "schemaVersion": 2, "status": "authenticated", "storeKind": "file",
+  "generation": 584, "expiresAtMs": 1796428274576 }
+```
+
+The app trusts a stored credential **only** when the two agree on `generation`,
+and answers `error` when they do not. The plugin reads the file and reports what
+it finds rather than acting on it:
+
+| What the plugin sees | What the card says |
+| --- | --- |
+| the two files agree | signed in |
+| the credential has expired | open the app once, so it refreshes its own token |
+| `status` is `refreshing` / `authorizing` | the same — the app is replacing it right now |
+| `storeKind` is not `file` | sign in from the card (device code) |
+| the generations disagree | open the app once, so it settles its own state |
+
+**The plugin no longer renews the desktop app's token.** It used to exchange the
+stored refresh token and write the rotated pair back. That is no longer safe:
+the authorization server rotates the refresh token, so a successful refresh
+*must* be written back — and since 3.1.23 a pair written from outside the app's
+own lock leaves the two files disagreeing, so the app reports `error` and asks
+for a fresh sign-in. Reading costs the user nothing; refreshing could cost them
+their login. The remedy for an expired token is therefore to open the app once,
+which refreshes it there.
+
+A credential file can also hold more than one record — an older sign-in beside
+a newer one. The plugin reads the record issued to `mcode-public` and, when the
+state file names one, the record whose `generation` matches it; reading the
+first record by position is how a working machine ends up reporting someone
+else's token.
+
 ## The plugin's own login (the fallback)
 
 With no desktop app on the machine, the plugin starts an OAuth device flow
@@ -59,7 +96,8 @@ endpoints at all:
 
 ## What the plugin never does
 
-- It never writes to the desktop app's files.
+- It never writes to the desktop app's files, and never renews the desktop
+  app's token — see the state file section above for why.
 - It never prints a token. The plugin's own state file holds the OAuth
   credential; the open-platform key is held in memory only.
 - It does not start a login of its own unless the card is pressed.
