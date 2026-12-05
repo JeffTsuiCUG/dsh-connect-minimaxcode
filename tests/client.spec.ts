@@ -17,6 +17,12 @@ import { describe, expect, it } from 'vitest'
 
 const CLIENT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', 'client.js')
 
+/** Format a timestamp the way the interface does: the local day. */
+function ymd(value: number): string {
+  const date = new Date(value)
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+}
+
 /** The status document the pill reads. */
 const STATUS = {
   credits: {
@@ -307,36 +313,125 @@ describe('client bundle', () => {
     expect(tree).toMatch(/11[,.]?326[.,]88/)
   })
 
+  /**
+   * The plugin page, rendered once the status route has answered.
+   *
+   * Without a `t` prop the page falls back to its own copy, so the text read
+   * here is the one a reader sees.
+   */
+  async function pageWith(extra: Record<string, unknown>): Promise<string> {
+    const loaded = loadClient({ ...STATUS, ...extra })
+    const harness = reactHarness()
+    const plugin = loaded.registrations[0]!.factory(() => harness.react)
+    let rendered: ((props: unknown) => unknown) | undefined
+    plugin.apply({
+      slots: {
+        inject: (_name: string, register: () => unknown) => register(),
+        register: (_options: unknown, component: (props: unknown) => unknown) => {
+          rendered = component
+          return () => {}
+        },
+      },
+      locale: { register: () => {}, bind: () => (key: string) => key },
+      effect: (effect: () => unknown) => effect(),
+    })
+    harness.render(rendered!, { view: 'page' })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    return JSON.stringify(harness.render(rendered!, { view: 'page' }))
+  }
+
   it('states the plan rule on the plugin page too', async () => {
     // The same sentence has to reach the page's Plan box: a reader who only
     // opens the page must not be left with a low 5-hour window and no reason
     // for it.
-    const page = async (plan: unknown): Promise<string> => {
-      const loaded = loadClient({ ...STATUS, plan })
-      const harness = reactHarness()
-      const plugin = loaded.registrations[0]!.factory(() => harness.react)
-      let rendered: ((props: unknown) => unknown) | undefined
-      plugin.apply({
-        slots: {
-          inject: (_name: string, register: () => unknown) => register(),
-          register: (_options: unknown, component: (props: unknown) => unknown) => {
-            rendered = component
-            return () => {}
-          },
-        },
-        locale: { register: () => {}, bind: () => (key: string) => key },
-        effect: (effect: () => unknown) => effect(),
-      })
-      // Without a `t` prop the page falls back to its own copy, so the text
-      // read here is the one a reader sees.
-      harness.render(rendered!, { view: 'page' })
-      await new Promise(resolve => setTimeout(resolve, 10))
-      return JSON.stringify(harness.render(rendered!, { view: 'page' }))
-    }
+    expect(await pageWith({ plan: { active: true, tier: 'Go' } })).toContain('M4、图片、视频只消耗周额度')
+    expect(await pageWith({ plan: { active: true, tier: 'Scale' } })).toContain('所有模型都只消耗周额度')
+    expect(await pageWith({})).not.toContain('只消耗周额度')
+  })
 
-    expect(await page({ active: true, tier: 'Go' })).toContain('M4、图片、视频只消耗周额度')
-    expect(await page({ active: true, tier: 'Scale' })).toContain('所有模型都只消耗周额度')
-    expect(await page(undefined)).not.toContain('只消耗周额度')
+  it('shows the reset cards, when they expire and when to use one', async () => {
+    // A reset card starts a new window once the old one is spent, so the
+    // deadline and the moment to use it are the two facts worth showing.
+    const day = 86_400_000
+    const now = Date.now()
+    const cards = {
+      count: 3,
+      cards: [
+        { id: '711799', label: 'M4发布', expiresAtMs: now + 3 * day },
+        { id: '786602', sourceType: 'mcode_signin', expiresAtMs: now + 5 * day },
+        { id: '999', expiresAtMs: now + 7 * day },
+      ],
+    }
+    const tree = await pageWith({
+      plan: { active: true, tier: 'Go' },
+      resetCards: cards,
+      rateLimit: {
+        state: 'ok',
+        interval: { usedPercent: 19, startAtMs: now, resetAtMs: now + 5 * 3600_000 },
+        weekly: { usedPercent: 29, startAtMs: now, resetAtMs: now + 7 * day },
+      },
+    })
+    expect(tree).toContain('重置卡')
+    expect(tree).toContain('持有 3 张')
+    // The upstream's own label says why the card was issued.
+    expect(tree).toContain('M4发布')
+    // Each card carries its own deadline: a card without one is a card
+    // nobody can plan around.
+    expect(tree).toContain(ymd(now + 3 * day))
+    expect(tree).toContain(ymd(now + 5 * day))
+    expect(tree).toContain(ymd(now + 7 * day))
+    // A card the upstream did not label still gets a name, and never an empty
+    // row: the upstream's own source type, or a name of the plugin's own.
+    expect(tree).toMatch(/"data-minimax-reset-card":"786602"[^]*?"mcode_signin"/)
+    expect(tree).toMatch(/"data-minimax-reset-card":"999"[^]*?"重置卡"/)
+    expect(tree).toContain('额度用完后可用它重置限额窗口')
+  })
+
+  it('says the allowance is spent when the short window is used up', async () => {
+    const now = Date.now()
+    const spent = (hours: number) => pageWith({
+      plan: { active: true, tier: 'Go' },
+      resetCards: { count: 1, cards: [{ id: '1', expiresAtMs: now + 3 * 86_400_000 }] },
+      rateLimit: {
+        state: 'ok',
+        interval: { usedPercent: 100, startAtMs: now, resetAtMs: now + hours * 3600_000 },
+        weekly: { usedPercent: 29, startAtMs: now, resetAtMs: now + 7 * 86_400_000 },
+      },
+    })
+    expect(await spent(5)).toContain('5h 限额已用完，现在可以用它重置')
+    // The window's length is the server's: a three-hour plan must not be told
+    // that its allowance ran out five hours in.
+    expect(await spent(3)).toContain('3h 限额已用完，现在可以用它重置')
+  })
+
+  it('leaves the days out when the subscription has already ended', async () => {
+    const tree = await pageWith({ plan: { active: true, tier: 'Go', expiresAtMs: Date.now() - 3 * 86_400_000 } })
+    expect(tree).toContain('到期')
+    expect(tree).not.toContain('还有')
+  })
+
+  it('says nothing about the expiry when upstream states none', async () => {
+    const tree = await pageWith({ plan: { active: true, tier: 'Go' } })
+    expect(tree).toContain('Go')
+    expect(tree).not.toContain('还有')
+  })
+
+  it('shows the reset cards in the pill detail too', async () => {
+    const now = Date.now()
+    const pill = await pillDetail({
+      ...STATUS,
+      resetCards: { count: 1, cards: [{ id: '711799', label: 'M4发布', expiresAtMs: now + 3 * 86_400_000 }] },
+    })
+    expect(pill).toContain('持有 1 张')
+    expect(pill).toContain('M4发布')
+    expect(pill).toContain(ymd(now + 3 * 86_400_000))
+  })
+
+  it('counts the days left on the subscription', async () => {
+    // The date is what the upstream states; the days are what a reader acts
+    // on, so the plan box carries both.
+    const tree = await pageWith({ plan: { active: true, tier: 'Go', expiresAtMs: Date.now() + 6 * 86_400_000 } })
+    expect(tree).toContain('还有 6 天')
   })
 
   it('says why the balance cannot be read', async () => {

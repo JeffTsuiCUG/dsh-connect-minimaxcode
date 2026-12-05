@@ -211,6 +211,19 @@ interface StatusDocument {
    * "unavailable".
    */
   hint?: string
+  /**
+   * The reset cards the account holds, when it holds any.
+   *
+   * A reset card starts a new limit window once the old one is spent, so the
+   * deadline is the fact worth having: a card that expires unused is a card
+   * the account never really had.
+   */
+  resetCards?: {
+    count: number
+    cards: { id: string; label?: string; sourceType?: string; expiresAtMs: number }[]
+  }
+  /** Why the reset cards could not be read, when they could not. */
+  resetCardsError?: string
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
@@ -410,6 +423,14 @@ interface GenerationFailure {
     failureUpstreamDetail: '上游原文',
     planGeneric: 'M Plan 订阅',
     planExpires: '{date} 到期',
+    planExpiresIn: '{date} 到期（还有 {days} 天）',
+    resetCardsTitle: '重置卡',
+    resetCardsCount: '持有 {count} 张',
+    resetCardGeneric: '重置卡',
+    resetCardExpires: '{date} 到期',
+    resetCardReminder: '额度用完后可用它重置限额窗口',
+    resetCardReminderNow: '{window} 限额已用完，现在可以用它重置',
+    resetCardsError: '重置卡读取失败（{error}）',
     activityTitle: '限时活动',
     modelsTitle: '可用模型',
     modelRecommended: '推荐',
@@ -529,6 +550,14 @@ interface GenerationFailure {
     planGeneric: 'M Plan subscription',
 
     planExpires: 'until {date}',
+    planExpiresIn: 'until {date} ({days} days left)',
+    resetCardsTitle: 'Reset cards',
+    resetCardsCount: '{count} held',
+    resetCardGeneric: 'Reset card',
+    resetCardExpires: 'until {date}',
+    resetCardReminder: 'Use one to restart the limit window once the allowance is spent',
+    resetCardReminderNow: 'The {window} limit is spent — use one to restart it now',
+    resetCardsError: 'The reset cards could not be read ({error})',
     activityTitle: 'Limited-time activity',
     modelsTitle: 'Available models',
     modelRecommended: 'Recommended',
@@ -964,11 +993,76 @@ interface GenerationFailure {
         const tier = plan.tier ?? t('planGeneric')
         const expiry = plan.expiresAtMs === undefined
           ? null
-          : t('planExpires', { date: day(plan.expiresAtMs) })
+          : planExpiryLine(t, plan.expiresAtMs)
         return h('div', { style: planHeadStyle, 'data-minimax-plan': true },
           h('span', null, tier),
           h('span', { style: planExpiryStyle }, expiry ?? ''),
         )
+      }
+
+      /**
+       * When the subscription ends, and how long that is from now.
+       *
+       * The date is what the upstream states; the days are what a reader acts
+       * on — "six days left" is a decision, a bare date is a lookup. The count
+       * is whole days, so a subscription that ends tonight says the date alone
+       * rather than "0 days left".
+       */
+      function planExpiryLine(t: (key: string, params?: Record<string, unknown>) => string, expiresAtMs: number): string {
+        const days = Math.ceil((expiresAtMs - Date.now()) / 86_400_000)
+        if (days <= 0) return t('planExpires', { date: day(expiresAtMs) })
+        return t('planExpiresIn', { date: day(expiresAtMs), days })
+      }
+
+      /**
+       * The reset cards the account holds, and what to do with them.
+       *
+       * A reset card starts a new limit window once the old one is spent, so
+       * two things are worth saying: when each card stops working — a card
+       * that expires unused is a card the account never really had — and
+       * whether the moment to use one has come. The upstream's own rule is
+       * that a card applies once the allowance is spent, so the wording says
+       * so rather than suggesting a card can be spent at any time.
+       *
+       * The window's own length is the server's, not the plugin's: the plan
+       * meters a three-hour window on some accounts, and a reminder that said
+       * "5-hour" there would be a wrong sentence.
+       */
+      function resetCardRows(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        resetCards: StatusDocument['resetCards'],
+        rateLimit: StatusDocument['rateLimit'],
+        error: string | undefined,
+      ): unknown[] {
+        if (resetCards === undefined || resetCards.count === 0) {
+          // A card list that is simply absent and a card list that could not
+          // be read are different facts, and only the second one is a
+          // problem worth saying out loud.
+          return error === undefined
+            ? []
+            : [h('div', { style: mutedStyle, 'data-minimax-reset-cards-error': true }, t('resetCardsError', { error }))]
+        }
+        const spent = rateLimit?.state === 'ok'
+          && rateLimit.interval !== undefined
+          && rateLimit.interval.usedPercent >= 100
+        const windowName = spent && rateLimit?.interval !== undefined
+          ? windowLabel(rateLimit.interval)
+          : undefined
+        return [
+          row(t('resetCardsTitle'), t('resetCardsCount', { count: resetCards.count })),
+          ...resetCards.cards.map(card => h('div', { style: rowStyle, 'data-minimax-reset-card': card.id },
+            // The upstream's own words first: the label it gives the card
+            // ("M4发布") says why it was issued, and where it has no label the
+            // source it came from is still the upstream's word. Only a card
+            // with neither gets a name of the plugin's own, because an empty
+            // row would be a card nobody can ask about.
+            h('span', null, card.label ?? card.sourceType ?? t('resetCardGeneric')),
+            h('span', null, t('resetCardExpires', { date: day(card.expiresAtMs) })),
+          )),
+          h('div', { style: mutedStyle, 'data-minimax-reset-cards': true },
+            t(spent ? 'resetCardReminderNow' : 'resetCardReminder',
+              windowName === undefined ? undefined : { window: windowName })),
+        ]
       }
 
       /**
@@ -1089,6 +1183,7 @@ interface GenerationFailure {
                 : null,
               planNotice(t, status?.rateLimit),
               quotaNotice(t, status?.plan),
+              ...resetCardRows(t, status?.resetCards, status?.rateLimit, status?.resetCardsError),
               credits_!.updatedAtMs !== undefined
                 ? h('div', { style: mutedStyle }, t('updated', { time: new Date(credits_!.updatedAtMs).toLocaleTimeString() }))
                 : null,
@@ -1985,7 +2080,8 @@ interface GenerationFailure {
                 // Which window a request draws on is the plan's rule, and it
                 // differs per model — the reason a 5-hour window can read low
                 // while an M4 conversation is still spending.
-                quotaNotice(t, status?.plan)),
+                quotaNotice(t, status?.plan),
+                ...resetCardRows(t, status?.resetCards, status?.rateLimit, status?.resetCardsError)),
               // The activity, above the rest of the grid: it says what a
               // request costs right now, which is the first thing worth
               // knowing before sending one.

@@ -125,6 +125,60 @@ GET https://www.minimaxi.com/backend/account/token_plan_credit?business=Agent&de
 whose answer carries `total_credits`, `used_credits`, `remaining_credits`,
 `credit_packages_details[]` and the `balance_breakdown` buckets.
 
+## The reset cards
+
+```
+GET https://www.minimaxi.com/backend/account/reset_card/list?page=1&size=20
+```
+
+A **reset card** is what lets an account whose window is spent start a fresh
+one. The desktop app offers it as "Reset Now" once the subscription's
+allowance is exhausted — its own copy says "Reset appears only for an
+exhausted subscription" — and it keeps the cards it owns in the same store it
+reads the plan from.
+
+The endpoint lives on the open-platform host and takes the **OAuth bearer**
+(the open platform's own plan key answers `1004 not login` here). The query is
+the one the app sends: a page and a size. The answer is
+`{"cards": [...], "total": 3}` and a card carries:
+
+| Field | Meaning |
+| --- | --- |
+| `card_id` | the card's own id |
+| `expire_time` | when the card stops being usable (ms since the epoch) |
+| `create_time` | when it was issued |
+| `source_type` | where it came from (`mcode_signin`, `mcode_inner_privilege`, …) |
+| `extra` | the upstream's own label for the card, e.g. `M4发布` |
+| `out_biz_no` | the upstream's own business number for it |
+
+Measured on 2026-12-05, the account this repository was developed against
+held three cards: a sign-in card, an "M4发布" privilege card and a
+`m4onlinetest1111` card, expiring on 2026-12-11 and 2026-12-12 (China time —
+the upstream sends milliseconds since the epoch, and the plugin shows the
+local date).
+
+The app's own rules, read out of the 3.1.23 bundle:
+
+- a card whose `expire_time` has passed is dropped (`expire_time > now`);
+- the card list is paged, and the app reads up to 50 pages of 20; the plugin
+  reads up to five pages and stops as soon as the upstream's own `total` has
+  been read, so an account with a hundred cards does not cost a hundred
+  requests;
+- **using** a card is `POST /backend/account/reset_card/use` with
+  `{source_type, out_biz_no}` — the plugin does **not** call it, because
+  spending an allowance is the person's decision;
+- **granting** is reported by `GET /backend/account/reset_card/flows?page&size&create_time`,
+  whose entries carry `event_type` (`GRANT` / `USE`), `card_id`,
+  `create_time` and `source_type`. The app uses the `GRANT` entries to notice
+  a card it has not shown yet; the plugin shows every card it holds instead of
+  keeping a "already seen" list of its own.
+
+How the plugin names a card: by upstream's `extra` when it sends one ("M4发布"
+is the label on the M4 launch card), otherwise by the `source_type` it came
+from (`mcode_signin`, `m4onlinetest1111`) — upstream's own word either way, so
+a card is never shown as an empty row. A read that fails is reported as a
+failed read (`status.resetCardsError`), not as an account without cards.
+
 ## The usage profile
 
 ```

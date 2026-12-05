@@ -48,6 +48,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **Reuses the official adapter**: upstream speaks the standard Anthropic Messages protocol, so DSH's built-in provider is reused as is; tool calls, reasoning blocks and context compaction are all handled by DSH
 - **Works without the desktop app**: the plugin can sign in on its own with the OAuth device code flow; you confirm in your own browser and the plugin never sees a password
 - **Daily check-in**: MiniMax Code grants credits every day and the desktop app does **not** claim them for you; the plugin shows the seven-day cycle and can claim the day's grant
+- **Reset cards and the subscription expiry are visible**: when a window is spent, a reset card is the only way to start a fresh one — the plugin lists each card's deadline and says when to use it, and the subscription expiry carries a "N days left" countdown next to the date
 - **Read-only towards the desktop app**: the plugin only **reads** the app's login state — it **never renews it and never writes it back**; apart from a sign-in you start yourself, it writes to and modifies no MiniMax file
 - **Follows the selected model**: the balance sits in the **composer tool row beside the model picker**, and is drawn **only while a MiniMax model is selected** — picking another connector's model hides it entirely instead of misleading you with MiniMax's balance
 - **An icon and two languages of its own**: a 48×48 SVG ships with the package, so the plugin page no longer shows the default placeholder; the title and the introduction come in Chinese and English, and the interface follows the host's language
@@ -317,10 +318,39 @@ Two sets of data each cover one thing:
   | `MiniMax-M3.1-Flash` | ¥1.00 / 1M tokens | 4.00 | 0.10 |
   | `MiniMax-M3` (≤512k input) | 2.10 | 8.40 | 0.42 |
   | `MiniMax-M3` (>512k input) | 4.20 | 16.80 | 0.84 |
+  | `MiniMax-M4` | ¥5.00 / 1M tokens | 20.00 | 0.30 |
 
   The converted amount is an **equivalent cost, not a charge**: MiniMax publishes no exchange rate between credits and money (the plans only publish relative multipliers of 1×/3×/12×), so the plugin does not present it as "how many credits were spent".
 
   > The official price list has no separate price for **cache writes** (`cache_creation_input_tokens`), so the plugin counts its tokens but **does not convert them to money**, to avoid quoting a number that has no public basis.
+
+### The reset cards
+
+When a window is spent, a **reset card** is the only way to start a fresh one,
+so its deadline matters more than most numbers on the card. The plugin reads
+upstream's card list:
+
+```
+GET https://www.minimaxi.com/backend/account/reset_card/list?page=1&size=20
+```
+
+Measured on 2026-12-05, this account holds three: a sign-in card, a privilege
+card upstream itself labels "M4发布", and a `m4onlinetest1111` card, expiring
+on 2026-12-11 and 2026-12-12 (China time).
+
+The plugin lists each card's expiry in the Plan box and says that one can
+restart the window once the allowance is spent; when the short window is
+already used up the wording says so outright (the window's own length is the
+server's — "5h" today, "3h" on a plan that meters three hours). **The plugin
+never spends one for you** — using an allowance is the person's decision, and
+upstream's `POST /backend/account/reset_card/use` is left alone. Cards whose
+deadline has passed are not listed (upstream drops them too).
+
+A card is named in upstream's own words: by the `extra` label when upstream
+sends one (the M4 launch card is labelled "M4发布"), otherwise by the
+`source_type` it came from (`mcode_signin`, `m4onlinetest1111`) — so no card
+is ever shown as an empty row. A read that fails says so ("the reset cards
+could not be read") rather than pretending the account holds none.
 
 ### Account usage profile
 
@@ -493,6 +523,22 @@ against the upstream APIs (China region) on 2026-12-04:
 
 #### Added
 
+- **The plugin page and the pill detail now show the reset cards**: when a
+  window is spent, a reset card is the only way to start a fresh one, so its
+  **deadline** matters more than most numbers on the card. The plugin reads
+  upstream's `/backend/account/reset_card/list` (measured on 2026-12-05: this
+  account holds three, one of them labelled "M4发布" by upstream itself),
+  lists each card's expiry in the Plan box, and says that one can restart the
+  window once the allowance is spent; when the short window is already used up
+  the wording says so outright, naming the window the way the server measures
+  it. **The plugin never spends one for you** — using an allowance is the
+  person's decision, and upstream's `POST /backend/account/reset_card/use` is
+  left alone. A card is named in upstream's own words (`extra`, or its
+  `source_type` when there is no label), and a read that fails says so rather
+  than pretending the account holds none.
+- **The subscription expiry carries a countdown**: the Plan box used to name
+  the date only, and now says how many days are left as well — a date is
+  something to look up, a day count is something to act on.
 - **A notice that "the weekly allowance is not the 5-hour allowance"**: on Go /
   Explore / Build, **M4, image and video draw on the weekly allowance only and
   leave the 5-hour window untouched**, while every other model draws on both;

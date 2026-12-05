@@ -37,7 +37,7 @@ import {
   normalizeImageArea,
 } from './image-model.ts'
 import { cooldownFor } from './failure.ts'
-import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type RateLimitStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
+import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type RateLimitStatus, type ResetCardStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
 import {
   GenerationError,
   IMAGE_AREAS,
@@ -87,21 +87,25 @@ export {
   fetchCreditSummary,
   fetchMembershipDocument,
   fetchRateLimitWindows,
+  fetchResetCards,
   parseCreditSummary,
   parsePlanSummary,
   parseOAuthDocument,
   parseRateLimitWindows,
+  parseResetCards,
   readDesktopAuthState,
   readOAuthCredential,
   MEMBERSHIP_PATH,
   MINIMAX_OAUTH_CLIENT_ID,
   REMAINS_PERCENT_PATH,
+  RESET_CARD_LIST_PATH,
   type CreditSummary,
   type DesktopAuthState,
   type OAuthCredential,
   type PlanSummary,
   type OAuthState,
   type RateLimitWindows,
+  type ResetCard,
 } from './credits.ts'
 export { EMPTY_USAGE, MODEL_PRICES, UsageMeter, estimateCny, priceFor, type ModelUsage } from './usage.ts'
 export {
@@ -763,6 +767,28 @@ function apply(ctx: Context) {
   }
 
   /**
+   * The reset cards the account holds, as the card reads them.
+   *
+   * They come from their own endpoint, because the membership answer does not
+   * carry them. A card is worth showing while it still works: it is what lets
+   * an account whose window is spent start a new one, and its deadline is what
+   * makes it worth using before it expires.
+   */
+  const buildResetCardsStatus = (): ResetCardStatus | undefined => {
+    const cards = credits.resetCards
+    if (cards.length === 0) return undefined
+    return {
+      count: cards.length,
+      cards: cards.map(card => ({
+        id: card.id,
+        ...card.label === undefined ? {} : { label: card.label },
+        ...card.sourceType === undefined ? {} : { sourceType: card.sourceType },
+        expiresAtMs: card.expiresAtMs,
+      })),
+    }
+  }
+
+  /**
    * The model list, as the card reads it.
    *
    * The upstream catalog says more about each model than its name and its
@@ -1015,6 +1041,8 @@ function apply(ctx: Context) {
       usageProfile: buildUsageProfileStatus(),
       plan: buildPlanStatus(),
       activity: buildActivityStatus(),
+      resetCards: buildResetCardsStatus(),
+      resetCardsError: credits.resetCardsError,
       capability,
       diagnostics: await buildDiagnostics(),
       showPill: pluginState.showPill ?? true,

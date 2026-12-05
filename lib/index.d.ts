@@ -360,6 +360,16 @@ declare const MINIMAX_OAUTH_CLIENT_ID = "mcode-public";
 /** Membership endpoint: carries the credit summary. */
 declare const MEMBERSHIP_PATH = "/matrix/api/v1/commerce/get_membership_info";
 /**
+ * Reset-card list endpoint (open platform).
+ *
+ * A reset card is what lets an account whose window is spent start a fresh
+ * one: the desktop app offers it as "Reset Now" once the subscription's
+ * allowance is exhausted. The endpoint lives on the open-platform host and
+ * takes the same OAuth bearer the usage summary takes — the open platform's
+ * own plan key does not work here.
+ */
+declare const RESET_CARD_LIST_PATH = "/backend/account/reset_card/list";
+/**
  * Rate-limit window endpoint the plugin used first.
  *
  * Kept as a fallback for an account whose open platform hands out no plan
@@ -579,6 +589,66 @@ interface ActivityNotice {
   tooltip?: string;
 }
 /**
+ * One page of cards, and the total the upstream counts.
+ *
+ * The total is upstream's own count of the cards the account holds; it is
+ * larger than the page whenever the account has more cards than one page
+ * carries.
+ */
+interface ResetCardPage {
+  /** The cards on this page. */
+  cards: ResetCard[];
+  /** How many cards the account holds in total, when upstream says. */
+  total?: number;
+}
+/**
+ * One reset card, as the upstream lists it.
+ *
+ * A card is a permission to start a new window, so the fact that matters most
+ * about it is when it stops being usable: `expire_time` is the deadline, and
+ * the upstream drops the card once that has passed. `extra` is the upstream's
+ * own label for the card when it sends one ("M4发布"), which is worth keeping
+ * because it says why the card was issued.
+ */
+interface ResetCard {
+  /** The card's own identifier. */
+  id: string;
+  /** The upstream's own label for the card, when it sends one. */
+  label?: string;
+  /** Where the card came from, e.g. `mcode_signin`. */
+  sourceType?: string;
+  /** When the card was issued, in milliseconds since the epoch. */
+  createdAtMs?: number;
+  /** When the card stops being usable, in milliseconds since the epoch. */
+  expiresAtMs: number;
+}
+/**
+ * Read the reset cards out of a list answer.
+ *
+ * The answer is `{"cards": [...], "total": 3}`. A card without an id, or
+ * without a usable deadline, is skipped rather than allowed to spoil the rest:
+ * one malformed entry must not hide the cards that are fine, and a card
+ * without a deadline cannot be told apart from one that is still usable.
+ *
+ * @param document - The list answer.
+ * @returns The cards, soonest expiry first.
+ */
+declare function parseResetCards(document: unknown): ResetCard[];
+/**
+ * Read the reset cards the account may use.
+ *
+ * The endpoint lives on the open-platform host and takes the same OAuth bearer
+ * the membership endpoint takes; the query is the one the desktop app sends —
+ * a page and a size. The list is paged, so the read continues until every card
+ * the upstream counts has been seen.
+ *
+ * @param credential - The account's OAuth credential.
+ * @param region - The region whose open platform answers.
+ * @param fetchImpl - The fetch implementation to use.
+ * @returns The cards the account holds, and the total when upstream states it.
+ */
+declare function fetchResetCards(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch): Promise<ResetCardPage>;
+/**
  * Read the credit summary out of a membership response.
  *
  * The app's settings page prefers the summary and falls back to the flat
@@ -780,6 +850,16 @@ declare class MinimaxCredits {
    * changes what a request costs.
    */
   get activity(): ActivityNotice | undefined;
+  /**
+   * The reset cards the account holds, as the last read found them.
+   *
+   * Only cards that are still usable are kept: a card whose deadline has
+   * passed cannot reset anything, and listing it would invite a reader to
+   * count on a card that is already gone.
+   */
+  get resetCards(): readonly ResetCard[];
+  /** Why the reset cards could not be read, when they could not. */
+  get resetCardsError(): string | undefined;
   /** Why the plan has no windows, when the upstream said so plainly. */
   get rateLimitAbsence(): 'no-subscription' | undefined;
   /** When the windows were last read. */
@@ -822,6 +902,14 @@ declare class MinimaxCredits {
    * profile that cannot be read leaves the last one on display.
    */
   refreshUsageProfile(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch): Promise<void>;
+  /**
+   * Read the reset cards the account holds.
+   *
+   * Same rule as the ledger: a failure is remembered but never thrown, and
+   * cards that cannot be read leave the last ones on display. Cards whose
+   * deadline has passed are dropped, the way the desktop app drops them.
+   */
+  refreshResetCards(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, now?: number): Promise<void>;
   /**
    * Read the windows from whichever endpoint can answer.
    *
@@ -1389,6 +1477,29 @@ interface ActivityStatus {
   /** The upstream's own explanation. */
   tooltip?: string;
 }
+/**
+ * A reset card the account holds.
+ *
+ * A reset card is what lets an account whose window is spent start a fresh
+ * one, so the deadline is the fact worth showing: a card that is about to
+ * expire is worth using, and a card that already expired is not worth
+ * counting at all.
+ */
+interface ResetCardStatus {
+  /** How many cards the account holds. */
+  count: number;
+  /** The cards themselves, soonest expiry first. */
+  cards: {
+    /** The card's own identifier. */
+    id: string;
+    /** The upstream's own label for the card, when it sends one. */
+    label?: string;
+    /** Where the card came from, e.g. `mcode_signin`. */
+    sourceType?: string;
+    /** When the card stops being usable, in milliseconds since the epoch. */
+    expiresAtMs: number;
+  }[];
+}
 /** The plan's two rolling usage windows, as the card reads them. */
 interface RateLimitStatus {
   /** Whether the windows could be read. */
@@ -1503,6 +1614,10 @@ interface StatusDocument {
   plan?: PlanStatus;
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus;
+  /** The reset cards the account holds, when it holds any. */
+  resetCards?: ResetCardStatus;
+  /** Why the reset cards could not be read, when they could not. */
+  resetCardsError?: string;
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus;
   /** Whether the balance is drawn beside the composer. */
@@ -1551,6 +1666,10 @@ interface StatusDeps {
   plan?: PlanStatus;
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus;
+  /** The reset cards the account holds, when it holds any. */
+  resetCards?: ResetCardStatus;
+  /** Why the reset cards could not be read, when they could not. */
+  resetCardsError?: string;
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus;
   /** Whether the balance is drawn beside the composer. */
@@ -1806,4 +1925,4 @@ declare const inject: string[];
  */
 declare function apply(ctx: Context): void;
 //#endregion
-export { type AuthState, type CatalogModel, type CatalogSource, type Credential, type CreditSummary, DEFAULT_IMAGE_AREA, DEFAULT_IMAGE_ASPECT_RATIO, DEVICE_CODE_GRANT, DEVICE_CODE_PATH, type DesktopAuthState, type DeviceLoginState, EMPTY_USAGE, FALLBACK_MODELS, IMAGE_MODEL_SPECS, MEMBERSHIP_PATH, MINIMAXCODE_PROVIDER_ID, MINIMAX_ACTION_PATH, MINIMAX_AUTH_FILENAME, MINIMAX_DATA_DIR, MINIMAX_GATEWAYS, MINIMAX_IMAGES_DIRNAME, MINIMAX_OAUTH_CLIENT_ID, MINIMAX_REGIONS, MINIMAX_STATUS_PATH, MINIMAX_STREAM_IDLE_TIMEOUT_MS, MODEL_PRICES, MinimaxCatalog, MinimaxCredits, type MinimaxRegion, type ModelUsage, type OAuthCredential, type OAuthState, PLUGIN_CREDENTIAL_FILENAME, PLUGIN_STATE_FILENAME, type PlanSummary, type PluginCredential, type PluginState, REMAINS_PERCENT_PATH, type RateLimitWindows, SIGNIN_CLAIM_PATH, SIGNIN_CLAIM_RESULT, SIGNIN_CYCLE_DAYS, SIGNIN_DAY_STATUS, SIGNIN_PANEL_PATH, type SigninClaim, type SigninDay, type SigninPanel, type StatusDocument, type TokenClaims, UsageMeter, apply, authPath, bearerToken, buildAuxiliaryReply, catalogUrl, chatBaseUrl, claimSignin, createMinimaxCodeAdapter, dataDir, daysRemaining, decodeClaims, deletePluginCredential, detectAuxiliaryPurpose, dshHome, ensureOAuthCredential, estimateCny, expiresInMs, expiryLevel, extractImagePrompt, fetchCreditSummary, fetchMembershipDocument, fetchRateLimitWindows, fetchSigninPanel, formatImageResponseMarkdown, inject, isImageGenerationModel, listImageModels, localDay, makePkce, materializeGeneratedImages, name, normalizeAspectRatio, normalizeImageArea, parseAuthDocument, parseCatalog, parseCreditSummary, parseImagePromptDirectives, parseOAuthDocument, parsePlanSummary, parseRateLimitWindows, parseSigninClaim, parseSigninPanel, pluginCredentialPath, pluginStatePath, pollDeviceLogin, priceFor, readCredential, readDesktopAuthState, readOAuthCredential, readPluginCredential, readPluginState, refreshPluginCredential, resolveCanonicalImageModelId, resolveImageModelInfo, saveImageToLocalDir, startDeviceLogin, statusDocument, streamImageModelCall, stripInjectedBlocks, timezoneId, writePluginCredential, writePluginState };
+export { type AuthState, type CatalogModel, type CatalogSource, type Credential, type CreditSummary, DEFAULT_IMAGE_AREA, DEFAULT_IMAGE_ASPECT_RATIO, DEVICE_CODE_GRANT, DEVICE_CODE_PATH, type DesktopAuthState, type DeviceLoginState, EMPTY_USAGE, FALLBACK_MODELS, IMAGE_MODEL_SPECS, MEMBERSHIP_PATH, MINIMAXCODE_PROVIDER_ID, MINIMAX_ACTION_PATH, MINIMAX_AUTH_FILENAME, MINIMAX_DATA_DIR, MINIMAX_GATEWAYS, MINIMAX_IMAGES_DIRNAME, MINIMAX_OAUTH_CLIENT_ID, MINIMAX_REGIONS, MINIMAX_STATUS_PATH, MINIMAX_STREAM_IDLE_TIMEOUT_MS, MODEL_PRICES, MinimaxCatalog, MinimaxCredits, type MinimaxRegion, type ModelUsage, type OAuthCredential, type OAuthState, PLUGIN_CREDENTIAL_FILENAME, PLUGIN_STATE_FILENAME, type PlanSummary, type PluginCredential, type PluginState, REMAINS_PERCENT_PATH, RESET_CARD_LIST_PATH, type RateLimitWindows, type ResetCard, SIGNIN_CLAIM_PATH, SIGNIN_CLAIM_RESULT, SIGNIN_CYCLE_DAYS, SIGNIN_DAY_STATUS, SIGNIN_PANEL_PATH, type SigninClaim, type SigninDay, type SigninPanel, type StatusDocument, type TokenClaims, UsageMeter, apply, authPath, bearerToken, buildAuxiliaryReply, catalogUrl, chatBaseUrl, claimSignin, createMinimaxCodeAdapter, dataDir, daysRemaining, decodeClaims, deletePluginCredential, detectAuxiliaryPurpose, dshHome, ensureOAuthCredential, estimateCny, expiresInMs, expiryLevel, extractImagePrompt, fetchCreditSummary, fetchMembershipDocument, fetchRateLimitWindows, fetchResetCards, fetchSigninPanel, formatImageResponseMarkdown, inject, isImageGenerationModel, listImageModels, localDay, makePkce, materializeGeneratedImages, name, normalizeAspectRatio, normalizeImageArea, parseAuthDocument, parseCatalog, parseCreditSummary, parseImagePromptDirectives, parseOAuthDocument, parsePlanSummary, parseRateLimitWindows, parseResetCards, parseSigninClaim, parseSigninPanel, pluginCredentialPath, pluginStatePath, pollDeviceLogin, priceFor, readCredential, readDesktopAuthState, readOAuthCredential, readPluginCredential, readPluginState, refreshPluginCredential, resolveCanonicalImageModelId, resolveImageModelInfo, saveImageToLocalDir, startDeviceLogin, statusDocument, streamImageModelCall, stripInjectedBlocks, timezoneId, writePluginCredential, writePluginState };

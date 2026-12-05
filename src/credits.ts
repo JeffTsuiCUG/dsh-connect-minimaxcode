@@ -73,6 +73,17 @@ export const CREDIT_DETAILS_PATH = '/minimax-cloud/api/v1/credit/details'
 /** Per-model token usage summary (open platform). */
 export const USAGE_SUMMARY_PATH = '/backend/account/token_plan/usage_summary'
 
+/**
+ * Reset-card list endpoint (open platform).
+ *
+ * A reset card is what lets an account whose window is spent start a fresh
+ * one: the desktop app offers it as "Reset Now" once the subscription's
+ * allowance is exhausted. The endpoint lives on the open-platform host and
+ * takes the same OAuth bearer the usage summary takes — the open platform's
+ * own plan key does not work here.
+ */
+export const RESET_CARD_LIST_PATH = '/backend/account/reset_card/list'
+
 /** Open-platform credit endpoint that carries the account's plan key. */
 export const TOKEN_PLAN_CREDIT_PATH = '/backend/account/token_plan_credit'
 
@@ -574,6 +585,145 @@ export function parseActivityNotice(document: unknown): ActivityNotice | undefin
     subtitle,
     ...typeof entry.tooltip === 'string' && entry.tooltip.length > 0 ? { tooltip: entry.tooltip } : {},
   }
+}
+
+/**
+ * How many cards one page carries, and how many pages the plugin reads.
+ *
+ * The desktop app pages through the list itself (up to fifty pages of
+ * twenty). The plugin reads as many pages as the account needs and no more,
+ * so an account with a hundred cards does not cost a hundred requests.
+ */
+export const RESET_CARD_PAGE_SIZE = 20
+export const MAX_RESET_CARD_PAGES = 5
+
+/**
+ * One page of cards, and the total the upstream counts.
+ *
+ * The total is upstream's own count of the cards the account holds; it is
+ * larger than the page whenever the account has more cards than one page
+ * carries.
+ */
+export interface ResetCardPage {
+  /** The cards on this page. */
+  cards: ResetCard[]
+  /** How many cards the account holds in total, when upstream says. */
+  total?: number
+}
+
+/**
+ * One reset card, as the upstream lists it.
+ *
+ * A card is a permission to start a new window, so the fact that matters most
+ * about it is when it stops being usable: `expire_time` is the deadline, and
+ * the upstream drops the card once that has passed. `extra` is the upstream's
+ * own label for the card when it sends one ("M4发布"), which is worth keeping
+ * because it says why the card was issued.
+ */
+export interface ResetCard {
+  /** The card's own identifier. */
+  id: string
+  /** The upstream's own label for the card, when it sends one. */
+  label?: string
+  /** Where the card came from, e.g. `mcode_signin`. */
+  sourceType?: string
+  /** When the card was issued, in milliseconds since the epoch. */
+  createdAtMs?: number
+  /** When the card stops being usable, in milliseconds since the epoch. */
+  expiresAtMs: number
+}
+
+/**
+ * Read the reset cards out of a list answer.
+ *
+ * The answer is `{"cards": [...], "total": 3}`. A card without an id, or
+ * without a usable deadline, is skipped rather than allowed to spoil the rest:
+ * one malformed entry must not hide the cards that are fine, and a card
+ * without a deadline cannot be told apart from one that is still usable.
+ *
+ * @param document - The list answer.
+ * @returns The cards, soonest expiry first.
+ */
+export function parseResetCards(document: unknown): ResetCard[] {
+  if (typeof document !== 'object' || document === null) return []
+  const record = document as Record<string, unknown>
+  const cards = record.cards
+  if (!Array.isArray(cards)) return []
+  const parsed: ResetCard[] = []
+  for (const entry of cards) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const card = entry as Record<string, unknown>
+    const id = typeof card.card_id === 'string' ? card.card_id.trim() : ''
+    if (id === '') continue
+    const expiresAtMs = toNumber(card.expire_time)
+    if (expiresAtMs === undefined || expiresAtMs <= 0) continue
+    const createdAtMs = toNumber(card.create_time)
+    const label = typeof card.extra === 'string' && card.extra.trim() !== '' ? card.extra.trim() : undefined
+    const sourceType = typeof card.source_type === 'string' && card.source_type.trim() !== '' ? card.source_type.trim() : undefined
+    parsed.push({
+      id,
+      expiresAtMs,
+      ...label === undefined ? {} : { label },
+      ...sourceType === undefined ? {} : { sourceType },
+      ...createdAtMs === undefined ? {} : { createdAtMs },
+    })
+  }
+  return parsed.sort((a, b) => a.expiresAtMs - b.expiresAtMs)
+}
+
+/**
+ * Read one page of cards, and the total the upstream counts.
+ *
+ * @param document - The list answer.
+ * @returns The page's cards and the total, when upstream states one.
+ */
+export function parseResetCardPage(document: unknown): ResetCardPage {
+  const total = typeof document === 'object' && document !== null
+    ? toNumber((document as Record<string, unknown>).total)
+    : undefined
+  return {
+    cards: parseResetCards(document),
+    ...total === undefined ? {} : { total },
+  }
+}
+
+/**
+ * Read the reset cards the account may use.
+ *
+ * The endpoint lives on the open-platform host and takes the same OAuth bearer
+ * the membership endpoint takes; the query is the one the desktop app sends —
+ * a page and a size. The list is paged, so the read continues until every card
+ * the upstream counts has been seen.
+ *
+ * @param credential - The account's OAuth credential.
+ * @param region - The region whose open platform answers.
+ * @param fetchImpl - The fetch implementation to use.
+ * @returns The cards the account holds, and the total when upstream states it.
+ */
+export async function fetchResetCards(
+  credential: OAuthCredential,
+  region: MinimaxRegion,
+  fetchImpl: typeof fetch = fetch,
+): Promise<ResetCardPage> {
+  const cards: ResetCard[] = []
+  let total: number | undefined
+  for (let page = 1; page <= MAX_RESET_CARD_PAGES; page += 1) {
+    const url = `${MINIMAX_OPEN_HOSTS[region]}${RESET_CARD_LIST_PATH}?page=${page}&size=${RESET_CARD_PAGE_SIZE}`
+    const response = await fetchImpl(url, {
+      headers: { accept: 'application/json', authorization: `Bearer ${credential.token}` },
+    })
+    if (!response.ok) {
+      throw new Error(`reset card request failed: HTTP ${response.status}`)
+    }
+    const read = parseResetCardPage(await response.json())
+    total = read.total ?? total
+    cards.push(...read.cards)
+    // Nothing more on this page, or everything the upstream counts has been
+    // read: either way there is nothing left to ask for.
+    if (read.cards.length === 0) break
+    if (total === undefined || cards.length >= total) break
+  }
+  return { cards, ...total === undefined ? {} : { total } }
 }
 
 /**
@@ -1145,6 +1295,8 @@ export class MinimaxCredits {
   #apiKey: string | undefined
   #modelAccess: ModelAccess[] = []
   #activity: ActivityNotice | undefined
+  #resetCards: ResetCard[] = []
+  #resetCardsError: string | undefined
 
   /** The balance as last read. */
   get snapshot(): CreditSnapshot | undefined {
@@ -1209,6 +1361,22 @@ export class MinimaxCredits {
    */
   get activity(): ActivityNotice | undefined {
     return this.#activity
+  }
+
+  /**
+   * The reset cards the account holds, as the last read found them.
+   *
+   * Only cards that are still usable are kept: a card whose deadline has
+   * passed cannot reset anything, and listing it would invite a reader to
+   * count on a card that is already gone.
+   */
+  get resetCards(): readonly ResetCard[] {
+    return this.#resetCards
+  }
+
+  /** Why the reset cards could not be read, when they could not. */
+  get resetCardsError(): string | undefined {
+    return this.#resetCardsError
   }
 
   /** Why the plan has no windows, when the upstream said so plainly. */
@@ -1278,6 +1446,7 @@ export class MinimaxCredits {
     await this.refreshLedger(credential, region, fetchImpl, now)
     await this.refreshRateLimit(credential, region, fetchImpl, now)
     await this.refreshUsageProfile(credential, region, fetchImpl)
+    await this.refreshResetCards(credential, region, fetchImpl, now)
     return changed
   }
 
@@ -1347,6 +1516,28 @@ export class MinimaxCredits {
       this.#usageProfileError = undefined
     } catch (error) {
       this.#usageProfileError = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  /**
+   * Read the reset cards the account holds.
+   *
+   * Same rule as the ledger: a failure is remembered but never thrown, and
+   * cards that cannot be read leave the last ones on display. Cards whose
+   * deadline has passed are dropped, the way the desktop app drops them.
+   */
+  async refreshResetCards(
+    credential: OAuthCredential,
+    region: MinimaxRegion,
+    fetchImpl: typeof fetch = fetch,
+    now = Date.now(),
+  ): Promise<void> {
+    try {
+      const page = await fetchResetCards(credential, region, fetchImpl)
+      this.#resetCards = page.cards.filter(card => card.expiresAtMs > now)
+      this.#resetCardsError = undefined
+    } catch (error) {
+      this.#resetCardsError = error instanceof Error ? error.message : String(error)
     }
   }
 

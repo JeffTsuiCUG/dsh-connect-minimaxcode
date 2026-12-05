@@ -22,6 +22,8 @@ import {
   parseModelAccess,
   parseOAuthDocument,
   parsePlanSummary,
+  parseResetCards,
+  fetchResetCards,
   readDesktopAuthState,
   readOAuthCredential,
   summarizeExpiry,
@@ -530,5 +532,151 @@ describe('the desktop app credential is read, never renewed', () => {
     expect(await readDesktopAuthState('cn', env)).toBeUndefined()
     const state = await ensureOAuthCredential('cn', env, 1_700_000_000_000)
     expect(state.state).toBe('signed-in')
+  })
+})
+
+describe('the reset cards the account holds', () => {
+  const DAY = 86_400_000
+  const NOW = Date.parse('2026-12-05T12:00:00Z')
+
+  /**
+   * The list answer as the upstream published it on 2026-12-05.
+   *
+   * One of the cards carries the upstream's own label — "M4发布" — which says
+   * why it was issued; the others are sign-in and privilege cards.
+   */
+  const CARD_LIST = {
+    cards: [
+      {
+        card_id: '589247',
+        source_type: 'm4onlinetest1111',
+        expire_time: 1_796_921_400_000,
+        create_time: 1_796_316_783_673,
+        out_biz_no: 'm4onlinetest1111_2086044123063652945_202612',
+      },
+      {
+        card_id: '711799',
+        source_type: 'mcode_inner_privilege',
+        expire_time: 1_796_972_214_218,
+        create_time: 1_796_371_981_458,
+        extra: 'M4发布',
+        out_biz_no: 'b010fbdc-c605-4c5c-95ac-46c5705a55c6:group:2086044123063652945:1',
+      },
+    ],
+    total: 2,
+  }
+
+  it('reads the cards with their deadlines and the upstream label', () => {
+    const cards = parseResetCards(CARD_LIST)
+    expect(cards).toHaveLength(2)
+    expect(cards[0]).toEqual({
+      id: '589247',
+      sourceType: 'm4onlinetest1111',
+      expiresAtMs: 1_796_921_400_000,
+      createdAtMs: 1_796_316_783_673,
+    })
+    // The label is the upstream's own words and says why the card was issued.
+    expect(cards[1]?.label).toBe('M4发布')
+  })
+
+  it('skips a card it cannot make sense of', () => {
+    // One malformed entry must not hide the cards that are fine, and a card
+    // without a deadline cannot be told apart from one that is still usable.
+    const cards = parseResetCards({
+      cards: [
+        { card_id: '', expire_time: 1_796_921_400_000 },
+        { card_id: 'x', expire_time: 0 },
+        { card_id: 'y' },
+        'not a card',
+        { card_id: 'z', expire_time: 1_796_921_400_000 },
+      ],
+    })
+    expect(cards.map(card => card.id)).toEqual(['z'])
+  })
+
+  it('puts the card that expires first at the top', () => {
+    const cards = parseResetCards({
+      cards: [
+        { card_id: 'later', expire_time: 1_797_004_800_000 },
+        { card_id: 'sooner', expire_time: 1_796_921_400_000 },
+      ],
+    })
+    expect(cards.map(card => card.id)).toEqual(['sooner', 'later'])
+  })
+
+  it('reports no cards for an answer that carries none', () => {
+    expect(parseResetCards({ cards: [] })).toEqual([])
+    expect(parseResetCards({})).toEqual([])
+    expect(parseResetCards(undefined)).toEqual([])
+  })
+
+  it('asks the open platform the way the desktop app does', async () => {
+    const asked: { url: string; auth?: string }[] = []
+    const fetchImpl = (async (url: string, init: { headers?: Record<string, string> }) => {
+      asked.push({ url: String(url), auth: init?.headers?.authorization })
+      return { ok: true, json: async () => CARD_LIST }
+    }) as unknown as typeof fetch
+    const page = await fetchResetCards(CREDENTIAL, 'cn', fetchImpl)
+    expect(page.cards).toHaveLength(2)
+    expect(page.total).toBe(2)
+    // The open platform's host, not the account gateway: this endpoint is
+    // only served there.
+    expect(asked[0]?.url.startsWith('https://www.minimaxi.com')).toBe(true)
+    expect(asked[0]?.url).toContain('/backend/account/reset_card/list')
+    expect(asked[0]?.url).toContain('page=1')
+    expect(asked[0]?.url).toContain('size=20')
+    // The account's own OAuth bearer, not the open platform's plan key: the
+    // plan key answers "not login" here.
+    expect(asked[0]?.auth).toBe(`Bearer ${CREDENTIAL.token}`)
+  })
+
+  it('reads the next page while the upstream counts more cards', async () => {
+    const asked: string[] = []
+    const fetchImpl = (async (url: string) => {
+      asked.push(String(url))
+      const page = new URL(String(url)).searchParams.get('page')
+      return {
+        ok: true,
+        json: async () => (page === '1'
+          ? { cards: [{ card_id: 'a', expire_time: NOW + DAY }], total: 2 }
+          : { cards: [{ card_id: 'b', expire_time: NOW + 2 * DAY }], total: 2 }),
+      }
+    }) as unknown as typeof fetch
+    const page = await fetchResetCards(CREDENTIAL, 'cn', fetchImpl)
+    // The upstream counts three cards on one account today; a reader that
+    // stopped at the first page would under-report every one of them.
+    expect(page.cards.map(card => card.id)).toEqual(['a', 'b'])
+    expect(asked).toHaveLength(2)
+  })
+
+  it('reports a failed read rather than pretending there are no cards', async () => {
+    const fetchImpl = (async () => ({ ok: false, status: 500 })) as unknown as typeof fetch
+    await expect(fetchResetCards(CREDENTIAL, 'cn', fetchImpl)).rejects.toThrow('HTTP 500')
+  })
+
+  it('keeps only the cards that are still usable', async () => {
+    const credits = new MinimaxCredits()
+    const fetchImpl = (async () => new Response(JSON.stringify({
+      cards: [
+        { card_id: 'alive', expire_time: NOW + DAY },
+        { card_id: 'gone', expire_time: NOW - DAY },
+      ],
+      total: 2,
+    })) as unknown as Response) as unknown as typeof fetch
+    await credits.refreshResetCards(CREDENTIAL, 'cn', fetchImpl, NOW)
+    // A card whose deadline has passed cannot reset anything, and listing it
+    // would invite a reader to count on a card that is already gone.
+    expect(credits.resetCards.map(card => card.id)).toEqual(['alive'])
+  })
+
+  it('keeps the last cards when a read fails', async () => {
+    const credits = new MinimaxCredits()
+    const ok = (async () => new Response(JSON.stringify(CARD_LIST)) as unknown as Response) as unknown as typeof fetch
+    await credits.refreshResetCards(CREDENTIAL, 'cn', ok, NOW)
+    expect(credits.resetCards).toHaveLength(2)
+    const broken = (async () => { throw new Error('HTTP 401') }) as unknown as typeof fetch
+    await credits.refreshResetCards(CREDENTIAL, 'cn', broken, NOW)
+    expect(credits.resetCards).toHaveLength(2)
+    expect(credits.resetCardsError).toContain('401')
   })
 })

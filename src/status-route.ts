@@ -236,6 +236,30 @@ export interface ActivityStatus {
   tooltip?: string
 }
 
+/**
+ * A reset card the account holds.
+ *
+ * A reset card is what lets an account whose window is spent start a fresh
+ * one, so the deadline is the fact worth showing: a card that is about to
+ * expire is worth using, and a card that already expired is not worth
+ * counting at all.
+ */
+export interface ResetCardStatus {
+  /** How many cards the account holds. */
+  count: number
+  /** The cards themselves, soonest expiry first. */
+  cards: {
+    /** The card's own identifier. */
+    id: string
+    /** The upstream's own label for the card, when it sends one. */
+    label?: string
+    /** Where the card came from, e.g. `mcode_signin`. */
+    sourceType?: string
+    /** When the card stops being usable, in milliseconds since the epoch. */
+    expiresAtMs: number
+  }[]
+}
+
 /** The plan's two rolling usage windows, as the card reads them. */
 export interface RateLimitStatus {
   /** Whether the windows could be read. */
@@ -338,6 +362,10 @@ export interface StatusDocument {
   plan?: PlanStatus
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus
+  /** The reset cards the account holds, when it holds any. */
+  resetCards?: ResetCardStatus
+  /** Why the reset cards could not be read, when they could not. */
+  resetCardsError?: string
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
@@ -384,6 +412,10 @@ export interface StatusDeps {
   plan?: PlanStatus
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus
+  /** The reset cards the account holds, when it holds any. */
+  resetCards?: ResetCardStatus
+  /** Why the reset cards could not be read, when they could not. */
+  resetCardsError?: string
   /** The facts a report needs, gathered in one place. */
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
@@ -440,6 +472,8 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.usageProfile === undefined ? {} : { usageProfile: deps.usageProfile },
     ...deps.plan === undefined ? {} : { plan: deps.plan },
     ...deps.activity === undefined ? {} : { activity: deps.activity },
+    ...deps.resetCards === undefined ? {} : { resetCards: deps.resetCards },
+    ...deps.resetCardsError === undefined ? {} : { resetCardsError: deps.resetCardsError },
     ...deps.diagnostics === undefined ? {} : { diagnostics: deps.diagnostics },
     ...deps.showPill === undefined ? {} : { showPill: deps.showPill },
     ...deps.imageDefaults === undefined ? {} : { imageDefaults: deps.imageDefaults },

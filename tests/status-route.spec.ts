@@ -66,6 +66,25 @@ describe('statusDocument', () => {
     expect(expired.hint).not.toBe(statusDocument(base({ auth: { state: 'expired' } })).hint)
   })
 
+  it('carries the reset cards through', () => {
+    const doc = statusDocument(base({
+      resetCards: {
+        count: 2,
+        cards: [
+          { id: '711799', label: 'M4发布', sourceType: 'mcode_inner_privilege', expiresAtMs: 1_796_972_214_218 },
+          { id: '786602', sourceType: 'mcode_signin', expiresAtMs: 1_797_004_800_000 },
+        ],
+      },
+    }))
+    expect(doc.resetCards?.count).toBe(2)
+    expect(doc.resetCards?.cards[0]?.label).toBe('M4发布')
+    expect(doc.resetCards?.cards[1]?.expiresAtMs).toBe(1_797_004_800_000)
+  })
+
+  it('leaves the reset cards out when there are none', () => {
+    expect(statusDocument(base()).resetCards).toBeUndefined()
+  })
+
   it('reports a catalog failure while still listing models', () => {
     const doc = statusDocument(base({ catalogSource: 'fallback', catalogError: 'HTTP 503' }))
     expect(doc.catalogError).toBe('HTTP 503')
