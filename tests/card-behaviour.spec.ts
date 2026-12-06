@@ -60,8 +60,21 @@ function reactHarness() {
       cursor = 0
       return component(props)
     },
+    /**
+     * Forget every state slot.
+     *
+     * The page draws more than one component, and they share the cursor: a
+     * component rendered on its own would otherwise read the slots a sibling
+     * filled. Forgetting first gives it the state it would have if it were
+     * mounted by itself.
+     */
+    forget() {
+      states.length = 0
+      cursor = 0
+    },
   }
 }
+
 
 /** Load the built artifact the way the host's loader does. */
 function loadClient(answers: Record<string, unknown>): Loaded {
@@ -270,9 +283,15 @@ describe('what the card draws', () => {
     const harness = reactHarness()
     loaded.registrations[0]!.factory(() => harness.react).apply(host(loaded))
     const rendered = await settled(harness, pageOf(loaded).component, { t: (key: string) => key })
-    // The switch is the one checkbox on the page.
-    const boxes = all(rendered).filter(entry => entry.props.type === 'checkbox')
-    expect(boxes.length, '插件页上只有一个开关').toBe(1)
+    // The display switch is the one inside its own block: the page also
+
+    // carries the spending switches, so the block is what identifies it
+    // rather than the count of checkboxes on the page.
+    const block = all(rendered).find(entry => entry.props['data-minimax-pill-toggle'] !== undefined)
+    expect(block, '显示开关所在的分块没有被找到').toBeDefined()
+    const boxes = all(block!).filter(entry => entry.props.type === 'checkbox')
+    expect(boxes.length, '显示分块里只有一个开关').toBe(1)
+
     // Pressing it asks the plugin once, with the opposite of the current state.
     ;(boxes[0]!.props.onChange as (event: { target: { checked: boolean } }) => void)({ target: { checked: false } })
     await new Promise(resolve => setTimeout(resolve, 20))
@@ -301,9 +320,15 @@ describe('what the card draws', () => {
     // rendered with the same props the page received, and its state starts
     // from its own beginning — the cursor is the harness's, so it is reset
     // before the panel is rendered on its own.
-    const panel = all(rendered).find(entry => typeof entry.type === 'function')
+    //
+    // The page now draws the spending controls too, and they take state slots
+    // of their own; the panel is found by name so that a page which grows
+    // another component does not silently change which one is pressed.
+    const panel = all(rendered).find(entry => (entry.type as { name?: string }).name === 'GenerationPanel')
     expect(panel, '生成面板没有被找到').toBeDefined()
+    harness.forget()
     const panelTree = harness.renderAlone(panel!.type as (childProps: unknown) => unknown, panel!.props)
+
     // The run control, in the panel's own tree.
     const run = all(panelTree).find(entry => entry.props.onClick !== undefined && JSON.stringify(entry.children).includes('generateRun'))
     expect(run, '生成按钮没有被找到').toBeDefined()

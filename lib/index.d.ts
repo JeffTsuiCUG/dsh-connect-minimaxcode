@@ -621,6 +621,15 @@ interface ResetCard {
   createdAtMs?: number;
   /** When the card stops being usable, in milliseconds since the epoch. */
   expiresAtMs: number;
+  /**
+   * The opaque reference the spend call needs beside the source type.
+   *
+   * A card is named upstream by the pair (`source_type`, `out_biz_no`), so a
+   * card that lists without one can be shown but not spent. It is optional
+   * here for exactly that reason: the list stays readable when upstream sends
+   * a card it will not let anyone use.
+   */
+  outBizNo?: string;
 }
 /**
  * Read the reset cards out of a list answer.
@@ -754,6 +763,20 @@ declare function parseRateLimitWindows(document: unknown): RateLimitWindows | un
  */
 declare function fetchRateLimitWindows(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch): Promise<RateLimitWindows | undefined>;
 /**
+ * What one read of the credit-pool document yields.
+ *
+ * The document answers two questions at once: which key the open platform
+ * issues to this account, and how the account wants its allowance and its
+ * credits spent. Reading it once gives both, which is why they are not two
+ * requests.
+ */
+interface CreditPoolRead {
+  /** The open platform's plan key, when the account has one. */
+  apiKey?: string;
+  /** The spending preferences beside it, when the upstream offers them. */
+  preferences?: CreditPreferences;
+}
+/**
  * The account's usage profile, as the upstream summarizes it.
  *
  * The desktop app asks for this once a day and shows it as a yearly heatmap
@@ -860,6 +883,12 @@ declare class MinimaxCredits {
   get resetCards(): readonly ResetCard[];
   /** Why the reset cards could not be read, when they could not. */
   get resetCardsError(): string | undefined;
+  /** How the account wants its allowance and its credits spent, as last read. */
+  get preferences(): CreditPreferences | undefined;
+  /** Why the spending preferences could not be read, when they could not. */
+  get preferencesError(): string | undefined;
+  /** When the spending preferences were last read. */
+  get preferencesAtMs(): number | undefined;
   /** Why the plan has no windows, when the upstream said so plainly. */
   get rateLimitAbsence(): 'no-subscription' | undefined;
   /** When the windows were last read. */
@@ -911,6 +940,38 @@ declare class MinimaxCredits {
    */
   refreshResetCards(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, now?: number): Promise<void>;
   /**
+   * Read the spending preferences the account holds.
+   *
+   * Same rule as the ledger: a failure is remembered but never thrown. The
+   * preferences share a document with the plan key, so a read that already
+   * happened is reused rather than repeated.
+   */
+  refreshPreferences(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, now?: number): Promise<void>;
+  /**
+   * Read the credit-pool document, reusing a recent read.
+   *
+   * The plan key and the spending preferences are one answer, so they are one
+   * read. The cache is short because the preferences are the one thing here
+   * that the person can change while the plugin runs, and a stale answer would
+   * show a switch in the position it no longer holds.
+   */
+  readPool(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, now?: number): Promise<CreditPoolRead>;
+  /**
+   * Forget the cached credit-pool document.
+   *
+   * Called when a preference was just written: the answer the write returned
+   * is the new truth, and the cached document is now the old one.
+   */
+  invalidatePool(): void;
+  /**
+   * Record a preference that was just written.
+   *
+   * The write's own answer is the authority, so it is stored rather than
+   * re-read: a second read would be a request spent on a fact already in
+   * hand, and it could race the write it is meant to confirm.
+   */
+  applyPreference(which: 'fallback' | 'highCost', enabled: boolean): void;
+  /**
    * Read the windows from whichever endpoint can answer.
    *
    * The documented endpoint needs the open platform's plan key, which the
@@ -919,6 +980,33 @@ declare class MinimaxCredits {
    * gets the older path's answer.
    */
   readWindows(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch): Promise<RateLimitRead>;
+}
+/**
+ * How the account wants its allowance and its credits spent.
+ *
+ * Upstream meters a request against the plan's own windows first and only
+ * then against the credits the account holds, and the second half of that
+ * order is a setting: with the fallback off, a request made once a window is
+ * spent is refused outright — `2067`, "Token Plan usage reached its limit" —
+ * however many credits sit on the account. The other flag is narrower: it
+ * makes the picture and video endpoints spend paid credits first, before the
+ * plan's allowance, which is what someone with a large credit balance and a
+ * small allowance wants.
+ *
+ * Both live in the same document the plan key comes from, so reading them
+ * costs no extra request; only changing them does.
+ */
+interface CreditPreferences {
+  /** Whether credits may be spent once a plan window is exhausted. */
+  fallbackEnabled?: boolean;
+  /** Whether the picture and video endpoints spend paid credits first. */
+  creditFirstForHighCost?: boolean;
+  /** The credit pool's total, as the open platform counts it. */
+  totalCredits?: number;
+  /** The credit pool's spent share. */
+  usedCredits?: number;
+  /** The credit pool's remaining share. */
+  remainingCredits?: number;
 }
 //#endregion
 //#region src/usage.d.ts
@@ -1478,6 +1566,24 @@ interface ActivityStatus {
   tooltip?: string;
 }
 /**
+ * How the account wants its allowance and its credits spent.
+ *
+ * Both flags are the upstream's own settings, read from the same document the
+ * plan key comes from. They are reported rather than decided here: the plugin
+ * shows the position the account holds and offers to change it, and the
+ * upstream is what actually meters a request.
+ */
+interface PreferenceStatus {
+  /** Whether credits may be spent once a plan window is exhausted. */
+  fallbackEnabled?: boolean;
+  /** Whether the picture and video endpoints spend paid credits first. */
+  creditFirstForHighCost?: boolean;
+  /** When these were last read, in milliseconds since the epoch. */
+  updatedAtMs?: number;
+  /** Why they could not be read, when they could not. */
+  error?: string;
+}
+/**
  * A reset card the account holds.
  *
  * A reset card is what lets an account whose window is spent start a fresh
@@ -1498,6 +1604,14 @@ interface ResetCardStatus {
     sourceType?: string;
     /** When the card stops being usable, in milliseconds since the epoch. */
     expiresAtMs: number;
+    /**
+     * The handle the spend call needs beside the source type.
+     *
+     * A card is named upstream by the pair (`source_type`, `out_biz_no`). A
+     * card listed without one can still be shown, but it cannot be spent, so
+     * the card leaves the offer off rather than failing when pressed.
+     */
+    outBizNo?: string;
   }[];
 }
 /** The plan's two rolling usage windows, as the card reads them. */
@@ -1614,6 +1728,8 @@ interface StatusDocument {
   plan?: PlanStatus;
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus;
+  /** How the account wants its allowance and its credits spent, when known. */
+  preferences?: PreferenceStatus;
   /** The reset cards the account holds, when it holds any. */
   resetCards?: ResetCardStatus;
   /** Why the reset cards could not be read, when they could not. */
@@ -1666,6 +1782,8 @@ interface StatusDeps {
   plan?: PlanStatus;
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus;
+  /** How the account wants its allowance and its credits spent, when known. */
+  preferences?: PreferenceStatus;
   /** The reset cards the account holds, when it holds any. */
   resetCards?: ResetCardStatus;
   /** Why the reset cards could not be read, when they could not. */

@@ -164,9 +164,15 @@ The app's own rules, read out of the 3.1.23 bundle:
   reads up to five pages and stops as soon as the upstream's own `total` has
   been read, so an account with a hundred cards does not cost a hundred
   requests;
-- **using** a card is `POST /backend/account/reset_card/use` with
-  `{source_type, out_biz_no}` — the plugin does **not** call it, because
-  spending an allowance is the person's decision;
+- **using** a card is `POST /backend/account/reset_card/use` with a body of
+  `{source_type, out_biz_no}` — both halves, never the `card_id` alone, and
+  the field names are snake_case. Measured 2026-12-06: a card upstream no
+  longer knows answers `{"outcome": "NOT_FOUND", "card_id": "0",
+  "base_resp": {"status_code": 0, "status_msg": "success"}}` — a business
+  refusal inside an HTTP 200 with a zero `base_resp`, so the `outcome` is the
+  only thing that says whether the card was spent. An empty body answers
+  `base_resp.status_code: 2013 invalid params`. The plugin spends one only
+  after two presses, and only the card the person picked;
 - **granting** is reported by `GET /backend/account/reset_card/flows?page&size&create_time`,
   whose entries carry `event_type` (`GRANT` / `USE`), `card_id`,
   `create_time` and `source_type`. The app uses the `GRANT` entries to notice
@@ -189,6 +195,83 @@ The answer carries `total_days`, `total_token_consumed`, `usage_ranking_percent`
 `most_active_day`, `active_days`, `current_consecutive_days`, and per-day
 `date_model_usage[]` with a per-model breakdown (including
 `cache_hit_percent`).
+
+## Spending preferences
+
+The allowance and the credits are two purses, and upstream decides which one
+pays. Measured 2026-12-06 against MiniMax Code 3.1.24 and the China gateway:
+
+```
+GET https://www.minimaxi.com/backend/account/token_plan_credit?business=Agent&device_platform=desktop
+Authorization: Bearer <OAuth access token>
+
+{
+  "api_key": "sk-cp-…",
+  "total_credits": 0,
+  "used_credits": 0,
+  "remaining_credits": 0,
+  "balance_breakdown": { "total_balance": 0, "buckets": [] },
+  "token_plan_credit_fallback_enabled": false,
+  "enable_credit_first_for_high_cost": false,
+  "base_resp": { "status_code": 0, "status_msg": "success" }
+}
+```
+
+One document carries three facts the plugin needs: the open-platform key the
+quota windows are read with, and the two spending flags. It is therefore read
+once and cached for five minutes, and the cache is dropped the moment a write
+succeeds — reading it twice would be slower and could straddle two states.
+
+| Flag | Upstream's own wording | What it does |
+| --- | --- | --- |
+| `token_plan_credit_fallback_enabled` | 「额度达限后使用积分」 / "use credits once the allowance is reached" | when **off** (the default), a spent allowance refuses model calls even though credits remain |
+| `enable_credit_first_for_high_cost` | 「图片&视频生成优先消耗付费积分」 / "paid credits first for image and video" | routes image and video spending to paid credits first; upstream refuses it while the fallback flag is off |
+
+Both are written with a `PUT` on a path of their own, and the answer echoes
+the field back:
+
+```
+PUT https://www.minimaxi.com/backend/account/token_plan_credit/fallback
+{ "enabled": true }
+→ { "token_plan_credit_fallback_enabled": true, "base_resp": { "status_code": 0, "status_msg": "success" } }
+
+PUT https://www.minimaxi.com/backend/account/token_plan_credit/credit_first_for_high_cost
+{ "enabled": true }
+→ { "enable_credit_first_for_high_cost": true, "base_resp": { … } }
+```
+
+What the measurements showed:
+
+- **Off is a hard wall, not a preference.** With `token_plan_credit_fallback_enabled: false`,
+  `POST https://agent.minimax.cn/mavis/api/v1/llm/v1/messages` for
+  `MiniMax-M3.1-Flash` answered `HTTP 429` with
+  `当前已达到 Token Plan 用量上限。为避免调用中断，请升级 Token Plan 套餐，或购买积分补充用量并开启积分自动消耗。 (2067)`.
+  The same request answered `200` once the flag was turned on. The account,
+  the token and the request were identical — only the flag moved.
+- **A refusal arrives as HTTP 200.** A body with the wrong type
+  (`{"enabled": "yes"}`) answers `200` with `base_resp.status_code: 2013`.
+  The plugin reads the body, so a refused write never looks like a switch that
+  moved.
+- **The order itself is not settable.** Upstream's own copy is
+  「消耗顺序：{{plan}} > 积分。达到订阅额度上限后，超出用量将按到期时间扣除积分」
+  — the allowance is always spent first. The model gateway's headers
+  (`X-Mavis-Session-Id`, `X-Mavis-Agent-Id`, `X-Mavis-Turn-Id`,
+  `X-Mavis-Turn-Phase`, `X-Mavis-Timezone-Offset`) carry no priority field,
+  so there is nothing for a client to send.
+- **There is no client-side implementation to find.** Searching all 28,063
+  files of the 3.1.24 asar for `自动消耗` finds one hit (a comment in
+  `@mavis/shared/dist/llm-error-classifier.js`); `auto_consume`,
+  `autoConsume`, `credit_auto`, `creditAuto`, `quotaPriority`,
+  `creditPriority`, `useCreditFirst` and `credits_first` find none. The flag
+  is an account setting the server enforces; the app only calls the two
+  `PUT`s.
+- **Free credits have a scope.** Upstream's notice is
+  「免费积分（如签到奖励）不可用于{{models}}」 — turning the fallback on does
+  not make every credit spendable, and the plugin does not pretend to know
+  which models it means.
+- **The flag is per account, not per device.** It lives on the account, so
+  changing it here changes what the desktop app, the web and the mobile
+  clients do as well.
 
 ## What the catalog does not carry
 

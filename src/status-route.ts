@@ -237,6 +237,25 @@ export interface ActivityStatus {
 }
 
 /**
+ * How the account wants its allowance and its credits spent.
+ *
+ * Both flags are the upstream's own settings, read from the same document the
+ * plan key comes from. They are reported rather than decided here: the plugin
+ * shows the position the account holds and offers to change it, and the
+ * upstream is what actually meters a request.
+ */
+export interface PreferenceStatus {
+  /** Whether credits may be spent once a plan window is exhausted. */
+  fallbackEnabled?: boolean
+  /** Whether the picture and video endpoints spend paid credits first. */
+  creditFirstForHighCost?: boolean
+  /** When these were last read, in milliseconds since the epoch. */
+  updatedAtMs?: number
+  /** Why they could not be read, when they could not. */
+  error?: string
+}
+
+/**
  * A reset card the account holds.
  *
  * A reset card is what lets an account whose window is spent start a fresh
@@ -257,6 +276,14 @@ export interface ResetCardStatus {
     sourceType?: string
     /** When the card stops being usable, in milliseconds since the epoch. */
     expiresAtMs: number
+    /**
+     * The handle the spend call needs beside the source type.
+     *
+     * A card is named upstream by the pair (`source_type`, `out_biz_no`). A
+     * card listed without one can still be shown, but it cannot be spent, so
+     * the card leaves the offer off rather than failing when pressed.
+     */
+    outBizNo?: string
   }[]
 }
 
@@ -362,6 +389,8 @@ export interface StatusDocument {
   plan?: PlanStatus
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus
+  /** How the account wants its allowance and its credits spent, when known. */
+  preferences?: PreferenceStatus
   /** The reset cards the account holds, when it holds any. */
   resetCards?: ResetCardStatus
   /** Why the reset cards could not be read, when they could not. */
@@ -412,8 +441,11 @@ export interface StatusDeps {
   plan?: PlanStatus
   /** The limited-time activity the account can take part in, when there is one. */
   activity?: ActivityStatus
+  /** How the account wants its allowance and its credits spent, when known. */
+  preferences?: PreferenceStatus
   /** The reset cards the account holds, when it holds any. */
   resetCards?: ResetCardStatus
+
   /** Why the reset cards could not be read, when they could not. */
   resetCardsError?: string
   /** The facts a report needs, gathered in one place. */
@@ -479,6 +511,7 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.imageDefaults === undefined ? {} : { imageDefaults: deps.imageDefaults },
     ...deps.capability === undefined ? {} : { capability: deps.capability },
     ...deps.generation === undefined ? {} : { generation: deps.generation },
+    ...deps.preferences === undefined ? {} : { preferences: deps.preferences },
   }
   if (auth.state === 'expired') {
     return {

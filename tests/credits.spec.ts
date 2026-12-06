@@ -574,7 +574,10 @@ describe('the reset cards the account holds', () => {
       sourceType: 'm4onlinetest1111',
       expiresAtMs: 1_796_921_400_000,
       createdAtMs: 1_796_316_783_673,
+      // The pair the spend call needs is kept beside the id the list shows.
+      outBizNo: 'm4onlinetest1111_2086044123063652945_202612',
     })
+
     // The label is the upstream's own words and says why the card was issued.
     expect(cards[1]?.label).toBe('M4发布')
   })

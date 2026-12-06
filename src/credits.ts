@@ -631,6 +631,15 @@ export interface ResetCard {
   createdAtMs?: number
   /** When the card stops being usable, in milliseconds since the epoch. */
   expiresAtMs: number
+  /**
+   * The opaque reference the spend call needs beside the source type.
+   *
+   * A card is named upstream by the pair (`source_type`, `out_biz_no`), so a
+   * card that lists without one can be shown but not spent. It is optional
+   * here for exactly that reason: the list stays readable when upstream sends
+   * a card it will not let anyone use.
+   */
+  outBizNo?: string
 }
 
 /**
@@ -660,12 +669,17 @@ export function parseResetCards(document: unknown): ResetCard[] {
     const createdAtMs = toNumber(card.create_time)
     const label = typeof card.extra === 'string' && card.extra.trim() !== '' ? card.extra.trim() : undefined
     const sourceType = typeof card.source_type === 'string' && card.source_type.trim() !== '' ? card.source_type.trim() : undefined
+    // The spend call names a card by the pair, so the pair is kept beside the
+    // id the list shows. A card missing either half can still be listed — it
+    // is a real card — but the card will not offer to spend it.
+    const outBizNo = typeof card.out_biz_no === 'string' && card.out_biz_no.trim() !== '' ? card.out_biz_no.trim() : undefined
     parsed.push({
       id,
       expiresAtMs,
       ...label === undefined ? {} : { label },
       ...sourceType === undefined ? {} : { sourceType },
       ...createdAtMs === undefined ? {} : { createdAtMs },
+      ...outBizNo === undefined ? {} : { outBizNo },
     })
   }
   return parsed.sort((a, b) => a.expiresAtMs - b.expiresAtMs)
@@ -912,6 +926,15 @@ export async function fetchCreditLots(
   return lots
 }
 
+/**
+ * How long the credit-pool document is trusted.
+ *
+ * Short on purpose: it carries the two spending preferences, which the person
+ * can change while the plugin runs. The plan key beside them does not move,
+ * so a read that happens for the key alone still costs nothing extra.
+ */
+const POOL_TTL_MS = 5 * 60 * 1000
+
 /** One metered window: a span of time and how much of its allowance went. */
 export interface UsageWindow {
   /** The share of the window's allowance already used, in percent. */
@@ -1051,21 +1074,34 @@ export async function fetchRateLimitWindows(
 }
 
 /**
- * Read the open platform's plan key.
+ * What one read of the credit-pool document yields.
+ *
+ * The document answers two questions at once: which key the open platform
+ * issues to this account, and how the account wants its allowance and its
+ * credits spent. Reading it once gives both, which is why they are not two
+ * requests.
+ */
+export interface CreditPoolRead {
+  /** The open platform's plan key, when the account has one. */
+  apiKey?: string
+  /** The spending preferences beside it, when the upstream offers them. */
+  preferences?: CreditPreferences
+}
+
+/**
+ * Read the open platform's credit-pool document.
  *
  * The documented quota endpoint wants an API secret key, and the open
  * platform is where the account's key comes from: the desktop app asks the
  * same endpoint with its OAuth bearer and gets the key back in the answer,
  * so the key is a property of the account rather than something the person
- * has to configure.
- *
- * @returns The key, or `undefined` when the account has none.
+ * has to configure. The same answer carries the two spending preferences.
  */
-export async function fetchTokenPlanApiKey(
+export async function fetchCreditPool(
   credential: OAuthCredential,
   region: MinimaxRegion,
   fetchImpl: typeof fetch = fetch,
-): Promise<string | undefined> {
+): Promise<CreditPoolRead> {
   const url = `${MINIMAX_OPEN_HOSTS[region]}${TOKEN_PLAN_CREDIT_PATH}?business=Agent&device_platform=desktop`
   const response = await fetchImpl(url, {
     headers: { accept: 'application/json', authorization: `Bearer ${credential.token}` },
@@ -1075,7 +1111,24 @@ export async function fetchTokenPlanApiKey(
   }
   const document = (await response.json()) as Record<string, unknown>
   const key = document.api_key
-  return typeof key === 'string' && key.length > 0 ? key : undefined
+  const preferences = parseCreditPreferences(document)
+  return {
+    ...typeof key === 'string' && key.length > 0 ? { apiKey: key } : {},
+    ...preferences === undefined ? {} : { preferences },
+  }
+}
+
+/**
+ * Read the open platform's plan key.
+ *
+ * @returns The key, or `undefined` when the account has none.
+ */
+export async function fetchTokenPlanApiKey(
+  credential: OAuthCredential,
+  region: MinimaxRegion,
+  fetchImpl: typeof fetch = fetch,
+): Promise<string | undefined> {
+  return (await fetchCreditPool(credential, region, fetchImpl)).apiKey
 }
 
 /**
@@ -1297,6 +1350,18 @@ export class MinimaxCredits {
   #activity: ActivityNotice | undefined
   #resetCards: ResetCard[] = []
   #resetCardsError: string | undefined
+  #preferences: CreditPreferences | undefined
+  #preferencesError: string | undefined
+  #preferencesAtMs: number | undefined
+  /**
+   * The last credit-pool document read, and when it was read.
+   *
+   * The plan key and the two spending preferences arrive in the same answer,
+   * so they share one cache: asking twice for one document would be a second
+   * request for facts already in hand.
+   */
+  #pool: CreditPoolRead | undefined
+  #poolAtMs = 0
 
   /** The balance as last read. */
   get snapshot(): CreditSnapshot | undefined {
@@ -1379,6 +1444,21 @@ export class MinimaxCredits {
     return this.#resetCardsError
   }
 
+  /** How the account wants its allowance and its credits spent, as last read. */
+  get preferences(): CreditPreferences | undefined {
+    return this.#preferences
+  }
+
+  /** Why the spending preferences could not be read, when they could not. */
+  get preferencesError(): string | undefined {
+    return this.#preferencesError
+  }
+
+  /** When the spending preferences were last read. */
+  get preferencesAtMs(): number | undefined {
+    return this.#preferencesAtMs
+  }
+
   /** Why the plan has no windows, when the upstream said so plainly. */
   get rateLimitAbsence(): 'no-subscription' | undefined {
     return this.#rateLimitAbsence
@@ -1447,6 +1527,7 @@ export class MinimaxCredits {
     await this.refreshRateLimit(credential, region, fetchImpl, now)
     await this.refreshUsageProfile(credential, region, fetchImpl)
     await this.refreshResetCards(credential, region, fetchImpl, now)
+    await this.refreshPreferences(credential, region, fetchImpl, now)
     return changed
   }
 
@@ -1542,7 +1623,80 @@ export class MinimaxCredits {
   }
 
   /**
+   * Read the spending preferences the account holds.
+   *
+   * Same rule as the ledger: a failure is remembered but never thrown. The
+   * preferences share a document with the plan key, so a read that already
+   * happened is reused rather than repeated.
+   */
+  async refreshPreferences(
+    credential: OAuthCredential,
+    region: MinimaxRegion,
+    fetchImpl: typeof fetch = fetch,
+    now = Date.now(),
+  ): Promise<void> {
+    try {
+      const pool = await this.readPool(credential, region, fetchImpl, now)
+      this.#preferences = pool.preferences
+      this.#preferencesError = undefined
+      this.#preferencesAtMs = now
+    } catch (error) {
+      this.#preferencesError = error instanceof Error ? error.message : String(error)
+    }
+  }
+
+  /**
+   * Read the credit-pool document, reusing a recent read.
+   *
+   * The plan key and the spending preferences are one answer, so they are one
+   * read. The cache is short because the preferences are the one thing here
+   * that the person can change while the plugin runs, and a stale answer would
+   * show a switch in the position it no longer holds.
+   */
+  async readPool(
+    credential: OAuthCredential,
+    region: MinimaxRegion,
+    fetchImpl: typeof fetch = fetch,
+    now = Date.now(),
+  ): Promise<CreditPoolRead> {
+    if (this.#pool !== undefined && now - this.#poolAtMs < POOL_TTL_MS) return this.#pool
+    const pool = await fetchCreditPool(credential, region, fetchImpl)
+    this.#pool = pool
+    this.#poolAtMs = now
+    return pool
+  }
+
+  /**
+   * Forget the cached credit-pool document.
+   *
+   * Called when a preference was just written: the answer the write returned
+   * is the new truth, and the cached document is now the old one.
+   */
+  invalidatePool(): void {
+    this.#pool = undefined
+    this.#poolAtMs = 0
+  }
+
+  /**
+   * Record a preference that was just written.
+   *
+   * The write's own answer is the authority, so it is stored rather than
+   * re-read: a second read would be a request spent on a fact already in
+   * hand, and it could race the write it is meant to confirm.
+   */
+  applyPreference(which: 'fallback' | 'highCost', enabled: boolean): void {
+    this.invalidatePool()
+    const current = this.#preferences ?? {}
+    this.#preferences = which === 'fallback'
+      ? { ...current, fallbackEnabled: enabled }
+      : { ...current, creditFirstForHighCost: enabled }
+    this.#preferencesError = undefined
+    this.#preferencesAtMs = Date.now()
+  }
+
+  /**
    * Read the windows from whichever endpoint can answer.
+
    *
    * The documented endpoint needs the open platform's plan key, which the
    * same platform hands out; the key is remembered because it does not
@@ -1554,7 +1708,7 @@ export class MinimaxCredits {
     region: MinimaxRegion,
     fetchImpl: typeof fetch = fetch,
   ): Promise<RateLimitRead> {
-    const apiKey = this.#apiKey ?? (await fetchTokenPlanApiKey(credential, region, fetchImpl))
+    const apiKey = this.#apiKey ?? (await this.readPool(credential, region, fetchImpl)).apiKey
     this.#apiKey = apiKey
     if (apiKey !== undefined) {
       try {
@@ -1578,4 +1732,191 @@ export class MinimaxCredits {
       ? { error: 'response carried no rate-limit windows' }
       : { windows: legacy }
   }
+}
+
+/**
+ * How the account wants its allowance and its credits spent.
+ *
+ * Upstream meters a request against the plan's own windows first and only
+ * then against the credits the account holds, and the second half of that
+ * order is a setting: with the fallback off, a request made once a window is
+ * spent is refused outright — `2067`, "Token Plan usage reached its limit" —
+ * however many credits sit on the account. The other flag is narrower: it
+ * makes the picture and video endpoints spend paid credits first, before the
+ * plan's allowance, which is what someone with a large credit balance and a
+ * small allowance wants.
+ *
+ * Both live in the same document the plan key comes from, so reading them
+ * costs no extra request; only changing them does.
+ */
+export interface CreditPreferences {
+  /** Whether credits may be spent once a plan window is exhausted. */
+  fallbackEnabled?: boolean
+  /** Whether the picture and video endpoints spend paid credits first. */
+  creditFirstForHighCost?: boolean
+  /** The credit pool's total, as the open platform counts it. */
+  totalCredits?: number
+  /** The credit pool's spent share. */
+  usedCredits?: number
+  /** The credit pool's remaining share. */
+  remainingCredits?: number
+}
+
+/**
+ * Read the spending preferences out of a credit-pool answer.
+ *
+ * A response that carries neither flag is not an error: it says this
+ * account's upstream does not offer the choice, and the card says so rather
+ * than showing a switch that would do nothing.
+ */
+export function parseCreditPreferences(document: unknown): CreditPreferences | undefined {
+  if (typeof document !== 'object' || document === null) return undefined
+  const record = document as Record<string, unknown>
+  const preferences: CreditPreferences = {}
+  if (typeof record.token_plan_credit_fallback_enabled === 'boolean') {
+    preferences.fallbackEnabled = record.token_plan_credit_fallback_enabled
+  }
+  if (typeof record.enable_credit_first_for_high_cost === 'boolean') {
+    preferences.creditFirstForHighCost = record.enable_credit_first_for_high_cost
+  }
+  const total = toNumber(record.total_credits)
+  if (total !== undefined) preferences.totalCredits = total
+  const used = toNumber(record.used_credits)
+  if (used !== undefined) preferences.usedCredits = used
+  const remaining = toNumber(record.remaining_credits)
+  if (remaining !== undefined) preferences.remainingCredits = remaining
+  return Object.keys(preferences).length === 0 ? undefined : preferences
+}
+
+/**
+ * Read the account's spending preferences.
+ *
+ * The same endpoint hands out the plan key, so an account that has one has
+ * these too.
+ */
+export async function fetchCreditPreferences(
+  credential: OAuthCredential,
+  region: MinimaxRegion,
+  fetchImpl: typeof fetch = fetch,
+): Promise<CreditPreferences | undefined> {
+  return (await fetchCreditPool(credential, region, fetchImpl)).preferences
+}
+
+/** The preference endpoint that answers with a boolean, and its body key. */
+const PREFERENCE_WRITES = {
+  fallback: { path: '/backend/account/token_plan_credit/fallback', field: 'token_plan_credit_fallback_enabled' },
+  highCost: {
+    path: '/backend/account/token_plan_credit/credit_first_for_high_cost',
+    field: 'enable_credit_first_for_high_cost',
+  },
+} as const
+
+/**
+ * Change one spending preference.
+ *
+ * The upstream answers `200` even when it refused the change, with the reason
+ * inside `base_resp`, so the body is what decides whether the preference
+ * moved. The value echoed back is returned rather than assumed.
+ *
+ * @returns The preference's new value.
+ */
+async function writePreference(
+  which: keyof typeof PREFERENCE_WRITES,
+  credential: OAuthCredential,
+  region: MinimaxRegion,
+  enabled: boolean,
+  fetchImpl: typeof fetch,
+): Promise<boolean> {
+  const { path, field } = PREFERENCE_WRITES[which]
+  const url = `${MINIMAX_OPEN_HOSTS[region]}${path}?business=Agent&device_platform=desktop`
+  const response = await fetchImpl(url, {
+    method: 'PUT',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      authorization: `Bearer ${credential.token}`,
+    },
+    body: JSON.stringify({ enabled }),
+  })
+  if (!response.ok) {
+    throw new Error(`credit preference update failed: HTTP ${response.status}`)
+  }
+  const document = (await response.json()) as Record<string, unknown>
+  const code = readBaseRespCode(document)
+  if (code !== undefined && code !== 0) {
+    throw new Error(`credit preference update refused: ${code}`)
+  }
+  const echoed = document[field]
+  return typeof echoed === 'boolean' ? echoed : enabled
+}
+
+/** Let credits be spent once a plan window is exhausted. */
+export function setCreditFallback(
+  credential: OAuthCredential,
+  region: MinimaxRegion,
+  enabled: boolean,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  return writePreference('fallback', credential, region, enabled, fetchImpl)
+}
+
+/** Make the picture and video endpoints spend paid credits first. */
+export function setCreditFirstForHighCost(
+  credential: OAuthCredential,
+  region: MinimaxRegion,
+  enabled: boolean,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  return writePreference('highCost', credential, region, enabled, fetchImpl)
+}
+
+/** What spending a reset card did. */
+export interface ResetCardOutcome {
+  /** Whether the card was spent. */
+  spent: boolean
+  /** The upstream's own word for the result, when it gave one. */
+  outcome?: string
+  /** Why the card was not spent. */
+  error?: string
+}
+
+/**
+ * Spend one reset card.
+ *
+ * This is the one call in the plugin that destroys something the account
+ * holds, so it reports what happened rather than throwing: a card that was
+ * already used comes back as `NOT_FOUND`, which is an answer and not a
+ * failure of the request.
+ *
+ * A card is named upstream by the pair (`source_type`, `out_biz_no`), which
+ * is what the list answer carried beside the id it shows.
+ */
+export async function useResetCard(
+  credential: OAuthCredential,
+  region: MinimaxRegion,
+  card: { sourceType: string; outBizNo: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<ResetCardOutcome> {
+  const url = `${MINIMAX_OPEN_HOSTS[region]}/backend/account/reset_card/use?business=Agent&device_platform=desktop`
+  const response = await fetchImpl(url, {
+    method: 'POST',
+    headers: {
+      accept: 'application/json',
+      'content-type': 'application/json',
+      authorization: `Bearer ${credential.token}`,
+    },
+    body: JSON.stringify({ source_type: card.sourceType, out_biz_no: card.outBizNo }),
+  })
+  if (!response.ok) {
+    throw new Error(`reset card use failed: HTTP ${response.status}`)
+  }
+  const document = (await response.json()) as Record<string, unknown>
+  const code = readBaseRespCode(document)
+  if (code !== undefined && code !== 0) {
+    return { spent: false, error: `reset card use refused: ${code}` }
+  }
+  const outcome = typeof document.outcome === 'string' ? document.outcome : undefined
+  // The endpoint answers `200` with `NOT_FOUND` for a card that is gone.
+  const spent = outcome === undefined || outcome === 'SUCCESS' || outcome === 'OK'
+  return { spent, ...outcome === undefined ? {} : { outcome }, ...spent ? {} : { error: outcome } }
 }

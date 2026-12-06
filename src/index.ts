@@ -37,7 +37,7 @@ import {
   normalizeImageArea,
 } from './image-model.ts'
 import { cooldownFor } from './failure.ts'
-import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type RateLimitStatus, type ResetCardStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
+import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type PreferenceStatus, type RateLimitStatus, type ResetCardStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
 import {
   GenerationError,
   IMAGE_AREAS,
@@ -55,7 +55,7 @@ import {
   queryVideoTask,
   startVideoTask,
 } from './generation.ts'
-import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, type OAuthCredential, type OAuthState } from './credits.ts'
+import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
 import { MINIMAX_GATEWAYS } from './auth.ts'
 import {
   credentialNeedsRefresh,
@@ -767,6 +767,24 @@ function apply(ctx: Context) {
   }
 
   /**
+   * How the account wants its allowance and its credits spent.
+   *
+   * Both flags are the upstream's own, and they are read from the same answer
+   * the plan key comes from, so they cost nothing extra. They are shown rather
+   * than decided: the upstream is what meters a request, and the plugin's job
+   * is to say what the position is and to offer to change it.
+   */
+  const buildPreferenceStatus = (): PreferenceStatus => {
+    const held = credits.preferences
+    return {
+      ...held?.fallbackEnabled === undefined ? {} : { fallbackEnabled: held.fallbackEnabled },
+      ...held?.creditFirstForHighCost === undefined ? {} : { creditFirstForHighCost: held.creditFirstForHighCost },
+      ...credits.preferencesAtMs === undefined ? {} : { updatedAtMs: credits.preferencesAtMs },
+      ...credits.preferencesError === undefined ? {} : { error: credits.preferencesError },
+    }
+  }
+
+  /**
    * The reset cards the account holds, as the card reads them.
    *
    * They come from their own endpoint, because the membership answer does not
@@ -784,6 +802,9 @@ function apply(ctx: Context) {
         ...card.label === undefined ? {} : { label: card.label },
         ...card.sourceType === undefined ? {} : { sourceType: card.sourceType },
         expiresAtMs: card.expiresAtMs,
+        // The pair is what the spend call needs: a card shown without it can
+        // still be counted and dated, but pressing it would only fail.
+        ...card.outBizNo === undefined ? {} : { outBizNo: card.outBizNo },
       })),
     }
   }
@@ -1043,6 +1064,7 @@ function apply(ctx: Context) {
       activity: buildActivityStatus(),
       resetCards: buildResetCardsStatus(),
       resetCardsError: credits.resetCardsError,
+      preferences: buildPreferenceStatus(),
       capability,
       diagnostics: await buildDiagnostics(),
       showPill: pluginState.showPill ?? true,
@@ -1189,6 +1211,69 @@ function apply(ctx: Context) {
         // claim itself happens on the next read.
         if (autoCheckin) void refreshSignin()
         return { ok: true, autoCheckin }
+      }
+      case 'creditFallback': {
+        const enabled = body.enabled
+        if (typeof enabled !== 'boolean') {
+          return { ok: false, error: 'enabled 必须是布尔值' }
+        }
+        const state = await resolveAccountCredential()
+        if (state.state !== 'signed-in') {
+          return { ok: false, state: state.state, error: '尚未登录' }
+        }
+        const fallbackEnabled = await setCreditFallback(state.credential, region, enabled, fetch)
+        credits.applyPreference('fallback', fallbackEnabled)
+        return { ok: true, fallbackEnabled }
+      }
+      case 'creditFirstForHighCost': {
+        const enabled = body.enabled
+        if (typeof enabled !== 'boolean') {
+          return { ok: false, error: 'enabled 必须是布尔值' }
+        }
+        const state = await resolveAccountCredential()
+        if (state.state !== 'signed-in') {
+          return { ok: false, state: state.state, error: '尚未登录' }
+        }
+        // The upstream refuses this flag while the fallback one is off, so the
+        // refusal is made here instead of being discovered upstream. A first
+        // read that has not landed yet is not the same as "off": it is read
+        // once more rather than letting a request through that would fail.
+        if (enabled) {
+          if (credits.preferences === undefined) {
+            await credits.refreshPreferences(state.credential, region, fetch)
+          }
+          if (credits.preferences?.fallbackEnabled === false) {
+            return { ok: false, error: '请先开启「额度用尽后使用积分」' }
+          }
+        }
+        const creditFirstForHighCost = await setCreditFirstForHighCost(state.credential, region, enabled, fetch)
+        credits.applyPreference('highCost', creditFirstForHighCost)
+        return { ok: true, creditFirstForHighCost }
+      }
+      case 'resetCardUse': {
+        // Spending a card cannot be undone, so it only happens on a request
+        // that says so in as many words.
+        if (body.confirm !== true) {
+          return { ok: false, error: '需要确认后才会使用重置卡' }
+        }
+        const sourceType = typeof body.sourceType === 'string' ? body.sourceType : ''
+        const outBizNo = typeof body.outBizNo === 'string' ? body.outBizNo : ''
+        if (sourceType.length === 0 || outBizNo.length === 0) {
+          return { ok: false, error: '缺少重置卡的标识' }
+        }
+        const state = await resolveAccountCredential()
+        if (state.state !== 'signed-in') {
+          return { ok: false, state: state.state, error: '尚未登录' }
+        }
+        const outcome = await useResetCard(state.credential, region, { sourceType, outBizNo }, fetch)
+        if (!outcome.spent) {
+          return { ok: false, ...outcome.error === undefined ? {} : { error: outcome.error }, ...outcome.outcome === undefined ? {} : { outcome: outcome.outcome } }
+        }
+        // The windows and the card list both changed, so both are read again
+        // rather than waiting out their own TTLs.
+        lastCreditAtMs = 0
+        void refreshCredits()
+        return { ok: true, ...outcome.outcome === undefined ? {} : { outcome: outcome.outcome } }
       }
       default:
         return { ok: false, error: `未知操作: ${action}` }
@@ -1474,8 +1559,13 @@ function apply(ctx: Context) {
               res.end(JSON.stringify({ ok: false, error: '缺少 taskId' }))
               return
             }
+            // The answer is built before the head is written: a refusal throws,
+            // and a head already sent cannot be replaced with the refusal's own
+            // status, which would leave the caller with an empty reply.
+            const payload = await readVideoTask(taskId)
             res.writeHead(200, { 'Content-Type': 'application/json' })
-            res.end(JSON.stringify(await readVideoTask(taskId)))
+            res.end(JSON.stringify(payload))
+
             return
           }
           if (req.method !== 'POST') {
@@ -1495,8 +1585,12 @@ function apply(ctx: Context) {
           } catch {
             // An unreadable body simply means no prompt in it.
           }
+          // Built first for the same reason as the poll above: a failure has to
+          // be able to answer with its own status.
+          const payload = await runGeneration(body)
           res.writeHead(200, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify(await runGeneration(body)))
+          res.end(JSON.stringify(payload))
+
         } catch (error) {
           // A refusal from the upstream is the caller's answer, not a
           // failure of the plugin: the reason is what the person needs.

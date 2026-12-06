@@ -48,8 +48,10 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **Reuses the official adapter**: upstream speaks the standard Anthropic Messages protocol, so DSH's built-in provider is reused as is; tool calls, reasoning blocks and context compaction are all handled by DSH
 - **Works without the desktop app**: the plugin can sign in on its own with the OAuth device code flow; you confirm in your own browser and the plugin never sees a password
 - **Daily check-in**: MiniMax Code grants credits every day and the desktop app does **not** claim them for you; the plugin shows the seven-day cycle and can claim the day's grant
-- **Reset cards and the subscription expiry are visible**: when a window is spent, a reset card is the only way to start a fresh one — the plugin lists each card's deadline and says when to use it, and the subscription expiry carries a "N days left" countdown next to the date
-- **Read-only towards the desktop app**: the plugin only **reads** the app's login state — it **never renews it and never writes it back**; apart from a sign-in you start yourself, it writes to and modifies no MiniMax file
+- **Spending order is yours to set**: upstream's "use credits once the allowance is reached" is off by default, and while it is off a spent weekly allowance refuses calls even with credits in hand — the plugin page switches it, along with "paid credits first for image and video"
+- **Reset cards and the subscription expiry are visible**: when a window is spent, a reset card is the only way to start a fresh one — the plugin lists each card's deadline and says when to use it, and can spend one after a two-press confirmation (the only irreversible thing the plugin does)
+- **The subscription expiry is visible**: the date, with an "N days left" countdown beside it
+- **Read-only towards the desktop app**: the plugin only **reads** the app's login state — it **never renews it and never writes it back**; beyond a sign-in you start yourself, it writes only after you press a button yourself — switching either credit flag, or spending a reset card you picked
 - **Follows the selected model**: the balance sits in the **composer tool row beside the model picker**, and is drawn **only while a MiniMax model is selected** — picking another connector's model hides it entirely instead of misleading you with MiniMax's balance
 - **An icon and two languages of its own**: a 48×48 SVG ships with the package, so the plugin page no longer shows the default placeholder; the title and the introduction come in Chinese and English, and the interface follows the host's language
 - **Image input**: models whose catalog entry declares the `image` input modality (`M4`, `M3`, `M3.1-Flash`) take pictures directly; the host's attachment service reads the image into request bytes, and the plugin only has to connect the durable reference to it
@@ -324,6 +326,65 @@ Two sets of data each cover one thing:
 
   > The official price list has no separate price for **cache writes** (`cache_creation_input_tokens`), so the plugin counts its tokens but **does not convert them to money**, to avoid quoting a number that has no public basis.
 
+### Spending order: the allowance first, credits after
+
+**The order is upstream's, and the plugin only reports it**: the 5-hour and
+weekly allowances are spent first, and credits are drawn only once an
+allowance is used up (upstream's own wording: "消耗顺序：{{plan}} > 积分。达到订阅额度上限后，超出用量将按到期时间扣除积分"). So there is no "prefer the allowance" switch to offer — that is the default.
+
+What does get in the way is a different switch. Upstream keeps an
+account-level setting, **"use credits once the allowance is reached"**, and it
+is **off** by default. While it is off, a spent weekly allowance refuses every
+model call even when the account still holds credits:
+
+```
+HTTP 429
+{"type":"error","error":{"type":"rate_limit_error",
+ "message":"当前已达到 Token Plan 用量上限。为避免调用中断，请升级 Token Plan 套餐，或购买积分补充用量并开启积分自动消耗。 (2067)"}}
+```
+
+That is what "I still have credits and 5-hour allowance but cannot call the
+model" turns out to be: the 5-hour window was fine, the weekly one had run
+out, and the credit path was closed. The plugin reads and writes the switch:
+
+```
+GET https://www.minimaxi.com/backend/account/token_plan_credit?business=Agent&device_platform=desktop
+→ { "api_key": "sk-cp-…",
+    "token_plan_credit_fallback_enabled": false,        // use credits once the allowance is reached
+    "enable_credit_first_for_high_cost": false }        // paid credits first for image and video
+
+PUT https://www.minimaxi.com/backend/account/token_plan_credit/fallback
+{ "enabled": true }
+
+PUT https://www.minimaxi.com/backend/account/token_plan_credit/credit_first_for_high_cost
+{ "enabled": true }
+```
+
+What the measurements showed:
+
+- **One answer, three facts**: `api_key` and both switches arrive in the same
+  document, so the plugin reads it once — the key the quota windows use comes
+  from there too
+- **Off is a wall**: on the same machine and the same model,
+  `MiniMax-M3.1-Flash` answered `429 (2067)` with the flag off and `200` the
+  moment it was turned on. This is not a matter of what the plugin sends; it
+  is what the account allows
+- **A refusal can arrive as HTTP 200**: `base_resp.status_code` is non-zero
+  (for example `2013` for a wrongly typed body) while the status stays `200`,
+  so the plugin reads the body. A refused write is never drawn as a switch
+  that moved
+- **The second switch needs the first**: upstream requires the credit
+  fallback to be on before the image-and-video preference can be turned on.
+  When the prerequisite is off the plugin says so rather than sending a
+  request that can only come back refused
+- **Free credits have a scope**: upstream's own note is
+  "免费积分（如签到奖励）不可用于{{models}}" — turning the fallback on does
+  not make everything spendable
+
+Both switches are in the "Spending order" box on the plugin page and take
+effect at once. A read that fails leaves them at unknown rather than showing
+"off".
+
 ### The reset cards
 
 When a window is spent, a **reset card** is the only way to start a fresh one,
@@ -331,20 +392,45 @@ so its deadline matters more than most numbers on the card. The plugin reads
 upstream's card list:
 
 ```
-GET https://www.minimaxi.com/backend/account/reset_card/list?page=1&size=20
+GET https://www.minimaxi.com/backend/account/reset_card/list?page=1&size=20&business=Agent&device_platform=desktop
 ```
 
-Measured on 2026-12-05, this account holds three: a sign-in card, a privilege
-card upstream itself labels "M4发布", and a `m4onlinetest1111` card, expiring
-on 2026-12-11 and 2026-12-12 (China time).
+Measured on 2026-12-06, this account holds five: two sign-in cards, two
+privilege cards (labelled "M4发布" and "MCode 全员重置卡发放" by upstream), and
+one `m4onlinetest1111` card.
 
 The plugin lists each card's expiry in the Plan box and says that one can
 restart the window once the allowance is spent; when the short window is
 already used up the wording says so outright (the window's own length is the
-server's — "5h" today, "3h" on a plan that meters three hours). **The plugin
-never spends one for you** — using an allowance is the person's decision, and
-upstream's `POST /backend/account/reset_card/use` is left alone. Cards whose
+server's — "5h" today, "3h" on a plan that meters three hours). Cards whose
 deadline has passed are not listed (upstream drops them too).
+
+**The "Spending order" box can actually spend one**, because it is the only
+irreversible thing the plugin does — so it takes two presses: the first arms
+the card, the second confirms it.
+
+```
+POST https://www.minimaxi.com/backend/account/reset_card/use?business=Agent&device_platform=desktop
+{ "source_type": "mcode_inner_privilege", "out_biz_no": "b010fbdc-…:group:…:1" }
+→ { "outcome": "SUCCESS" }         // "NOT_FOUND" once the card is gone
+```
+
+What the measurements showed:
+
+- **Upstream names a card by two halves**: `source_type` and `out_biz_no` have
+  to travel together; the `card_id` alone is not enough. The list carries both
+  and the plugin passes them through as they came
+- **The fields are snake_case**: `source_type` / `out_biz_no`. A camel-case
+  body is read as empty and refused
+- **The list needs paging**: without `page`/`size` upstream answers
+  `2013 invalid params`. The plugin pages until it has read `total`
+- **A card expires**: past `expire_time` it is gone, which is why the deadline
+  is on the page
+- **A spend cannot be undone**: when `outcome` is neither `SUCCESS` nor `OK`
+  the plugin says the card was not spent (`NOT_FOUND` means upstream no longer
+  knows it) rather than drawing a refusal as a success
+- **A reset does not resend the conversation**: upstream only restarts the
+  allowance window; the plugin re-reads the usage afterwards and stops there
 
 A card is named in upstream's own words: by the `extra` label when upstream
 sends one (the M4 launch card is labelled "M4发布"), otherwise by the
@@ -439,7 +525,7 @@ done in 0.6.1 (see below).
 
 ### About token refresh
 
-The OAuth token is valid for about an hour and **the desktop app renews it itself**. The plugin is **read-only** here: it reads `auth.json`, and reads the `auth-state.json` beside it (since 3.1.23 the app records the current login's `generation`, `status` and `storeKind` there) to judge whether that credential still belongs to the app's current login. The plugin never starts a login, never signs out, and never calls any paid or subscription endpoint.
+The OAuth token is valid for about an hour and **the desktop app renews it itself**. The plugin is **read-only** here: it reads `auth.json`, and reads the `auth-state.json` beside it (since 3.1.23 the app records the current login's `generation`, `status` and `storeKind` there) to judge whether that credential still belongs to the app's current login. The plugin never starts a login and never signs out. It writes only after you press a button yourself: switching either credit flag, or spending a reset card you picked.
 
 > Why it no longer renews the token for the app: the authorization server **rotates** the refresh token, so a successful renewal has to be written back; and the app now trusts the credential only when `auth.json` and `auth-state.json` agree on `generation`, so writing back outside the app's own lock leaves the two files disagreeing and the app reports `error` and asks you to sign in again. **The cost**: when the app is closed and the token has expired, the plugin no longer renews it on its own — open the app once.
 
@@ -474,6 +560,46 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.11.0 (2026-12-06)
+
+> The version is **minor**: this release **adds** user-visible capability (two credit flags, and actually spending a reset card). `status` only **gains** the `preferences` key and `resetCards.cards[]` only **gains** `outBizNo`; the meaning of every existing key is unchanged, and nothing breaks.
+
+#### What upstream changed
+
+Measured on 2026-12-06 against **MiniMax Code 3.1.24** on this machine (`app.asar`, 28,063 files) and by re-probing the upstream endpoints (China region):
+
+- **The allowance and the credits are no longer a single path**: upstream added an **account-level flag**, `token_plan_credit_fallback_enabled` (the interface calls it "use credits once the allowance is reached"), **off by default**. While it is off, a spent weekly allowance **refuses every model call even when the account still holds credits**: `HTTP 429` with `当前已达到 Token Plan 用量上限……开启积分自动消耗。(2067)`.
+- **The second flag depends on the first**: `enable_credit_first_for_high_cost` ("paid credits first for image and video") can only be turned on once the fallback is on; upstream's own notice is "请先开启积分消耗".
+- **Both flags and the `api_key` arrive in one document**: `GET /backend/account/token_plan_credit` returns `api_key`, `token_plan_credit_fallback_enabled` and `enable_credit_first_for_high_cost` together. The plugin already read that document for the key; it simply never read the two booleans.
+- **A reset card can be spent**: `POST /backend/account/reset_card/use` with a `{source_type, out_biz_no}` body (**snake_case**, and the two have to travel **together** — the `card_id` alone is not enough). A success answers `{"outcome":"SUCCESS"}`; a card upstream no longer knows answers `NOT_FOUND`.
+- **The list needs paging**: without `page`/`size`, `/reset_card/list` answers `2013 invalid params`.
+- **There is no local implementation in the desktop app**: searching the whole asar for `自动消耗` finds one hit (a comment in the error classifier), and `auto_consume` / `credit_auto` / `quotaPriority` find none. This is a server-side account setting; the client only calls those two `PUT`s.
+- **The model gateway carries no allowance-priority header**: the priority is decided server-side per account, so the most the plugin can do is read and write the two flags — it cannot reorder the spending.
+
+#### Added
+
+- **A "Spending order" box on the plugin page**: two switches that map to upstream's two `PUT`s. A change takes effect at once — it touches no login state and nothing needs restarting. A read that fails leaves them at **unknown** rather than showing "off".
+- **"Paid credits first for image and video" is disabled while the fallback is off**, with the reason written out (upstream refuses it in the same situation). The request that could only be refused never leaves the plugin.
+- **A reset card can actually be spent**: because this is the plugin's **only irreversible action**, it takes two presses — the first arms the card, the button becomes "confirm", and only the second press sends anything. A success re-reads the usage once; a failure (say `NOT_FOUND`) says the card was not spent instead of drawing a refusal as a success.
+- **`status.preferences`**: `{fallbackEnabled?, creditFirstForHighCost?, updatedAtMs?, error?}`. A missing boolean means **unknown** (upstream did not say), not `false` — "not known" and "off" are different things.
+- **`status.resetCards.cards[].outBizNo`**: spending a card needs both `source_type` and `out_biz_no`, and the latter was not parsed before. A card missing that half still shows its deadline but gets no button.
+- **The `api_key` and both flags share one read**: they arrive in the same document, and reading twice would be slower and could straddle two different states. Cached for five minutes and invalidated the moment a write succeeds.
+
+#### Fixed
+
+- **The `generate` route answered an empty reply when the work failed**: both the GET and the POST branch of `src/index.ts` **wrote the response head first and awaited the work afterwards**; when the work threw, the `catch` wrote a second head, Node raised `ERR_HTTP_HEADERS_SENT`, the exception escaped the handler, the connection was destroyed, and the caller got an **empty reply** instead of the error. The result is now computed before the head is written. **This has been there since the route was born** — v0.6.4 through 0.10.0 all wrote it the same way — and it went unnoticed because the route tests used a fake `res` that tolerates a second `writeHead`; only a real `ServerResponse` raises. It is now covered by a real `node:http` server.
+- **A request that could only be refused was still sent while the first read had not landed**: `creditFirstForHighCost` only blocked when `preferences` had already been read and was explicitly `false`; on a first read `preferences` is `undefined`, so a doomed request went out. That case now **reads once more** before deciding — "not read yet" is not "off", but it is not "on" either.
+- **A refused write was taken as a change**: upstream refuses with a non-zero `base_resp.status_code` while the HTTP status stays `200`. The body is read now, the refusal throws, and the switch keeps its previous position.
+- **The injected clock was not passed to the preference read in `refresh()`**: `preferencesAtMs` became the wall clock instead of the injected `now`, which made "how long ago it was read" untestable. A test caught it.
+
+#### Deliberately not done
+
+- **No "prefer the 5-hour allowance" switch** — that **is** the default (upstream's own wording: "消耗顺序：{{plan}} > 积分"). What actually blocks people is the credit fallback being off, so that is the flag that was built.
+- **No bulk spending and no automatic card picking**: spending one card loses it, so the plugin lists the deadlines and spends only the card you picked, and only after two presses.
+- **No automatic resend after a reset**: upstream only restarts the allowance window; the plugin re-reads the usage and stops.
+- **No interception of "free credits have a scope"**: upstream's notice is "免费积分（如签到奖励）不可用于{{models}}", but the plugin does not know which models that means, so it shows the sentence instead of pretending to know.
+- **No opinion about which flag you should choose**: the defaults and the combination are upstream's call; the plugin reports and forwards them as they are.
 
 ### 0.10.0 (2026-12-04)
 
