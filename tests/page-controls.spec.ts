@@ -42,6 +42,8 @@ interface Loaded {
 function reactHarness() {
   const states: unknown[] = []
   let cursor = 0
+  let hooksThisDraw = 0
+  let previousHooks: number | undefined
   const react = {
     createElement: (type: unknown, props?: unknown, ...children: unknown[]) => ({
       type,
@@ -49,18 +51,28 @@ function reactHarness() {
       children,
     }),
     useState: (initial: unknown) => {
+      hooksThisDraw++
       const index = cursor++
       if (states.length <= index) states[index] = initial
       return [states[index], (next: unknown) => { states[index] = next }]
     },
     useEffect: (effect: () => unknown) => { void effect() },
-    useRef: (initial: unknown) => ({ current: initial }),
+    useRef: (initial: unknown) => { hooksThisDraw++; return { current: initial } },
   }
   return {
     react,
     draw(component: (props: unknown) => unknown, props: unknown) {
       cursor = 0
-      return component(props)
+      hooksThisDraw = 0
+      const rendered = component(props)
+      // React throws when a later render calls a different number of hooks.
+      // The status arrives asynchronously, so the page must draw the same
+      // hooks in the "unavailable" and the "ready" state.
+      if (previousHooks !== undefined) {
+        expect(hooksThisDraw, 'the page changed its hook count between renders').toBe(previousHooks)
+      }
+      previousHooks = hooksThisDraw
+      return rendered
     },
   }
 }
