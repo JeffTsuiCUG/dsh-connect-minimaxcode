@@ -55,6 +55,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **Follows the selected model**: the balance sits in the **composer tool row beside the model picker**, and is drawn **only while a MiniMax model is selected** — picking another connector's model hides it entirely instead of misleading you with MiniMax's balance
 - **An icon and two languages of its own**: a 48×48 SVG ships with the package, so the plugin page no longer shows the default placeholder; the title and the introduction come in Chinese and English, and the interface follows the host's language
 - **Image input**: models whose catalog entry declares the `image` input modality (`M4`, `M3`, `M3.1-Flash`) take pictures directly; the host's attachment service reads the image into request bytes, and the plugin only has to connect the durable reference to it
+- **A sidebar console**: an icon in the sidebar rail opens the credit balance, plan expiry, limit windows, spending-order flags, reset cards and check-in — the same information as the plugin page, without the generation form (a generation belongs in the conversation or on the plugin page); on a host without the layout service it simply does not appear, and everything else is unchanged
 
 ## Prerequisites
 
@@ -560,6 +561,30 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.12.0 (2026-12-08)
+
+> The version is **minor**: this release **adds** a user-visible capability (the sidebar console) and fixes a defect that unmounted the whole plugin page. The keys of `status`, the routes and the configuration keys are **all unchanged**, and nothing breaks.
+
+#### Fixed
+
+- **The plugin page unmounted on its second render — check-in, limit windows and reset cards disappeared together** ([#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)): the report was a single sentence, "the check-in feature is gone after the update". The cause is that the plugin page called two sub-blocks that **own `React.useState`** (the spending order and the reset cards) as plain functions, and the call sites sat **after** conditional returns: the render before the data arrives reaches only 2 hooks, the render after it reaches 7, React throws `Rendered more hooks than during the previous render` and unmounts the entire page — the check-in card was never removed, it just vanished with the page. The fix lifts every hook above the render branches and turns the sub-blocks into **components** instead of function calls. After the fix both renders reach 7 hooks and the page stays mounted. The defect has existed since 0.11.0, which introduced those two credit flags.
+
+#### Added
+
+- **A sidebar console**: an icon in the sidebar rail opens a panel carrying the same information as the plugin page (credit balance, plan and expiry, limit windows, the two spending-order flags, reset cards, check-in), but it **deliberately leaves out the generation form** — the sidebar is for a glance at the account, while a generation belongs in the conversation or on the plugin page. The panel header has two buttons, "reload" and "back": back closes only when the active panel really is this plugin's, so it never closes someone else's.
+- **The console carries no second copy of the state**: it reads the same `status` as the plugin page and the composer pill, through the same action path, so switching a flag off in the sidebar shows as off on the page and in the pill too.
+- **Registered only when the host provides the layout service**: `layout` is deliberately **not** in the client fiber's required `inject` list — a host that cannot provide it never parks the whole plugin; the composer pill and the plugin page register exactly as before, and only the sidebar entry is absent.
+
+#### Tests
+
+- New `tests/sidebar-console.spec.ts`: pins "the hook count does not depend on the status value", "no sidebar entry is registered when the host has no `layout`", and "the back button closes only the panel it owns".
+- `tests/page-controls.spec.ts` now calls the sub-blocks as components, which makes the hook order assertable.
+
+#### Deliberately not done
+
+- **The generation form was not moved into the sidebar**: the panel is narrow, while a generation needs a model, an aspect ratio, a resolution and a preview — the plugin page and the composer already have a place for that.
+- **The panel's open state and width are not remembered**: open/close belongs to the host's layout service, and the plugin does not persist it.
 
 ### 0.11.0 (2026-12-06)
 
@@ -1234,6 +1259,8 @@ Fixing it yourself is even better — just open the PR. The format does not matt
 - **[lulunick](https://github.com/lulunick)** — found the real reason the "Generate an image" entry failed **every** time: the plugin took `session.prompt` off the session object and called it as a standalone function, so `this` pointed at the wrapper instead of at the session — and the host's own `Session.prompt` reaches the gateway through `this.remote`, which made the call throw `undefined is not an object`. With the methods bound back to their session the picture actually goes out; he also added the local submission echo the host asks for (`beginSubmission()` — the plugin used to invent its own `requestId`, so the model received the picture and the conversation showed nothing) and reports a refusal honestly (the host resolves with `{ ok: false }` rather than throwing). The test's mock now reads `this.remote` the way the host does, which is what makes all three observable ([#7](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/7)). It became 0.6.8.
 - **[azsora](https://github.com/azsora)** — three changes from one person ([#4](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/4), [#5](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/5), [#6](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/6)): first he found the plan's rate-limit endpoint in the desktop app's own traffic and wired the 5-hour and weekly usage windows into the credit pill and the plugin page, deriving the window length from the response's own edges rather than hard-coding it (0.5.5); then he found that the official quota endpoint had renamed its window field and inverted its meaning (the share used became the share remaining), closed the gap where a 200 with an unreadable shape never reached the older path, and reworked the pill detail and the page card into rounded sub-cards that say why there are no windows (0.6.7); finally he moved the plan tier into the Plan box as its headline line, at the balance box's own big-number size, and left no hole in the grid (0.6.8).
 - **[raj601822-debug](https://github.com/raj601822-debug)** — made the H3 picture models actually show up in the host's model picker ([#8](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/8)): an `LlmAdapter` that only serves the picture path bridges `MiniMax-H3-Image` and `MiniMax-H3-Image-Highspeed` into the selector, which is what makes "switch models mid-conversation and draw something" possible. The prompt is taken only from messages whose `source.kind === 'user'`, with the host's injected blocks stripped, and calls that arrive with `purpose: 'session-title' | 'compaction'` answer locally instead of reaching the upstream, so titling and compaction do not spend a generation. The declared 1,000,000-token window looks absurd but is forced by `compaction-basic`, whose trigger is `min(W × 0.8, W − O − 65536)` — a small window makes that negative and the host would ask to compact from the very first turn. He also added the aspect-ratio and resolution pill in the composer (inline `--ar 16:9`, `--1k|--2k|--4k` and `--n 2` are recognised too), with the choice stored in `~/.dsh/.minimaxcode-state.json`. It became 0.8.0.
+- **[zhaov2012](https://github.com/zhaov2012)** — reported "the check-in feature is gone after the update" ([#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)): from 0.11.0 on, the plugin page was unmounted by React on the render where the data arrives, and the check-in card went with it, which looks exactly like a removed feature. The report turned a "the feature is gone" symptom back into a hook-order crash; the fix became 0.12.0.
+- **[raj601822-debug](https://github.com/raj601822-debug)** — fixed the crash that unmounted the plugin page and brought the sidebar console ([#9](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/9)): he turned the stateful sub-blocks from function calls into components and lifted every hook above the render branches, so the page is no longer unmounted once the data arrives (and the check-in card comes back with it); he also added the sidebar rail icon and the console panel, which reuses the same state and the same action path and registers only when the host provides the layout service. The fix and the feature became 0.12.0.
 - Plugin author: **[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## Acknowledgements
