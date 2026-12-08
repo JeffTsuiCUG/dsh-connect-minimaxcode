@@ -562,6 +562,28 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
 
+### 0.12.1 (2026-12-08)
+
+> The version is **patch**: this release fixes one defect — 0.12.0 knocked out the plugin's **entire interface half**, taking the credits pill, the image dock and the plugin page's check-in card with it. There is no new configuration key and no interface change; the keys of `status`, the routes and the configuration keys are **all unchanged**.
+
+#### Fixed
+
+- **The plugin's interface half failed as a whole — the credits pill, the image dock and the plugin page's check-in card disappeared**: the sidebar console added in 0.12.0 needs the host's `layout` service, so the code read `context.layout` **as a property**. `layout` is **not** in the client fiber's `inject` list, and Cordis throws on a property read of a service a plugin never declared (`cannot get property "layout" without inject`). That read happened inside `apply`, so the whole client fiber failed: **none** of the plugin's slots mounted and the interface fell back to how the host looks right after startup.
+  - The host half was never broken: `/plugins/dsh-connect-minimaxcode/status` still answers 200 with the model catalogue and the sign-in state. So "the credit reminder is gone, I cannot find the check-in" meant the **interface half never mounted**, not that the data was lost — the developer console shows the `without inject` error.
+  - The fix reads optional services through the **service reader** `ctx.get(name, false)` instead of as a property: a service that is not there reads as `undefined` and never throws. The sidebar console is no longer withheld when the host does not provide `layout` — registering a slot is optional anyway, and a host without that slot simply renders nothing.
+  - The "back to conversation" button does nothing when `layout` is out of reach (it switches a host panel, and without the service there is no panel to switch); with the service it still closes only its own panel.
+
+#### Tests
+
+- New `tests/cordis-guard.spec.ts`: mounts the built client bundle in a **real Cordis context** with a host that provides `layout` — first reproducing the throw on a property read of an undeclared service, then asserting that `apply` does not throw and that the pill, the image dock, the options pill, the plugin page and both sidebar registrations are all in place. The same test is red against the 0.12.0 code, because that is exactly where `cannot get property "layout" without inject` is thrown.
+- `tests/sidebar-console.spec.ts` now uses a Cordis-style guarded host (reading an undeclared service throws) and flips "no `layout`, no sidebar entry" into "no `layout`, still registered, and the back button stays quiet".
+- `tests/client.spec.ts` picks components **by slot name** instead of "whichever registered last" — the console added two more registrations, which broke that assumption.
+
+#### Deliberately not done
+
+- **`layout` was not added to the required `inject`**: that would make a host unable to provide it park the **whole plugin**, which is a worse symptom.
+- **Panel switching was not re-implemented inside the plugin**: opening and closing a panel belongs to the host's layout service, and the plugin does not start a second one.
+
 ### 0.12.0 (2026-12-08)
 
 > The version is **minor**: this release **adds** a user-visible capability (the sidebar console) and fixes a defect that unmounted the whole plugin page. The keys of `status`, the routes and the configuration keys are **all unchanged**, and nothing breaks.

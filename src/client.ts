@@ -127,19 +127,43 @@ interface SlotContext {
   /** The host's sessions service, when it offers one. */
   sessions?: SessionsContext
   /**
-   * The host's layout service, when it offers one.
+   * The host's service reader.
    *
-   * The sidebar console uses it only to close itself: returning to the
-   * conversation is a convenience, not a requirement. Hosts without the
-   * service still get the console from the sidebar entry.
+   * Cordis refuses a direct read of a service the plugin never declared in
+   * its `inject` list: the read throws, and the throw takes the whole client
+   * half down with it. Optional services are read through here instead.
    */
-  layout?: {
-    panelInfo?: {
-      getSnapshot?: () => { activePanelId?: string | null }
-    }
-    selectPanel?: (id: string | null) => unknown
-  }
+  get?: (name: string, strict?: boolean) => unknown
   effect(effect: () => unknown, label?: string): unknown
+}
+
+/**
+ * The host's layout service, as far as this half uses it.
+ *
+ * Only the panel selection matters: the console closes itself by handing the
+ * conversation back to the host.
+ */
+interface LayoutFace {
+  panelInfo?: {
+    getSnapshot?: () => { activePanelId?: string | null }
+  }
+  selectPanel?: (id: string | null) => unknown
+}
+
+/**
+ * Read an optional host service without tripping Cordis' inject guard.
+ *
+ * `get(name, false)` is the loose form: it yields the service when the host
+ * provides one and `undefined` when it does not, and it never throws — not
+ * even on a host that predates the service.
+ */
+function readService<T>(context: SlotContext, name: string): T | undefined {
+  try {
+    const service = context.get?.(name, false)
+    return service === undefined || service === null ? undefined : service as T
+  } catch {
+    return undefined
+  }
 }
 
 /** The plugin's own status document, as far as this half reads it. */
@@ -2957,25 +2981,30 @@ interface GenerationFailure {
             locale: NAMESPACE,
             inject: () => ({ t }),
           }, PluginPage))
-          // Sidebar console: only hosts that actually provide the layout service
-          // get this registration. `layout` is deliberately absent from the
-          // client fiber's required `inject`, so an older host that does not
-          // provide it never parks this plugin; the composer pill and the
+          // Sidebar console: the host's main panel plus the sidebar panel
+          // rail. Both slots are optional — a host that declares neither
+          // simply never renders the console, and the composer pill and the
           // plugin page above are registered exactly as before.
-          if (context.layout !== undefined) {
-            const closePanel = (): void => {
-              if (context.layout?.panelInfo?.getSnapshot?.().activePanelId !== PANEL_ID) return
-              context.layout?.selectPanel?.(null)
-            }
-            context.slots.inject('main', () => context.slots.register({
-              name: 'main', key: PANEL_ID, locale: NAMESPACE,
-              inject: () => ({ t, onClose: closePanel }),
-            }, ConsolePanel))
-            context.slots.inject('sidebar.panellist', () => context.slots.register({
-              name: 'sidebar.panellist', id: PANEL_ID, order: 20,
-              locale: NAMESPACE, label: () => t('panel'),
-            }, PanelIcon))
+          //
+          // The layout service is read lazily, through the service reader:
+          // Cordis throws when a plugin reads a service it never declared
+          // in its `inject` list, and that throw kills the whole client half
+          // (0.12.0 lost the credits pill that way).
+          const closePanel = (): void => {
+            const layout = readService<LayoutFace>(context, 'layout')
+            if (layout === undefined) return
+            const active = layout.panelInfo?.getSnapshot?.().activePanelId
+            if (active !== undefined && active !== null && active !== PANEL_ID) return
+            layout.selectPanel?.(null)
           }
+          context.slots.inject('main', () => context.slots.register({
+            name: 'main', key: PANEL_ID, locale: NAMESPACE,
+            inject: () => ({ t, onClose: closePanel }),
+          }, ConsolePanel))
+          context.slots.inject('sidebar.panellist', () => context.slots.register({
+            name: 'sidebar.panellist', id: PANEL_ID, order: 20,
+            locale: NAMESPACE, label: () => t('panel'),
+          }, PanelIcon))
         },
       }
     },

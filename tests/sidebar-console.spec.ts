@@ -1,11 +1,16 @@
 /**
  * The optional sidebar console.
  *
- * The console must never hold the rest of the client hostage: older hosts do
- * not offer the layout service, and on those hosts the composer pill and the
- * plugin page still have to mount. When layout exists, the panel entry and its
- * main-slot occupant must share one stable id, and the panel must carry the
- * same controls as the plugin page, including the daily auto check-in switch.
+ * The console must never hold the rest of the client hostage. Two rules
+ * carry that:
+ *
+ * 1. Optional host services are read through the service reader, never as a
+ *    property. Cordis throws when a plugin reads a service it never declared
+ *    in its `inject` list, and that throw takes the whole client half down —
+ *    the credits pill and the plugin page disappear with it (0.12.0).
+ * 2. The panel entry and its main-slot occupant share one stable id, and the
+ *    panel carries the same controls as the plugin page, including the daily
+ *    auto check-in switch.
  */
 
 import { readFileSync } from 'node:fs'
@@ -87,8 +92,15 @@ function loadClient(): Loaded {
   return loaded
 }
 
-function apply(loaded: Loaded, withLayout: boolean, harness = reactHarness()): void {
-  const host: Record<string, unknown> = {
+/**
+ * A host context that behaves like Cordis.
+ *
+ * Reading a service the plugin never declared in its `inject` list throws
+ * instead of yielding `undefined` — the trap that killed the client half in
+ * 0.12.0. The layout service is only reachable through the service reader.
+ */
+function hostContext(loaded: Loaded, layout?: unknown): Record<string, unknown> {
+  const services: Record<string, unknown> = {
     slots: {
       inject: (_name: string, register: () => unknown) => register(),
       register: (options: Slot['options'], component: (props: unknown) => unknown) => {
@@ -98,14 +110,21 @@ function apply(loaded: Loaded, withLayout: boolean, harness = reactHarness()): v
     },
     locale: { register: () => {}, bind: () => (key: string) => key },
     effect: (effect: () => unknown) => effect(),
+    // Declared in the fiber's `inject` list, but the host may not provide it.
+    sessions: undefined,
+    // The loose service reader: no inject requirement, no throw.
+    get: (name: string) => (name === 'layout' ? layout : undefined),
   }
-  if (withLayout) {
-    host.layout = {
-      panelInfo: { getSnapshot: () => ({ activePanelId: null }) },
-      selectPanel: () => {},
-    }
-  }
-  loaded.registrations[0]!.factory(() => harness.react).apply(host)
+  return new Proxy(services, {
+    get(target, key: string | symbol) {
+      if (typeof key === 'symbol' || key in target) return (target as Record<string | symbol, unknown>)[key]
+      throw new Error(`cannot get property "${String(key)}" without inject`)
+    },
+  })
+}
+
+function apply(loaded: Loaded, layout?: unknown, harness = reactHarness()): void {
+  loaded.registrations[0]!.factory(() => harness.react).apply(hostContext(loaded, layout))
 }
 
 interface Element {
@@ -130,10 +149,10 @@ function all(node: unknown, found: Element[] = []): Element[] {
 
 function textOf(node: unknown): string {
   if (typeof node === 'string') return node
-  if (Array.isArray(node)) return node.map(textOf).join('\n')
+  if (Array.isArray(node)) return node.map(textOf).join('\\n')
   if (typeof node !== 'object' || node === null) return ''
   const element = node as { props?: { children?: unknown }; children?: unknown }
-  return [textOf(element.props?.children), textOf(element.children)].filter(part => part !== '').join('\n')
+  return [textOf(element.props?.children), textOf(element.children)].filter(part => part !== '').join('\\n')
 }
 
 describe('the optional sidebar console', () => {
@@ -142,19 +161,27 @@ describe('the optional sidebar console', () => {
     expect(loaded.registrations[0]!.factory(() => reactHarness().react).inject).not.toContain('layout')
   })
 
-  it('keeps the composer and plugin page when layout is absent', () => {
+  it('applies on a host whose services are guarded like Cordis', () => {
     const loaded = loadClient()
-    apply(loaded, false)
-
+    // A property read of an undeclared service throws on the real host, so
+    // the whole client half would die here if the console read `layout`
+    // directly. It must not.
+    expect(() => apply(loaded)).not.toThrow()
     expect(loaded.slots.some(slot => slot.options.name === 'conversation.input.left')).toBe(true)
     expect(loaded.slots.some(slot => slot.options.name === 'plugins.bundle.config')).toBe(true)
-    expect(loaded.slots.some(slot => slot.options.name === 'sidebar.panellist')).toBe(false)
-    expect(loaded.slots.some(slot => slot.options.name === 'main')).toBe(false)
   })
 
-  it('registers one stable id for the entry and the panel when layout exists', () => {
+  it('registers the console without a layout service', () => {
     const loaded = loadClient()
-    apply(loaded, true)
+    apply(loaded)
+
+    expect(loaded.slots.some(slot => slot.options.name === 'sidebar.panellist')).toBe(true)
+    expect(loaded.slots.some(slot => slot.options.name === 'main')).toBe(true)
+  })
+
+  it('registers one stable id for the entry and the panel', () => {
+    const loaded = loadClient()
+    apply(loaded)
 
     const entry = loaded.slots.find(slot => slot.options.name === 'sidebar.panellist')
     const panel = loaded.slots.find(slot => slot.options.name === 'main' && String(slot.options.key ?? '').includes('minimaxcode'))
@@ -163,10 +190,42 @@ describe('the optional sidebar console', () => {
     expect(String(entry!.options.id)).toBe(String(panel!.options.key))
   })
 
+  it('closes the panel through the layout service when the host offers one', () => {
+    const loaded = loadClient()
+    const selected: (string | null)[] = []
+    apply(loaded, {
+      panelInfo: { getSnapshot: () => ({ activePanelId: 'dsh-connect-minimaxcode:panel' }) },
+      selectPanel: (id: string | null) => { selected.push(id) },
+    })
+
+    const panel = loaded.slots.find(slot => slot.options.name === 'main')!
+    const props = panel.options as unknown as { inject?: () => Record<string, unknown> }
+    const injected = props.inject?.() as { onClose?: () => void }
+    injected.onClose?.()
+
+    expect(selected).toEqual([null])
+  })
+
+  it('leaves another panel alone when it closes', () => {
+    const loaded = loadClient()
+    const selected: (string | null)[] = []
+    apply(loaded, {
+      panelInfo: { getSnapshot: () => ({ activePanelId: 'other:panel' }) },
+      selectPanel: (id: string | null) => { selected.push(id) },
+    })
+
+    const panel = loaded.slots.find(slot => slot.options.name === 'main')!
+    const props = panel.options as unknown as { inject?: () => Record<string, unknown> }
+    const injected = props.inject?.() as { onClose?: () => void }
+    injected.onClose?.()
+
+    expect(selected).toEqual([])
+  })
+
   it('draws the daily auto check-in switch on the panel', async () => {
     const loaded = loadClient()
     const harness = reactHarness()
-    apply(loaded, true, harness)
+    apply(loaded, undefined, harness)
     const panel = loaded.slots.find(slot => slot.options.name === 'main' && String(slot.options.key ?? '').includes('minimaxcode'))!
     // The panel reads its data into React state in an effect. A single draw
     // shows the empty state; a second one after the fetch settles shows the

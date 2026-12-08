@@ -129,7 +129,7 @@ interface Loaded {
   registrations: { id: string; factory(require: (id: string) => unknown): { inject: string[]; apply(ctx: unknown): void } }[]
   slotNames: string[]
   slots: {
-    options: { name: string; id?: string; key?: string; order?: number; inject?: () => Record<string, unknown> }
+    options: { name: string; id?: string; key?: string; order?: number; label?: unknown; inject?: () => Record<string, unknown> }
     component: (props: unknown) => unknown
   }[]
   /** How many times the sandboxed status route has been fetched. */
@@ -205,8 +205,9 @@ describe('client bundle', () => {
     // belongs beside the model picker that decides whose balance it is.
     expect(loaded.slotNames).toEqual([
       'conversation.input.left', 'conversation.input.left', 'conversation.input.left', 'plugins.bundle.config',
+      'main', 'sidebar.panellist',
     ])
-    expect(loaded.slots).toHaveLength(4)
+    expect(loaded.slots).toHaveLength(6)
     // The balance readout, image dock and image options pill sit side by side in the tool row:
     // all belong to the provider the picker has selected.
     expect(loaded.slots[0]?.options.name).toBe('conversation.input.left')
@@ -222,6 +223,10 @@ describe('client bundle', () => {
     // page finds the entry that belongs to this bundle.
     expect(loaded.slots[3]?.options.name).toBe('plugins.bundle.config')
     expect(loaded.slots[3]?.options.key).toBe('dsh-connect-minimaxcode')
+    // The sidebar console is the one entry outside the composer and the
+    // page: its own panel plus the rail entry that opens it.
+    expect(loaded.slots[4]?.options.name).toBe('main')
+    expect(loaded.slots[5]?.options.name).toBe('sidebar.panellist')
   })
 
   it('injects the bound locale into every slot', () => {
@@ -234,7 +239,7 @@ describe('client bundle', () => {
           loaded.slotNames.push(name)
           return register()
         },
-        register: (options: { name: string; id?: string; key?: string; order?: number; inject?: () => Record<string, unknown> }, component: (props: unknown) => unknown) => {
+        register: (options: { name: string; id?: string; key?: string; order?: number; label?: unknown; inject?: () => Record<string, unknown> }, component: (props: unknown) => unknown) => {
           loaded.slots.push({ options, component })
           return () => {}
         },
@@ -249,13 +254,17 @@ describe('client bundle', () => {
     })
     // The composer and plugin-page slots carry no translator of their own,
     // so the bound one has to be injected into both.
-    expect(loaded.slots).toHaveLength(4)
-    for (const slot of loaded.slots) {
+    expect(loaded.slots).toHaveLength(6)
+    const injected = loaded.slots.filter(slot => slot.options.name !== 'sidebar.panellist')
+    for (const slot of injected) {
       expect(typeof slot.options.inject).toBe('function')
       const props = slot.options.inject!()
       expect(typeof props.t).toBe('function')
       expect((props.t as (key: string) => string)('balance')).toBe('T:balance')
     }
+    // The sidebar rail entry is a list slot: it carries a label, not props.
+    const rail = loaded.slots.find(slot => slot.options.name === 'sidebar.panellist')!
+    expect(typeof rail.options.label).toBe('function')
   })
 
   it('renders the injected translation rather than its own Chinese copy', () => {
@@ -265,7 +274,7 @@ describe('client bundle', () => {
     plugin.apply({
       slots: {
         inject: (_name: string, register: () => unknown) => register(),
-        register: (options: { name: string; id?: string; key?: string; order?: number; inject?: () => Record<string, unknown> }, component: (props: unknown) => unknown) => {
+        register: (options: { name: string; id?: string; key?: string; order?: number; label?: unknown; inject?: () => Record<string, unknown> }, component: (props: unknown) => unknown) => {
           loaded.slots.push({ options, component })
           return () => {}
         },
@@ -291,8 +300,8 @@ describe('client bundle', () => {
     plugin.apply({
       slots: {
         inject: (_name: string, register: () => unknown) => register(),
-        register: (_options: unknown, rendered: (props: unknown) => unknown) => {
-          page = rendered
+        register: (options: { name?: string }, rendered: (props: unknown) => unknown) => {
+          if (options?.name === 'plugins.bundle.config') page = rendered
           return () => {}
         },
       },
@@ -327,8 +336,8 @@ describe('client bundle', () => {
     plugin.apply({
       slots: {
         inject: (_name: string, register: () => unknown) => register(),
-        register: (_options: unknown, component: (props: unknown) => unknown) => {
-          rendered = component
+        register: (options: { name?: string }, component: (props: unknown) => unknown) => {
+          if (options?.name === 'plugins.bundle.config') rendered = component
           return () => {}
         },
       },
@@ -449,8 +458,8 @@ describe('client bundle', () => {
     plugin.apply({
       slots: {
         inject: (_name: string, register: () => unknown) => register(),
-        register: (_options: unknown, component: (props: unknown) => unknown) => {
-          rendered = component
+        register: (options: { name?: string }, component: (props: unknown) => unknown) => {
+          if (options?.name === 'plugins.bundle.config') rendered = component
           return () => {}
         },
       },
@@ -704,8 +713,8 @@ describe('client bundle', () => {
     loaded.registrations[0]!.factory(() => harness.react).apply({
       slots: {
         inject: (_name: string, register: () => unknown) => register(),
-        register: (_options: unknown, rendered: (props: unknown) => unknown) => {
-          page = rendered
+        register: (options: { name?: string }, rendered: (props: unknown) => unknown) => {
+          if (options?.name === 'plugins.bundle.config') page = rendered
           return () => {}
         },
       },
@@ -733,8 +742,8 @@ describe('client bundle', () => {
     loaded.registrations[0]!.factory(() => harness.react).apply({
       slots: {
         inject: (_name: string, register: () => unknown) => register(),
-        register: (_options: unknown, rendered: (props: unknown) => unknown) => {
-          page = rendered
+        register: (options: { name?: string }, rendered: (props: unknown) => unknown) => {
+          if (options?.name === 'plugins.bundle.config') page = rendered
           return () => {}
         },
       },
