@@ -40,7 +40,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 
 - **Zero configuration**: the login state of the MiniMax Code desktop app is read automatically, and no plaintext token is ever stored in DSH
 - **Dynamic model catalog**: pulled live from the upstream API, so upstream adding or removing models needs no plugin update
-- **Follows upstream's own order and recommendation**: upstream publishes `model_order` and `advisor_recommended`; the plugin sorts by the former and marks the latter (currently `M4`)
+- **Follows upstream's own order and recommendation**: upstream publishes `model_order` and `advisor_recommended`; the plugin sorts by the former and marks the latter (the catalog served on 2026-12-13 marks no model at all, so neither does the plugin right now)
 - **Reasoning effort as upstream declares it**: for a model that declares `effort_options`, the host offers **only** the levels upstream declares, and the request is sent in upstream's `adaptive` thinking form with `output_config.effort`
 - **Credit balance at a glance**: the pill in the composer tool row (beside the model picker) shows the remaining MiniMax Code credits and the consumption accumulated on this machine
 - **Live usage accounting**: the token usage of every request is taken from the upstream response itself, and can be converted to an equivalent cost using the official price list
@@ -56,6 +56,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **An icon and two languages of its own**: a 48×48 SVG ships with the package, so the plugin page no longer shows the default placeholder; the title and the introduction come in Chinese and English, and the interface follows the host's language
 - **Image input**: models whose catalog entry declares the `image` input modality (`M4`, `M3`, `M3.1-Flash`) take pictures directly; the host's attachment service reads the image into request bytes, and the plugin only has to connect the durable reference to it
 - **A sidebar console**: an icon in the sidebar rail opens the credit balance, plan expiry, limit windows, spending-order flags, reset cards and check-in — the same information as the plugin page, without the generation form (a generation belongs in the conversation or on the plugin page); on a host without the layout service it simply does not appear, and everything else is unchanged
+- **Advisor mode**: the desktop app's advisor is here too, a zero-parameter tool the main model calls at its own discretion — the whole conversation goes to a stronger model and the advice comes back as the tool's result. It consults `MiniMax-M4` at `high` effort by default; it is **off** unless asked for, with `advisor: true` in a profile's patch config or `DSH_MINIMAXCODE_ADVISOR=1`
 
 ## Prerequisites
 
@@ -64,15 +65,15 @@ Either:
 1. **The MiniMax Code desktop app (China region) installed and signed in** — the plugin reuses its sign-in (the easy way)
 2. **Nothing installed** — press "Sign in to MiniMax Code" on the plugin page; the plugin starts an OAuth device code flow and you confirm with your own MiniMax account in a browser (this needs `account.minimax.cn` to be reachable)
 
-Plus DSH desktop (built-in core `>=0.1.6-alpha.2 <0.3.0`, see `engines.dsh` in `package.json`; tested on `0.2.2-rc.1`) or the Web profile.
+Plus DSH desktop (built-in core `>=0.2.2-rc.5 <0.3.0`, see `engines.dsh` in `package.json`; tested on `0.2.2-rc.5`) or the Web profile.
 
 > **Sending a picture needs the host's attachment service**: the plugin does not read images itself — the host's durable attachment service turns a stored reference into request bytes, and the plugin only connects the two. On a host without that service the plugin still loads and text still works; only image requests are refused (`pi-ai image input requires the durable attachment service`).
 
 ## Compatibility: the oldest DSH this works on
 
-**The oldest supported DSH is `0.1.6-alpha.2`** — that is the range in `engines.dsh`. The plugin used to declare `0.2.1-rc.2`, which was a conservative floor rather than a technical one; this time the host packages' published history was searched, and the floor moved down to the version where each feature actually exists.
+**The oldest supported DSH is `0.2.2-rc.5`** — that is the range in `engines.dsh`. The previous release declared `0.1.6-alpha.2`, a floor found by reading the host packages' published history version by version. This release moves the floor **up**, and not because the plugin gained features: **the host's own dependency chain raised it**. `dsh-llm-pi-ai 0.2.2-rc.5` asks for cordis `~4.1.0`, schemastery `~3.19.0` and pi-ai `^1.3.0`, and the plugin follows. Declaring the floor without moving the code would have shipped a package that does not build against the host it claims to support.
 
-The host publishes its own packages under **the same version numbers as the desktop** (DSH `0.2.2-rc.1` ships `0.2.2-rc.1` packages), so "which release first had this API" can be answered straight from npm. Every row below was read out of that version's published source:
+The host publishes its own packages under **the same version numbers as the desktop** (DSH `0.2.2-rc.5` ships `0.2.2-rc.5` packages), so "which release first had this API" can be answered straight from npm. Every row below was read out of that version's published source:
 
 | Host capability | First version | What the plugin uses it for |
 | --- | --- | --- |
@@ -86,25 +87,18 @@ The host publishes its own packages under **the same version numbers as the desk
 | `inputActions.addAttachments` / `conversation.createDrafts` | `0.1.3-alpha.2` | the picture going into the input box (the draft channel) |
 | **`plugins.bundle.config` slot** | **`0.1.6-alpha.2`** | **the plugin page (generation panel, check-in switch, the full bill)** |
 | **`cordis.patch` manifest patch** | **`0.1.6-alpha.2`** | **offering the provider in the model picker without changing the default** |
+| **the route's `maxRequestImages` / `imageOffloadCountQuantum`** | **`0.2.2-rc.5`** | **the resolved model route has to carry these two image-count bounds (the library's own defaults — 50 images retained per request, an offload step of 10)** |
+| **`RequestMessage`** | **`0.2.2-rc.5`** | **a one-shot input carries no provenance, so prompt extraction reads it as such** |
 
-**The last two rows are the real floor.** The plugin page and the manifest patch both begin at `0.1.6-alpha.2`; older hosts only have the plugin manager's own `settings.plugin.item` — a card inside the settings section, on a keyed slot — which is not a plugin page.
+**The last two rows are the floor now.** Those two rows, together with the host's own dependency chain, raise the floor to `0.2.2-rc.5`. An older host is **no longer supported** — not "a few features fewer", but a host whose package versions do not match, so the plugin does not even build there.
 
-### What an older host still gets
+### Older hosts
 
-The plugin is not useless on an older host; it gives up one thing at a time. That is also why the floor sits at `0.1.6-alpha.2` rather than lower: **the plugin page is the plugin's main surface** (the H3 generation panel, the check-in switch and the detailed balance all live there), and claiming support while it is missing would be a lie.
-
-| Host version | What still works | What is missing |
-| --- | --- | --- |
-| `>= 0.1.6-alpha.2` | everything | —— |
-| `0.1.3-alpha.2` – `0.1.6-alpha.1` | the models, the credit pill, the generate entry in the composer, a picture reaching the conversation | no plugin page (the generation panel and the check-in switch live there); the manifest patch has no effect, so the model must be picked by hand |
-| `0.1.2-alpha.2` – `0.1.3-alpha.1` | less again: the picture can still be sent straight through the session | no draft channel (`createDrafts` / `addAttachments` did not exist yet) |
-| `< 0.1.2-alpha.2` | the text models and the credit display | a picture reaches the model but **does not show in the conversation** (no local echo, `beginSubmission`) |
-
-A host that does not know a manifest field ignores it (the manifest is not validated strictly), so an old host does not refuse the plugin over `cordis.patch` — it merely has no effect.
+The plugin did work on `0.1.6-alpha.2` through `0.2.2-rc.4` (the models, the credit pill, the generate entry in the composer, a picture reaching the conversation, the plugin page). This release does not support them any more: what had to change is precisely the contract between `dsh-llm-pi-ai` and pi-ai, and a contract change cannot be "worked around" on an old host — the route it resolves there has no image-count bounds, and the requests it hands over are not shaped like `RequestMessage`.
 
 > This table was **read out of the published history of every host package on npm**, version by version — not estimated.
 >
-> **And it does not stop at an inference**: this repository's lockfile resolves the host packages to `0.1.6-alpha.2`, so every release compiles, builds and runs the whole suite **against that oldest host** — the floor is verified on every release, not concluded once. The method is written down in the repository: pull each host package at each version and look for the API in the source it shipped.
+> **And it does not stop at an inference**: this repository's lockfile resolves the host packages to `0.2.2-rc.5`, so every release compiles, builds and runs the whole suite **against that oldest host** — the floor is verified on every release, not concluded once. The method is written down in the repository: pull each host package at each version and look for the API in the source it shipped.
 ## Installation
 
 **Option 1: install from the Git repository** (recommended, gets the latest code)
@@ -561,6 +555,45 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.14.0 (2026-12-13)
+
+> The version is **minor**: this release **adds** a user-visible capability (the advisor) and raises the host floor from `0.1.6-alpha.2` to `0.2.2-rc.5`. The keys of `status` and the routes are **unchanged**; **three configuration keys are new** (`advisor` / `advisorModel` / `advisorEffort`), and the meaning of the existing ones is unchanged.
+
+#### New
+
+- **Advisor mode (the `advisor` tool)**: the desktop app implements the advisor as a zero-parameter tool the main model calls at its own discretion — the whole conversation is forwarded to a stronger model and the advice comes back as the tool's result. This plugin offers the same tool, consulting its own `minimaxcode` route on `MiniMax-M4` at `high` effort.
+  - **Off unless asked for**: enable it with `advisor: true` in a profile's patch config, or `DSH_MINIMAXCODE_ADVISOR=1`; `advisorModel` / `advisorEffort` choose the model consulted and the effort it runs at.
+  - **Mounted only while it can actually answer**: the tool is there only while the plugin holds a credential the gateway accepts and the catalog resolves a model; otherwise it is taken away — a tool that always fails costs the main model a turn to discover it is useless.
+  - **The host pieces are loaded at mount time**: a host that predates the tool registry still loads the model provider; it simply gets no advisor.
+
+#### Changed
+
+- **The host floor moves to `0.2.2-rc.5`** (cordis `~4.1.0`, schemastery `~3.19.0`, pi-ai `^1.3.0`): `dsh-llm-pi-ai 0.2.2-rc.5` asks for that much itself. The code moves with it: the resolved route now has to name `maxRequestImages` and `imageOffloadCountQuantum` (the library's own defaults — 50 images retained per request, an offload step of 10), a request's messages are `RequestMessage` — a one-shot input carries no provenance — so prompt extraction reads it as such instead of testing for a plugin source the host has dropped, and the adapter's own signatures stay on `GenerateOptions`.
+- **The quota notice names DeepSeek Flash too**: M4, DeepSeek Flash, image and video draw on the weekly allowance only — the 5-hour window does not apply to them. Every other model, M3.1 Flash included, draws on both.
+
+#### Fixed
+
+- **CI went red — the reset-card case carried a calendar bomb**: the fixture's card expired at a real moment on 2026-12-11, and the plugin drops cards whose deadline has passed exactly as the desktop app does, so the case turned red by itself after that day (the CI run on 2026-12-13: 1 of 488 tests failed, `expected undefined to be 1`). The fixture now carries a deadline relative to the current moment, and the case still asserts what it was written to assert — that the upstream's own label and the deadline travel with the card.
+
+#### Deliberately not done
+
+- **The advisor is not on by default**: it costs one extra request, and it costs nothing while the main model never calls it.
+- **The app's periodic review is not offered**: DSH exposes no step hook, only the on-demand call.
+
+### 0.13.0 (2026-12-13)
+
+> The version is **minor**: this release **adds** a user-visible model (DeepSeek-Flash) and changes the built-in catalog list and the price table. The keys of `status`, the routes and the configuration keys are **all unchanged**. (This version was never published on its own: 0.13.0 and 0.14.0 ship together as 0.14.0.)
+
+#### New
+
+- **DeepSeek-Flash shows up in the model catalog**: M Plan started serving a self-hosted DeepSeek model on 2026-12-13, and upstream put it in the same minimax provider block as its own models — so the plugin's vendor-prefix filter (which lets through `minimax` / `minimax-*` only) dropped it, and the model the account pays for never reached the picker. The plugin now follows **upstream's own list in that provider block**; `enabled` stays the only gate, because the app does not read the block's whitelist.
+- **It is a usable one**: a declared window of 1,000,000 tokens (the 400,000 / 512,000 in upstream's `limit` block are billing tier boundaries — the gateway was measured serving up to ~1,050,000 before it refused), tool calls and thinking levels, with text and image as its input modalities.
+
+#### Changed
+
+- **The built-in list follows upstream's `model_order`**: `MiniMax-M4`, `DeepSeek-Flash`, `MiniMax-M3.1-Flash`, `MiniMax-M3`; and **no entry claims to be recommended any more** — the catalog served on 2026-12-13 declares `advisor_recommended` for no model, so neither does the plugin, rather than pointing at a recommendation that is not there.
+- **DeepSeek-Flash is priced at DeepSeek's own published peak rates**: input ¥2 / output ¥8 / cache read ¥0.04 per million tokens, each halved off-peak (outside 08:00–22:00). **The meter keeps no clock**, so the peak rates are the ones recorded and an estimate is an upper bound rather than the amount a night-time request actually stood for.
 
 ### 0.12.1 (2026-12-08)
 
