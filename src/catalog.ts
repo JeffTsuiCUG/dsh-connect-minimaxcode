@@ -179,23 +179,27 @@ export const MINIMAXCODE_PROVIDER_ID = 'minimaxcode'
  * models the desktop app is known to ship.
  *
  * Deliberately small and conservative: a fallback entry overstates nothing we
- * could not confirm. Last verified against the live catalog on 2026-12-03,
- * when upstream added `MiniMax-M4` — marked `advisor_recommended` — and kept
- * `MiniMax-M3` and `MiniMax-M3.1-Flash` beside it.
+ * could not confirm. Last verified against the live catalog on 2026-12-13,
+ * when upstream served four models in the order `MiniMax-M4`,
+ * `DeepSeek-Flash`, `MiniMax-M3.1-Flash`, `MiniMax-M3` — the M Plan
+ * subscription gained a self-hosted DeepSeek model that day, and the list
+ * follows upstream's own `model_order` so the fallback picks in the order the
+ * live answer would.
  *
- * The window is 1,000,000 rather than the 512,000 the upstream `limit` block
- * reports: 512k is the billing tier boundary, and the gateway itself was
- * measured serving 946,206 tokens before refusing ~1,050,000 with
- * `invalid params, context window exceeds limit (2013)`.
+ * The window is 1,000,000 rather than the 400,000 or 512,000 the upstream
+ * `limit` block reports: those are the billing tier boundaries, and the
+ * gateway itself was measured serving 946,206 tokens before refusing
+ * ~1,050,000 with `invalid params, context window exceeds limit (2013)`.
  *
- * The reasoning modes are the upstream ones measured on 2026-12-03: `M3` is
- * `switchable` and accepts `thinking: {type: "disabled"}`, while `M3.1-Flash`
- * and `M4` are `forced_on` and refuse it with
+ * The reasoning modes are the upstream ones measured on 2026-12-13: `M3` is
+ * `switchable` and accepts `thinking: {type: "disabled"}`, while
+ * `DeepSeek-Flash`, `M3.1-Flash` and `M4` are `forced_on` and refuse it with
  * `400 ... requires adaptive thinking`. Encoding them here keeps the fallback
  * honest about what the gateway accepts even when no catalog could be fetched.
  *
- * `M4` declares a 400,000-token default window and the same 1,000,000 ceiling
- * as the others, and its effort levels are the six upstream names.
+ * No entry claims `recommended`: upstream marked `MiniMax-M4`
+ * `advisor_recommended` on 2026-12-03, but the catalog served on 2026-12-13
+ * declares it for no model, so the fallback does not either.
  */
 export const FALLBACK_MODELS: readonly CatalogModel[] = [
   {
@@ -209,8 +213,56 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
     attachment: true,
     reasoningOptional: false,
     thinkingMode: 'forced_on',
-    recommended: true,
-    variants: { adaptive: true, noneThinking: false },
+    variants: { adaptive: true, noneThinking: true },
+    effortLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'default'],
+    defaultEffort: 'default',
+    capabilities: {
+      maxAttachmentsCount: 4,
+      maxImageBytesInline: 10485760,
+      maxVideoBytesInline: 52428800,
+      maxRequestBodyBytes: 67108864,
+      supportFilesApi: true,
+      filesApiUploadEndpoint: '/v1/files/upload',
+    },
+  },
+  {
+    id: 'DeepSeek-Flash',
+    name: 'DeepSeek-Flash',
+    contextWindow: 1000000,
+    maxOutputTokens: 128000,
+    toolCall: true,
+    reasoning: true,
+    // Upstream declares text and image only — no video, unlike the MiniMax
+    // models beside it — so a request carrying a video is refused by the
+    // gateway rather than silently accepted here.
+    inputModalities: ['text', 'image'],
+    attachment: true,
+    reasoningOptional: false,
+    thinkingMode: 'forced_on',
+    variants: { adaptive: true, noneThinking: true },
+    effortLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'default'],
+    defaultEffort: 'default',
+    capabilities: {
+      maxAttachmentsCount: 4,
+      maxImageBytesInline: 10485760,
+      maxVideoBytesInline: 52428800,
+      maxRequestBodyBytes: 67108864,
+      supportFilesApi: true,
+      filesApiUploadEndpoint: '/v1/files/upload',
+    },
+  },
+  {
+    id: 'MiniMax-M3.1-Flash',
+    name: 'M3.1-Flash',
+    contextWindow: 1000000,
+    maxOutputTokens: 128000,
+    toolCall: true,
+    reasoning: true,
+    inputModalities: ['text', 'image', 'video'],
+    attachment: true,
+    reasoningOptional: false,
+    thinkingMode: 'forced_on',
+    variants: { adaptive: true, noneThinking: true },
     effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
     defaultEffort: 'default',
     capabilities: {
@@ -237,29 +289,6 @@ export const FALLBACK_MODELS: readonly CatalogModel[] = [
     variants: { adaptive: true, noneThinking: true },
     capabilities: {
       maxAttachmentsCount: 9,
-      maxImageBytesInline: 10485760,
-      maxVideoBytesInline: 52428800,
-      maxRequestBodyBytes: 67108864,
-      supportFilesApi: true,
-      filesApiUploadEndpoint: '/v1/files/upload',
-    },
-  },
-  {
-    id: 'MiniMax-M3.1-Flash',
-    name: 'M3.1-Flash',
-    contextWindow: 1000000,
-    maxOutputTokens: 128000,
-    toolCall: true,
-    reasoning: true,
-    inputModalities: ['text', 'image', 'video'],
-    attachment: true,
-    reasoningOptional: false,
-    thinkingMode: 'forced_on',
-    variants: { adaptive: true, noneThinking: true },
-    effortLevels: ['default', 'low', 'medium', 'high', 'xhigh', 'max'],
-    defaultEffort: 'default',
-    capabilities: {
-      maxAttachmentsCount: 4,
       maxImageBytesInline: 10485760,
       maxVideoBytesInline: 52428800,
       maxRequestBodyBytes: 67108864,
@@ -354,10 +383,21 @@ function sameCatalog(a: readonly CatalogModel[], b: readonly CatalogModel[]): bo
  * (`model-availability` filters on exactly that field, measured in the 3.1.23
  * app on 2026-12-04), so serving it here would offer a model the account
  * cannot reach.
+ *
+ * The vendor prefix this function used to require is gone. Upstream added
+ * `DeepSeek-Flash` to its own `minimax` provider block on 2026-12-13 — the M
+ * Plan subscription now serves a self-hosted DeepSeek model beside the MiniMax
+ * ones — and a filter on `MiniMax-` dropped it, so the model the account pays
+ * for never reached the picker. The provider block is upstream's own list of
+ * what this gateway serves, so it is the authority: every entry in it is
+ * served, and `enabled` stays the only gate.
+ *
+ * The block's `whitelist` is deliberately not consulted: it does not name
+ * `DeepSeek-Flash` either, and nothing in the 3.1.26 app's catalog or
+ * official-model-config-sync code reads it, so it is not an access list.
  */
 function usable(id: string, raw: Record<string, unknown>): boolean {
   return id.length > 0
-    && id.startsWith('MiniMax-')
     && typeof raw === 'object'
     && raw !== null
     && raw.enabled !== false

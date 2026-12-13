@@ -53,11 +53,20 @@ export interface ModelPrice {
  * tier is published for it, so none is invented here — a doubled price for a
  * request the upstream bills at the base rate would be a wrong number, not a
  * careful one.
+ *
+ * `DeepSeek-Flash` was added on 2026-12-13, the day M Plan started serving it.
+ * MiniMax states the model is priced at DeepSeek's own published list price,
+ * 100% aligned with its peak/off-peak schedule: peak (08:00–22:00) is 输入 2 元
+ * / 输出 8 元 / 缓存命中 0.04 元 per million tokens, and off-peak is half of
+ * each. The meter keeps no clock, so the peak rates are the ones recorded and
+ * an estimate is an upper bound rather than the amount a night-time request
+ * actually stood for.
  */
 export const MODEL_PRICES: Readonly<Record<string, ModelPrice>> = {
   'MiniMax-M3.1-Flash': { input: 1.0, output: 4.0, cacheRead: 0.1 },
   'MiniMax-M3': { input: 2.1, output: 8.4, cacheRead: 0.42 },
   'MiniMax-M4': { input: 5.0, output: 20.0, cacheRead: 0.3 },
+  'DeepSeek-Flash': { input: 2.0, output: 8.0, cacheRead: 0.04 },
 }
 
 /** The tier boundary above which M3 costs twice as much. */

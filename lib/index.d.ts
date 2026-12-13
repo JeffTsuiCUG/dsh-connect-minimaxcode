@@ -277,23 +277,27 @@ declare const MINIMAXCODE_PROVIDER_ID = "minimaxcode";
  * models the desktop app is known to ship.
  *
  * Deliberately small and conservative: a fallback entry overstates nothing we
- * could not confirm. Last verified against the live catalog on 2026-12-03,
- * when upstream added `MiniMax-M4` — marked `advisor_recommended` — and kept
- * `MiniMax-M3` and `MiniMax-M3.1-Flash` beside it.
+ * could not confirm. Last verified against the live catalog on 2026-12-13,
+ * when upstream served four models in the order `MiniMax-M4`,
+ * `DeepSeek-Flash`, `MiniMax-M3.1-Flash`, `MiniMax-M3` — the M Plan
+ * subscription gained a self-hosted DeepSeek model that day, and the list
+ * follows upstream's own `model_order` so the fallback picks in the order the
+ * live answer would.
  *
- * The window is 1,000,000 rather than the 512,000 the upstream `limit` block
- * reports: 512k is the billing tier boundary, and the gateway itself was
- * measured serving 946,206 tokens before refusing ~1,050,000 with
- * `invalid params, context window exceeds limit (2013)`.
+ * The window is 1,000,000 rather than the 400,000 or 512,000 the upstream
+ * `limit` block reports: those are the billing tier boundaries, and the
+ * gateway itself was measured serving 946,206 tokens before refusing
+ * ~1,050,000 with `invalid params, context window exceeds limit (2013)`.
  *
- * The reasoning modes are the upstream ones measured on 2026-12-03: `M3` is
- * `switchable` and accepts `thinking: {type: "disabled"}`, while `M3.1-Flash`
- * and `M4` are `forced_on` and refuse it with
+ * The reasoning modes are the upstream ones measured on 2026-12-13: `M3` is
+ * `switchable` and accepts `thinking: {type: "disabled"}`, while
+ * `DeepSeek-Flash`, `M3.1-Flash` and `M4` are `forced_on` and refuse it with
  * `400 ... requires adaptive thinking`. Encoding them here keeps the fallback
  * honest about what the gateway accepts even when no catalog could be fetched.
  *
- * `M4` declares a 400,000-token default window and the same 1,000,000 ceiling
- * as the others, and its effort levels are the six upstream names.
+ * No entry claims `recommended`: upstream marked `MiniMax-M4`
+ * `advisor_recommended` on 2026-12-03, but the catalog served on 2026-12-13
+ * declares it for no model, so the fallback does not either.
  */
 declare const FALLBACK_MODELS: readonly CatalogModel[];
 /** Where the currently served list came from. */
@@ -1055,6 +1059,14 @@ interface ModelPrice {
  * tier is published for it, so none is invented here — a doubled price for a
  * request the upstream bills at the base rate would be a wrong number, not a
  * careful one.
+ *
+ * `DeepSeek-Flash` was added on 2026-12-13, the day M Plan started serving it.
+ * MiniMax states the model is priced at DeepSeek's own published list price,
+ * 100% aligned with its peak/off-peak schedule: peak (08:00–22:00) is 输入 2 元
+ * / 输出 8 元 / 缓存命中 0.04 元 per million tokens, and off-peak is half of
+ * each. The meter keeps no clock, so the peak rates are the ones recorded and
+ * an estimate is an upper bound rather than the amount a night-time request
+ * actually stood for.
  */
 declare const MODEL_PRICES: Readonly<Record<string, ModelPrice>>;
 /**

@@ -59,7 +59,7 @@ const UPSTREAM = {
 
 const CREDENTIAL: Credential = { token: 'test-token', claims: { exp: 1_800_000_000, userId: 'test-account' } }
 
-/** Names must start with MiniMax-, so the fixture uses that prefix. */
+/** The fixture ids carry the prefix upstream's own models use, for realism. */
 function renamed(): unknown {
   const doc = structuredClone(UPSTREAM) as { providers: { providerId: string; config: { models: Record<string, unknown> } }[] }
   const models = doc.providers[0]!.config.models
@@ -87,6 +87,61 @@ describe('parseCatalog', () => {
     expect(parseCatalog({ providers: [{ providerId: 'other', config: { models: { 'x': {} } } }] })).toEqual([])
     expect(parseCatalog(null)).toEqual([])
     expect(parseCatalog({ providers: 'nope' })).toEqual([])
+  })
+
+  it('serves a partner model upstream lists under its own provider', () => {
+    // M Plan started serving a self-hosted DeepSeek model on 2026-12-13, and
+    // upstream put it in the same `minimax` provider block as its own models.
+    // A filter on the vendor prefix used to drop it, so the model the account
+    // pays for never reached the picker.
+    const models = parseCatalog({
+      providers: [{
+        providerId: 'minimax',
+        config: {
+          model_order: ['MiniMax-M4', 'DeepSeek-Flash'],
+          models: {
+            'MiniMax-M4': { name: 'M4', limit: { context: 400000, output: 128000 } },
+            'DeepSeek-Flash': {
+              name: 'DeepSeek-Flash',
+              attachment: true,
+              reasoning: true,
+              tool_call: true,
+              limit: { context: 400000, output: 128000 },
+              modalities: { input: ['text', 'image'], output: ['text'] },
+              thinking_config: { mode: 'forced_on' },
+              context_window_options: [400000, 1000000],
+              effort_options: ['low', 'medium', 'high', 'xhigh', 'max', 'default'],
+              default_effort: 'default',
+            },
+          },
+        },
+      }],
+    })
+
+    expect(models.map(model => model.id)).toEqual(['MiniMax-M4', 'DeepSeek-Flash'])
+    expect(models[1]).toMatchObject({
+      name: 'DeepSeek-Flash',
+      contextWindow: 1000000,
+      maxOutputTokens: 128000,
+      toolCall: true,
+      reasoning: true,
+      attachment: true,
+      inputModalities: ['text', 'image'],
+      thinkingMode: 'forced_on',
+      reasoningOptional: false,
+      effortLevels: ['low', 'medium', 'high', 'xhigh', 'max', 'default'],
+      defaultEffort: 'default',
+    })
+  })
+
+  it('still withholds a partner model upstream marks disabled', () => {
+    const models = parseCatalog({
+      providers: [{
+        providerId: 'minimax',
+        config: { models: { 'DeepSeek-Flash': { name: 'DeepSeek-Flash', enabled: false } } },
+      }],
+    })
+    expect(models).toEqual([])
   })
 
   it('declares the ceiling the gateway enforces, not the billing tier', () => {
