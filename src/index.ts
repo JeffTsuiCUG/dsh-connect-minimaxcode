@@ -28,6 +28,7 @@ import {
 } from './auth.ts'
 import { MinimaxCatalog } from './catalog.ts'
 import { createMinimaxCodeAdapter } from './adapter.ts'
+import { loadAdvisorDeps, mountAdvisor, type AdvisorDeps, type AdvisorHandle } from './advisor/index.ts'
 import { imageInputHooks } from './image-input.ts'
 import {
   DEFAULT_IMAGE_AREA,
@@ -259,6 +260,23 @@ const CREDIT_TTL_MS = 30 * 1000
 const SIGNIN_TTL_MS = 5 * 60 * 1000
 
 /**
+ * What a profile may configure about this plugin.
+ *
+ * Read from the loader's own config — the `config:` block a profile's
+ * `cordis.patch.yml` attaches to this plugin's entry — rather than from the
+ * plugin's state file, which is written by the card and never read back at
+ * start.
+ */
+export interface MinimaxCodeConfig {
+  /** Offer the advisor tool while signed in. Off unless set. */
+  advisor?: boolean
+  /** Model the advisor consults; defaults to `MiniMax-M4`. */
+  advisorModel?: string
+  /** Reasoning effort the advisor runs at, as the catalog spells it; defaults to `high`. */
+  advisorEffort?: string
+}
+
+/**
  * Compose the plugin.
  *
  * The credential is re-read on every request rather than cached at start: the
@@ -266,8 +284,9 @@ const SIGNIN_TTL_MS = 5 * 60 * 1000
  * otherwise pin an expired one for the rest of the process.
  *
  * @param ctx - Service container.
+ * @param config - what the profile configured; every field is optional.
  */
-function apply(ctx: Context) {
+function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   const catalog = new MinimaxCatalog()
   const credits = new MinimaxCredits()
   const meter = new UsageMeter()
@@ -442,14 +461,58 @@ function apply(ctx: Context) {
     return ensureOAuthCredential(region, process.env, now)
   }
 
+  /**
+   * The advisor tool, mounted only while it can actually answer.
+   *
+   * A tool that always fails is worse than no tool: it costs the main model a
+   * turn to discover that it is useless. So the advisor is offered only while
+   * this plugin holds a credential the gateway accepts, and it is taken away
+   * again the moment that stops being true.
+   *
+   * Serialised through one in-flight promise: two requests resolving at once
+   * must not mount the tool twice.
+   */
+  let advisor: AdvisorHandle | undefined
+  let advisorDeps: AdvisorDeps | null | undefined
+  let advisorSync: Promise<void> | undefined
+  const advisorWanted = config.advisor === true || process.env.DSH_MINIMAXCODE_ADVISOR === '1'
+  const syncAdvisor = (): Promise<void> => {
+    advisorSync ??= (async () => {
+      try {
+        const usable = advisorWanted && credential !== undefined && modelToken !== undefined && !revokedByServer
+        if (!usable) {
+          if (advisor !== undefined) {
+            advisor.dispose()
+            advisor = undefined
+          }
+          return
+        }
+        if (advisor !== undefined) return
+        // Loaded once: a host that cannot supply them is asked again only
+        // after the credential changes, not on every request.
+        advisorDeps ??= await loadAdvisorDeps()
+        if (advisorDeps === null) return
+        advisor = mountAdvisor(ctx, {
+          model: config.advisorModel ?? 'MiniMax-M4',
+          effort: config.advisorEffort ?? 'high',
+        }, advisorDeps)
+      } finally {
+        advisorSync = undefined
+      }
+    })()
+    return advisorSync
+  }
+
   const readNow = async (): Promise<Credential | undefined> => {
     const state = await resolveGatewayCredential()
     if (state === undefined) {
       credential = undefined
       catalog.invalidate()
+      await syncAdvisor()
       return undefined
     }
     credential = state
+    await syncAdvisor()
     return state
   }
 
