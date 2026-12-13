@@ -41,11 +41,18 @@ export const MINIMAX_STREAM_IDLE_TIMEOUT_MS = 10 * 60 * 1000
  * budget, 1MiB per inline version). The retry policy is resolved by the
  * library's public helper rather than hand-written. Both were previously hidden
  * behind a cast, which is also what hid the missing required `auth` option.
+ *
+ * The two count bounds are the library's own defaults as well: 50 retained
+ * images per request, and an offload step of 10. They are transport bounds,
+ * not the model's — the catalog's per-model `maxImagesPerRequest` is enforced
+ * by the gateway, and the smaller of the two is what a request may carry.
  */
 const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 20 * 1024 * 1024,
   requestImagePixelBudget: 2048 * 2048,
   requestImageMaxBytes: 1024 * 1024,
+  maxRequestImages: 50,
+  imageOffloadCountQuantum: 10,
 } as const
 
 /** Unknown price, stated as zero rather than invented. */

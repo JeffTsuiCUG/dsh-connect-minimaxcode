@@ -353,7 +353,7 @@ describe('client bundle', () => {
     // The same sentence has to reach the page's Plan box: a reader who only
     // opens the page must not be left with a low 5-hour window and no reason
     // for it.
-    expect(await pageWith({ plan: { active: true, tier: 'Go' } })).toContain('M4、图片、视频只消耗周额度')
+    expect(await pageWith({ plan: { active: true, tier: 'Go' } })).toContain('M4、DeepSeek Flash、图片、视频只消耗周额度')
     expect(await pageWith({ plan: { active: true, tier: 'Scale' } })).toContain('所有模型都只消耗周额度')
     expect(await pageWith({})).not.toContain('只消耗周额度')
   })
@@ -633,7 +633,7 @@ describe('client bundle', () => {
     // being one sentence for everyone; without a plan there are no windows to
     // explain, and nothing is claimed.
     const go = await pillDetail({ ...STATUS, plan: { active: true, tier: 'Go' } })
-    expect(go).toContain('M4、图片、视频只消耗周额度')
+    expect(go).toContain('M4、DeepSeek Flash、图片、视频只消耗周额度')
     expect(go).not.toContain('所有模型都只消耗周额度')
 
     expect(await pillDetail({ ...STATUS, plan: { active: true, tier: 'Scale' } })).toContain('所有模型都只消耗周额度')

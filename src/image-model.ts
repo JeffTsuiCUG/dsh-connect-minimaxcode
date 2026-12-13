@@ -17,6 +17,7 @@ import type {
   LlmModelInfo,
   LlmResolvedModelInfo,
   Message,
+  RequestMessage,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm'
 import { dshHome } from './credentials.ts'
@@ -174,7 +175,7 @@ function looksLikeFramework(text: string): boolean {
  * selecting an image model for a new session never spends image quota on a
  * title call.
  */
-export function detectAuxiliaryPurpose(options: GenerateOptions): 'session-title' | 'compaction' | undefined {
+export function detectAuxiliaryPurpose(options: GenerateOptions<string>): 'session-title' | 'compaction' | undefined {
   if (options.purpose === 'session-title' || options.purpose === 'compaction') {
     return options.purpose
   }
@@ -199,11 +200,11 @@ export function detectAuxiliaryPurpose(options: GenerateOptions): 'session-title
  * Extract the real user prompt from a DSH conversation transcript.
  *
  * Prefers messages explicitly tagged `source.kind === 'user'`, which excludes
- * plugin-injected context (`source.kind === 'plugin'`) and tool results
- * (`source.kind === 'tool'`). Falls back to content heuristics when a caller
- * constructs messages without `source`.
+ * anything another producer attached (`model`, `tool`, `system-prompt`).
+ * Falls back to content heuristics when a caller constructs messages without
+ * `source`, which a one-shot `RequestUserInput` does by definition.
  */
-export function extractImagePrompt(messages: readonly Message[] | undefined): string {
+export function extractImagePrompt(messages: readonly RequestMessage[] | undefined): string {
   if (!Array.isArray(messages) || messages.length === 0) return ''
 
   // Pass 1: trust DSH's typed `source.kind === 'user'` provenance.
@@ -222,7 +223,9 @@ export function extractImagePrompt(messages: readonly Message[] | undefined): st
   for (let i = messages.length - 1; i >= 0; i -= 1) {
     const message = messages[i]
     if (message === undefined || message.role !== 'user') continue
-    if (message.source?.kind === 'plugin' || message.source?.kind === 'tool') continue
+    // A message another producer attached is not the person's prompt; a
+    // one-shot input carries no source at all and is exactly what this pass is for.
+    if (message.source !== undefined && message.source.kind !== 'user') continue
     const cleaned = stripInjectedBlocks(textOfBlocks(message.content))
     if (cleaned.length === 0 || looksLikeFramework(cleaned)) continue
     if (cleaned.length <= MAX_IMAGE_PROMPT_CHARS) return cleaned
@@ -306,7 +309,7 @@ export function parseImagePromptDirectives(
 /** Build a short text reply for auxiliary host requests without generating images. */
 export function buildAuxiliaryReply(
   purpose: 'session-title' | 'compaction',
-  options: GenerateOptions,
+  options: GenerateOptions<string>,
 ): string {
   const userText = extractImagePrompt(options.messages)
   const parsed = parseImagePromptDirectives(userText)
@@ -522,7 +525,7 @@ async function* emitTextStream(
 
 /** Stream one model-picker request targeted at a MiniMax H3 image model. */
 export function streamImageModelCall(
-  options: GenerateOptions,
+  options: GenerateOptions<string>,
   bridge: ImageStreamBridgeOptions,
 ): AsyncIterable<StreamChunk> {
   return {

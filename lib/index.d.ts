@@ -1,5 +1,5 @@
 import "@earendil-works/pi-ai";
-import { GenerateOptions, LlmAdapter, LlmModelInfo, LlmResolvedModelInfo, Message, StreamChunk } from "@deepseek-ai/dsh-llm";
+import { GenerateOptions, LlmAdapter, LlmModelInfo, LlmResolvedModelInfo, RequestMessage, StreamChunk } from "@deepseek-ai/dsh-llm";
 import { PiAiAdapterOptions } from "@deepseek-ai/dsh-llm-pi-ai";
 import { Context } from "@deepseek-ai/cordis";
 //#region src/auth.d.ts
@@ -1883,16 +1883,16 @@ declare function stripInjectedBlocks(text: string): string;
  * selecting an image model for a new session never spends image quota on a
  * title call.
  */
-declare function detectAuxiliaryPurpose(options: GenerateOptions): 'session-title' | 'compaction' | undefined;
+declare function detectAuxiliaryPurpose(options: GenerateOptions<string>): 'session-title' | 'compaction' | undefined;
 /**
  * Extract the real user prompt from a DSH conversation transcript.
  *
  * Prefers messages explicitly tagged `source.kind === 'user'`, which excludes
- * plugin-injected context (`source.kind === 'plugin'`) and tool results
- * (`source.kind === 'tool'`). Falls back to content heuristics when a caller
- * constructs messages without `source`.
+ * anything another producer attached (`model`, `tool`, `system-prompt`).
+ * Falls back to content heuristics when a caller constructs messages without
+ * `source`, which a one-shot `RequestUserInput` does by definition.
  */
-declare function extractImagePrompt(messages: readonly Message[] | undefined): string;
+declare function extractImagePrompt(messages: readonly RequestMessage[] | undefined): string;
 /** Parsed prompt plus effective image generation parameters. */
 interface ParsedImageRequest {
   prompt: string;
@@ -1913,7 +1913,7 @@ declare function parseImagePromptDirectives(rawPrompt: string, defaults?: {
   area?: string;
 }): ParsedImageRequest;
 /** Build a short text reply for auxiliary host requests without generating images. */
-declare function buildAuxiliaryReply(purpose: 'session-title' | 'compaction', options: GenerateOptions): string;
+declare function buildAuxiliaryReply(purpose: 'session-title' | 'compaction', options: GenerateOptions<string>): string;
 /** Persist generated image bytes under `~/.dsh/minimax-images/`. */
 declare function saveImageToLocalDir(bytes: Uint8Array, mediaType: string, index: number, options?: {
   dir?: string;
@@ -1975,7 +1975,7 @@ declare function materializeGeneratedImages(result: ImageGenerationResult, deps:
   saveLocal?: (bytes: Uint8Array, mediaType: string, index: number) => Promise<string>;
 }): Promise<ImageModelRunResult>;
 /** Stream one model-picker request targeted at a MiniMax H3 image model. */
-declare function streamImageModelCall(options: GenerateOptions, bridge: ImageStreamBridgeOptions): AsyncIterable<StreamChunk>;
+declare function streamImageModelCall(options: GenerateOptions<string>, bridge: ImageStreamBridgeOptions): AsyncIterable<StreamChunk>;
 //#endregion
 //#region src/adapter.d.ts
 /** How long a silent stream may last before the transport gives up. */

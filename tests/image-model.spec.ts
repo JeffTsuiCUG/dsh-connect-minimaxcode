@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Readable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
-import type { GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
+import type { ContentBlock, GenerateOptions, Message, StreamChunk } from '@deepseek-ai/dsh-llm'
 import {
   buildAuxiliaryReply,
   detectAuxiliaryPurpose,
@@ -26,13 +26,21 @@ import { GenerationError } from '../src/generation.ts'
 import { createMinimaxCodeAdapter } from '../src/adapter.ts'
 import type { MinimaxCatalog } from '../src/catalog.ts'
 
-function msg(role: Message['role'], text: string, source: Message['source'] = { kind: 'user' }): Message {
-  return {
-    id: `m-${Math.random().toString(36).slice(2)}` as Message['id'],
-    role,
-    content: [{ type: 'text', text }],
-    source,
+/**
+ * One message, carrying the source its role requires.
+ *
+ * The host's message vocabulary has no `plugin` source any more: framework
+ * context arrives as `system` and `developer` messages, and the prompt
+ * extraction skips those by role.
+ */
+function msg(role: 'user' | 'system' | 'developer' | 'assistant', text: string): Message {
+  const id = `m-${Math.random().toString(36).slice(2)}` as Message['id']
+  const content: ContentBlock[] = [{ type: 'text', text }]
+  if (role === 'assistant') {
+    return { id, role, content, source: { kind: 'model', provider: 'minimaxcode', model: 'MiniMax-M4' } }
   }
+  if (role === 'system') return { id, role, content, source: { kind: 'system-prompt' } }
+  return { id, role, content, source: { kind: 'user' } }
 }
 
 async function collect(stream: AsyncIterable<StreamChunk>): Promise<StreamChunk[]> {
@@ -63,12 +71,12 @@ describe('image model descriptors & matching', () => {
 })
 
 describe('prompt extraction & directive parsing', () => {
-  it('ignores plugin/framework messages and strips injected XML blocks', () => {
+  it('ignores framework messages and strips injected XML blocks', () => {
     const messages: Message[] = [
-      msg('system', 'You are an AI agent powered by DSH.', { kind: 'plugin', plugin: 'system' }),
-      msg('user', '<available_skills>lots of skills</available_skills>', { kind: 'plugin', plugin: 'skills' }),
-      msg('user', '<system-reminder>turn 1 step 1</system-reminder>\n一只在窗台晒太阳的橘猫，电影感暖光', { kind: 'user' }),
-      msg('user', 'Current runtime context: cwd=/tmp', { kind: 'plugin', plugin: 'runtime' }),
+      msg('system', 'You are an AI agent powered by DSH.'),
+      msg('developer', '<available_skills>lots of skills</available_skills>'),
+      msg('user', '<system-reminder>turn 1 step 1</system-reminder>\n一只在窗台晒太阳的橘猫，电影感暖光'),
+      msg('developer', 'Current runtime context: cwd=/tmp'),
     ]
     expect(extractImagePrompt(messages)).toBe('一只在窗台晒太阳的橘猫，电影感暖光')
   })
@@ -98,7 +106,7 @@ describe('prompt extraction & directive parsing', () => {
 describe('auxiliary request guard', () => {
   it('intercepts session-title and compaction calls without invoking image generation', async () => {
     const execute = vi.fn()
-    const options: GenerateOptions = {
+    const options: GenerateOptions<string> = {
       provider: 'minimaxcode',
       model: 'MiniMax-H3-Image',
       purpose: 'session-title',

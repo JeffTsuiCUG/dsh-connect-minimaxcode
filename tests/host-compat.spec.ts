@@ -3,9 +3,11 @@
  *
  * The floor is not a guess: the host publishes its packages under the same
  * version numbers as the desktop, and each host capability the plugin uses
- * was found in a specific version of those packages. Two of them set the
- * floor — the `plugins.bundle.config` slot the plugin page lives in, and the
- * `cordis.patch` manifest patch — and both begin at `0.1.6-alpha.2`.
+ * was found in a specific version of those packages. The floor is
+ * `0.2.2-rc.5`: the resolved route's image-count bounds
+ * (`maxRequestImages`, `imageOffloadCountQuantum`) are required from there,
+ * the message vocabulary the prompt extraction reads changed there, and the
+ * advisor's tool registry and session surface exist there.
  *
  * These cases pin that number, so a later edit cannot quietly raise the
  * floor again, and so the peer ranges cannot drift away from it.
@@ -22,7 +24,7 @@ const PACKAGE = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as 
 }
 
 /** The oldest host release where every advertised feature exists. */
-const FLOOR = '0.1.6-alpha.2'
+const FLOOR = '0.2.2-rc.5'
 
 describe('the supported host range', () => {
   it('admits every host from the floor upwards', () => {
@@ -41,9 +43,11 @@ describe('the supported host range', () => {
     }
   })
 
-  it('leaves the pi-ai contract at the version that introduced it', () => {
-    // The provider shape the plugin builds — `createProvider` with `auth`,
-    // `api` and `models` — is present from 0.85.1 onwards.
-    expect(PACKAGE.peerDependencies?.['@earendil-works/pi-ai']).toBe('>=0.85.1')
+  it('leaves the pi-ai contract at the version the host package asks for', () => {
+    // `dsh-llm-pi-ai` 0.2.2-rc.5 depends on pi-ai ^1.3.0, and the plugin builds
+    // its provider and streams through that same copy. A range that still
+    // admitted the 0.x line would resolve two copies, and the provider the
+    // plugin constructs would not be the one the adapter is typed against.
+    expect(PACKAGE.peerDependencies?.['@earendil-works/pi-ai']).toBe('>=1.3.0 <2.0.0')
   })
 })
