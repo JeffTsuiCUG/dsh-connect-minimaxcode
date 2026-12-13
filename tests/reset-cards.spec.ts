@@ -78,19 +78,31 @@ const MEMBERSHIP = {
   },
 }
 
-/** The card list as the upstream published it on 2026-12-05. */
-const CARDS = {
-  cards: [
-    {
-      card_id: '711799',
-      source_type: 'mcode_inner_privilege',
-      expire_time: 1_796_972_214_218,
-      create_time: 1_796_371_981_458,
-      extra: 'M4发布',
-      out_biz_no: 'b010fbdc-c605-4c5c-95ac-46c5705a55c6:group:2086044123063652945:1',
-    },
-  ],
-  total: 1,
+/** A day in milliseconds. */
+const DAY = 86_400_000
+
+/**
+ * The card list as the upstream published it.
+ *
+ * The deadline is a few days out rather than a fixed date: the plugin drops
+ * cards whose deadline has passed, exactly as the desktop app does, so a fixed
+ * date would quietly expire the fixture and turn this into a test that fails
+ * on a calendar instead of on a change.
+ */
+function cardList(expireAtMs: number) {
+  return {
+    cards: [
+      {
+        card_id: '711799',
+        source_type: 'mcode_inner_privilege',
+        expire_time: expireAtMs,
+        create_time: 1_796_371_981_458,
+        extra: 'M4发布',
+        out_biz_no: 'b010fbdc-c605-4c5c-95ac-46c5705a55c6:group:2086044123063652945:1',
+      },
+    ],
+    total: 1,
+  }
 }
 
 interface Route {
@@ -175,8 +187,8 @@ describe('the reset cards on the card', () => {
   })
 
   /** The answer every endpoint but the card list gives. */
-  const otherwise = (url: string): Route => {
-    if (url.includes('/backend/account/reset_card/list')) return { status: 200, json: CARDS }
+  const otherwise = (url: string, expireAtMs: number): Route => {
+    if (url.includes('/backend/account/reset_card/list')) return { status: 200, json: cardList(expireAtMs) }
     if (url.includes('/matrix/api/v1/commerce/get_membership_info')) return { status: 200, json: MEMBERSHIP }
     if (url.includes('/minimax-cloud/api/v1/credit/details')) return { status: 200, json: { details: [] } }
     if (url.includes('/backend/account/token_plan_credit')) return { status: 200, json: { api_key: 'sk-plan' } }
@@ -191,7 +203,10 @@ describe('the reset cards on the card', () => {
     // renders. Without it, every other part of the feature is invisible.
     const dir = await useDataDir()
     await writePluginCredential(dir)
-    stubFetch(otherwise)
+    // The card is still usable: its deadline is ahead of the clock the plugin
+    // reads, so the document carries it.
+    const expireAtMs = Date.now() + 5 * DAY
+    stubFetch(url => otherwise(url, expireAtMs))
     const handler = await mountStatusRoute()
     expect(handler).toBeTypeOf('function')
     const { status, body } = await callStatus(handler!)
@@ -201,7 +216,7 @@ describe('the reset cards on the card', () => {
     expect(body.resetCards?.cards[0]?.id).toBe('711799')
     // The upstream's own label and the deadline both travel with the card.
     expect(body.resetCards?.cards[0]?.label).toBe('M4发布')
-    expect(body.resetCards?.cards[0]?.expiresAtMs).toBe(1_796_972_214_218)
+    expect(body.resetCards?.cards[0]?.expiresAtMs).toBe(expireAtMs)
   })
 
   it('says the cards could not be read, rather than showing none', async () => {
@@ -211,7 +226,7 @@ describe('the reset cards on the card', () => {
     await writePluginCredential(dir)
     stubFetch((url) => {
       if (url.includes('/backend/account/reset_card/list')) return { status: 500, json: {} }
-      return otherwise(url)
+      return otherwise(url, Date.now() + 5 * DAY)
     })
     const handler = await mountStatusRoute()
     const { body } = await callStatus(handler!)
