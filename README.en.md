@@ -65,13 +65,21 @@ Either:
 1. **The MiniMax Code desktop app (China region) installed and signed in** — the plugin reuses its sign-in (the easy way)
 2. **Nothing installed** — press "Sign in to MiniMax Code" on the plugin page; the plugin starts an OAuth device code flow and you confirm with your own MiniMax account in a browser (this needs `account.minimax.cn` to be reachable)
 
-Plus DSH desktop (built-in core `>=0.2.2-rc.5 <0.3.0`, see `engines.dsh` in `package.json`; tested on `0.2.2-rc.5`) or the Web profile.
+Plus DSH desktop (built-in core `>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`, see `engines.dsh` in `package.json`; tested on `0.2.2-rc.5` and `0.3.0-rc.1`) or the Web profile.
 
 > **Sending a picture needs the host's attachment service**: the plugin does not read images itself — the host's durable attachment service turns a stored reference into request bytes, and the plugin only connects the two. On a host without that service the plugin still loads and text still works; only image requests are refused (`pi-ai image input requires the durable attachment service`).
 
-## Compatibility: the oldest DSH this works on
+## Compatibility: which DSH versions this works on
 
-**The oldest supported DSH is `0.2.2-rc.5`** — that is the range in `engines.dsh`. The previous release declared `0.1.6-alpha.2`, a floor found by reading the host packages' published history version by version. This release moves the floor **up**, and not because the plugin gained features: **the host's own dependency chain raised it**. `dsh-llm-pi-ai 0.2.2-rc.5` asks for cordis `~4.1.0`, schemastery `~3.19.0` and pi-ai `^1.3.0`, and the plugin follows. Declaring the floor without moving the code would have shipped a package that does not build against the host it claims to support.
+**Supported DSH: `0.2.2-rc.5` through `0.3.x`** — that is the range in `engines.dsh`. This release moves the upper bound **up** to just before `0.4.0`, because the host published `0.3.0-rc.1` and the plugin works on it too — but **not by changing the declaration alone**: the host changed the route's field contract on `0.3.0`, so declaring it without changing the code would ship a package that installs on the host it claims to support and then cannot send a picture.
+
+The floor is still `0.2.2-rc.5`. The previous release declared `0.1.6-alpha.2`, a floor found by reading the host packages' published history version by version. The `0.2.2-rc.5` release moved the floor **up**, and not because the plugin gained features: **the host's own dependency chain raised it**. `dsh-llm-pi-ai 0.2.2-rc.5` asks for cordis `~4.1.0`, schemastery `~3.19.0` and pi-ai `^1.3.0`, and the plugin follows. Declaring the floor without moving the code would have shipped a package that does not build against the host it claims to support.
+
+### Why the range is written as two segments (`||`)
+
+`engines.dsh` reads `>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`, **not** the wider-looking `>=0.2.2-rc.5 <0.4.0-0`. The reason is npm's own semver rule: **a prerelease version is only admitted by a comparator that names a prerelease of the same tuple**. That wider interval contains `0.3.0` but **not `0.3.0-rc.1`**, so a user on the 0.3.0 prerelease would be refused outright. The first segment keeps the `0.2.x` line; the second picks up the `0.3.0` line from `0.3.0-rc.1` on.
+
+The host's own check of whether a plugin may install and run uses `semver.satisfies(version, range, { includePrerelease: true })` — so this release was **tested on both `0.2.2-rc.5` and `0.3.0-rc.1`**, and each line ran the whole suite.
 
 The host publishes its own packages under **the same version numbers as the desktop** (DSH `0.2.2-rc.5` ships `0.2.2-rc.5` packages), so "which release first had this API" can be answered straight from npm. Every row below was read out of that version's published source:
 
@@ -89,8 +97,11 @@ The host publishes its own packages under **the same version numbers as the desk
 | **`cordis.patch` manifest patch** | **`0.1.6-alpha.2`** | **offering the provider in the model picker without changing the default** |
 | **the route's `maxRequestImages` / `imageOffloadCountQuantum`** | **`0.2.2-rc.5`** | **the resolved model route has to carry these two image-count bounds (the library's own defaults — 50 images retained per request, an offload step of 10)** |
 | **`RequestMessage`** | **`0.2.2-rc.5`** | **a one-shot input carries no provenance, so prompt extraction reads it as such** |
+| **the route's `maxImageBytes` / `requestImageBudgetCount`** | **`0.2.3-alpha.1`** | **the 0.3.0 line renamed a field on the resolved route and added a required divisor; the plugin carries both spellings** |
 
-**The last two rows are the floor now.** Those two rows, together with the host's own dependency chain, raise the floor to `0.2.2-rc.5`. An older host is **no longer supported** — not "a few features fewer", but a host whose package versions do not match, so the plugin does not even build there.
+**The last two rows are the floor now** (the `maxRequestImages` / `imageOffloadCountQuantum` row and the `RequestMessage` row), and together with the host's own dependency chain they raise the floor to `0.2.2-rc.5`. An older host is **no longer supported** — not "a few features fewer", but a host whose package versions do not match, so the plugin does not even build there.
+
+**The row before last is what the upper bound had to change**: from `0.2.3-alpha.1` the host renamed the per-image byte cap on the **resolved** route from `requestImageMaxBytes` to `maxImageBytes`, and added a **required** `requestImageBudgetCount` (the host divides the aggregate byte budget by it). The plugin builds its route by hand (the host's own `resolveProfiles()` never runs for it), so both spellings have to be stated: the host line that knows a key reads it, and the one that does not ignores it. Leaving `requestImageBudgetCount` out fails **silently** — the host divides by `undefined`, and `NaN < 1` is false, so the host's own `INVALID_CONFIG` guard **does not** fire; the `NaN` travels into the attachment layer and comes back as `INVALID_ATTACHMENT_REF`.
 
 ### Older hosts
 
@@ -99,6 +110,8 @@ The plugin did work on `0.1.6-alpha.2` through `0.2.2-rc.4` (the models, the cre
 > This table was **read out of the published history of every host package on npm**, version by version — not estimated.
 >
 > **And it does not stop at an inference**: this repository's lockfile resolves the host packages to `0.2.2-rc.5`, so every release compiles, builds and runs the whole suite **against that oldest host** — the floor is verified on every release, not concluded once. The method is written down in the repository: pull each host package at each version and look for the API in the source it shipped.
+>
+> **The upper bound is verified too**: CI runs the same tree against both `0.2.2-rc.5` and `0.3.0-rc.1`, with the full typecheck, test suite and build on each — both lines have to pass, because `0.3.0` changed the route's field contract and compiling on one line alone does not prove the other.
 ## Installation
 
 **Option 1: install from the Git repository** (recommended, gets the latest code)
@@ -119,7 +132,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.5.6.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.15.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -555,6 +568,28 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.15.0 (2026-12-14)
+
+> The version is **minor**: this release **adds** a user-visible capability (support for the DSH `0.3.0` line). The keys of `status` and the routes are **unchanged**; **no configuration key is new**, and the meaning of the existing ones is unchanged.
+>
+> What this release **deliberately did not do**: it did not move the floor up to `0.3.0`. The `0.2.2-rc.5` line is still supported, and still verified — someone on an older host should not be shut out because upstream published a new version.
+
+#### New
+
+- **Support for the DSH `0.3.0` line** (tested on `0.3.0-rc.1`): the host changed the field contract of the **resolved route** on `0.3.0` — the per-image byte cap was renamed from `requestImageMaxBytes` to `maxImageBytes`, and a **required** `requestImageBudgetCount` was added (the host divides the aggregate byte budget by it). The plugin builds its route by hand (the host's own `resolveProfiles()` never runs for it), so it carries **both spellings**: the host line that knows a key reads it, and the one that does not ignores it.
+  - **Leaving `requestImageBudgetCount` out fails silently**: the host divides by `undefined`, and `NaN < 1` is false, so the host's own `INVALID_CONFIG` guard **does not** fire; the `NaN` travels into the attachment layer and comes back as `INVALID_ATTACHMENT_REF` — which reads as "sending a picture failed" rather than "the configuration is wrong".
+  - **The divisor is computed, not picked**: the host resolves the cap as `min(share, explicit cap)`, so a divisor whose share falls below 1 MiB silently replaces the explicit cap with a smaller number nobody chose. On a 20 MiB route the largest legal divisor is **14** (share 1,123,473); **15** lands one byte short (1,048,575), and the host's own default of 20 would cut the cap to 786,432 — a quarter below the declared 1 MiB.
+- **Both host lines are verified**: CI runs the same tree against `0.2.2-rc.5` and `0.3.0-rc.1` in a matrix, with the full typecheck, test suite and build on each. Both have to pass — `0.3.0` changed the route's field contract, and compiling on one line alone does not prove the other.
+
+#### Changed
+
+- **The supported host range moved from `>=0.2.2-rc.5 <0.3.0-0` to `>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`**: the range is written as **two segments** rather than one wider `>=0.2.2-rc.5 <0.4.0-0`, because of npm's own semver rule — **a prerelease version is only admitted by a comparator that names a prerelease of the same tuple**. That wider interval contains `0.3.0` but **not `0.3.0-rc.1`**, so a user on the 0.3.0 prerelease would be refused outright. The first segment keeps the `0.2.x` line; the second picks up the `0.3.0` line from `0.3.0-rc.1` on. The floor **did not move** — it is still `0.2.2-rc.5`.
+
+#### Deliberately not done
+
+- **The floor was not moved up to `0.3.0`**: the `0.2.2-rc.5` line is still supported, and still verified on every release.
+- **The range was not rewritten as one segment**: one segment reads cleaner, at the cost of blocking `0.3.0-rc.1` — the release people are most likely running right now.
 
 ### 0.14.0 (2026-12-13)
 
