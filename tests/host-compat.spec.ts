@@ -9,12 +9,21 @@
  * the message vocabulary the prompt extraction reads changed there, and the
  * advisor's tool registry and session surface exist there.
  *
- * These cases pin that number, so a later edit cannot quietly raise the
- * floor again, and so the peer ranges cannot drift away from it.
+ * The range is written as a UNION of two segments rather than one wide
+ * interval, and the reason is npm's own semver: a prerelease is only
+ * admitted by a range that names a prerelease of the SAME tuple. The plain
+ * interval `>=0.2.2-rc.5 <0.4.0-0` admits `0.3.0` but NOT `0.3.0-rc.1`, so
+ * a user on the released 0.3.0 line would be refused. The union's first
+ * segment keeps the 0.2.x line, and its second admits the 0.3.0 line from
+ * `0.3.0-rc.1` on.
+ *
+ * These cases pin that range, so a later edit cannot quietly raise the
+ * floor, drop the 0.3.0 line, or let the peer ranges drift away from it.
  */
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import semver from 'semver'
 import { describe, expect, it } from 'vitest'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -26,20 +35,57 @@ const PACKAGE = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as 
 /** The oldest host release where every advertised feature exists. */
 const FLOOR = '0.2.2-rc.5'
 
+/** The 0.3.0 line, from the first release of it this plugin supports. */
+const NEWER_LINE = '0.3.0-rc.1'
+
+/**
+ * Whether a range admits a version, by the host's own rule.
+ *
+ * This is the exact call DSH makes when it decides whether a plugin may run
+ * on the running host (`dsh-app-boot`): `semver.satisfies(version, range,
+ * { includePrerelease: true })`. The option matters — without it a
+ * prerelease is admitted only by a range naming a prerelease of the same
+ * tuple, which is why the range has to be a union.
+ *
+ * @param range - The range to test.
+ * @param version - The version to test against it.
+ * @returns Whether the range admits the version.
+ */
+function admits(range: string, version: string): boolean {
+  return semver.satisfies(version, range, { includePrerelease: true })
+}
+
 describe('the supported host range', () => {
   it('admits every host from the floor upwards', () => {
     const range = PACKAGE.engines?.dsh ?? ''
     expect(range).toContain(`>=${FLOOR}`)
     // The upper bound keeps the plugin off the next major line.
-    expect(range).toContain('<0.3.0-0')
+    expect(range).toContain('<0.4.0-0')
   })
 
-  it('asks the host packages for the same floor, so an older host satisfies them', () => {
+  it('admits the 0.3.0 line as well as the floor', () => {
+    const range = PACKAGE.engines?.dsh ?? ''
+    expect(admits(range, FLOOR)).toBe(true)
+    expect(admits(range, NEWER_LINE)).toBe(true)
+    // A stable release of the same line is admitted too.
+    expect(admits(range, '0.3.0')).toBe(true)
+  })
+
+  it('refuses the host line after the one it supports', () => {
+    const range = PACKAGE.engines?.dsh ?? ''
+    expect(admits(range, '0.4.0-rc.1')).toBe(false)
+    expect(admits(range, '0.4.0')).toBe(false)
+  })
+
+  it('asks the host packages for the same range, so either host satisfies them', () => {
     // The host ships its packages under its own version number; a peer range
     // that starts later would leave an older host unable to satisfy it.
     for (const [name, range] of Object.entries(PACKAGE.peerDependencies ?? {})) {
       if (!name.startsWith('@deepseek-ai/dsh-')) continue
       expect(range, `${name} 的下限与宿主版本不一致`).toContain(`>=${FLOOR}`)
+      // The peer range has to admit the 0.3.0 line for the same reason the
+      // engines range does: a plain interval would not admit its prerelease.
+      expect(admits(range, NEWER_LINE), `${name} 的区间不接纳 0.3.0`).toBe(true)
     }
   })
 

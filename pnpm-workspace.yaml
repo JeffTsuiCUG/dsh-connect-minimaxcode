@@ -12,3 +12,39 @@
 allowBuilds:
   '@google/genai': false
   protobufjs: false
+
+# The host versions this plugin is built and tested against.
+#
+# This plugin supports two host lines, and the code has to hold on both of
+# them: DSH 0.2.2-rc.5 (the floor) and DSH 0.3.0-rc.1 (the newer line). The
+# OVERRIDES pin the host packages here so that the working tree resolves ONE
+# line at a time, which a peer range alone cannot do.
+#
+# Why overrides and not devDependencies: the host packages are PEERS of this
+# plugin, not direct dependencies, and a peer range cannot pin an exact
+# version. The peer ranges in package.json admit BOTH lines (so a user on
+# either host can install the plugin); these overrides decide which line the
+# repository itself builds and tests against.
+#
+# cordis and schemastery are pinned here too, and for a second reason: each
+# host line asks for its OWN pair (0.2.2-rc.5 wants cordis ~4.1.0 and
+# schemastery ~3.19.0; 0.3.0-rc.1 wants cordis ~4.2.0 and schemastery
+# ~3.20.0). Left to resolve on their own, the two lines would share one pair
+# and the floor host's own peer would go UNMET — which is how two copies of
+# the host end up in one tree.
+#
+# The committed values are the FLOOR. The lockfile therefore resolves the
+# oldest supported host, and every release's CI compiles, builds and runs the
+# whole suite against it — the floor stays verified rather than merely
+# claimed. The CI workflow (.github/workflows/ci.yml) runs the same tree a
+# second time against the newer line, with these values swapped.
+overrides:
+  '@deepseek-ai/dsh-atomic-write': 0.2.2-rc.5
+  '@deepseek-ai/dsh-attachment': 0.2.2-rc.5
+  '@deepseek-ai/dsh-home-paths': 0.2.2-rc.5
+  '@deepseek-ai/dsh-host-webserver': 0.2.2-rc.5
+  '@deepseek-ai/dsh-llm': 0.2.2-rc.5
+  '@deepseek-ai/dsh-llm-pi-ai': 0.2.2-rc.5
+  '@deepseek-ai/dsh-settings': 0.2.2-rc.5
+  '@deepseek-ai/cordis': 4.1.0
+  '@deepseek-ai/schemastery': 3.19.0

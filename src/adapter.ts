@@ -46,14 +46,91 @@ export const MINIMAX_STREAM_IDLE_TIMEOUT_MS = 10 * 60 * 1000
  * images per request, and an offload step of 10. They are transport bounds,
  * not the model's — the catalog's per-model `maxImagesPerRequest` is enforced
  * by the gateway, and the smaller of the two is what a request may carry.
+ *
+ * THE PER-IMAGE CAP HAS TWO SPELLINGS, AND BOTH MUST BE STATED.
+ * Up to 0.2.2 the RESOLVED profile carried `requestImageMaxBytes`; from
+ * 0.2.3 (and so on 0.3.0) the host renamed that field to `maxImageBytes` on
+ * the resolved profile — `resolveProfiles` maps the CONFIG spelling
+ * `requestImageMaxBytes` onto the RESOLVED spelling `maxImageBytes`. This
+ * route hand-builds its resolved profile and never goes through
+ * `resolveProfiles()`, so neither the rename nor its default happens for it.
+ * Stating both is what keeps the 1 MiB cap on both host lines: 0.2.2 reads
+ * `requestImageMaxBytes`, 0.3.0 reads `maxImageBytes`, and each ignores
+ * the key it does not know.
+ *
+ * `requestImageBudgetCount` is REQUIRED from 0.2.3, where
+ * `resolveImageRequestBudget()` divides the aggregate byte budget by it:
+ *
+ *   allocated = floor(maxRequestImageBytes / requestImageBudgetCount / 4) * 3
+ *   cap       = min(allocated, maxImageBytes ?? catalogBytes ?? 1 MiB)
+ *
+ * Omitting it divided by `undefined` -> `NaN`, and `NaN < 1` is false, so
+ * the host's own `INVALID_CONFIG` guard did NOT fire: the NaN travelled into
+ * the attachment layer and came back as `INVALID_ATTACHMENT_REF` ("Image
+ * request maxImageBytes must be a positive integer"). 0.2.2 never called that
+ * function, so the missing field was inert there — which is why this only
+ * breaks on 0.2.3 and later.
+ *
+ * THE DIVISOR IS NOT A TASTE SETTING EITHER. The resolved cap is
+ * `min(share, explicit cap)`, so a divisor whose equal share drops below
+ * 1 MiB silently replaces the pinned cap with a smaller number nobody chose.
+ * The largest divisor whose share still clears 1 MiB on a 20 MiB route is 14
+ * (14 -> 1_123_473; 15 -> 1_048_575, ONE BYTE short). The host's own default
+ * of 20 would yield 786_432 and silently narrow the per-image cap by a
+ * quarter. A smaller divisor is merely wasteful (it inflates a share the
+ * explicit cap clamps immediately), so the value is pinned here rather than
+ * shared.
  */
 const REQUEST_IMAGE_BUDGETS = {
   maxRequestImageBytes: 20 * 1024 * 1024,
   requestImagePixelBudget: 2048 * 2048,
+  // 0.2.2 and earlier: the resolved profile's per-image cap.
   requestImageMaxBytes: 1024 * 1024,
+  // 0.2.3 and later: the same cap, under its new resolved-profile name.
+  maxImageBytes: 1024 * 1024,
   maxRequestImages: 50,
   imageOffloadCountQuantum: 10,
+  // 0.2.3 and later: required divisor of the aggregate byte budget. Largest
+  // value keeping the equal share above 1 MiB on a 20 MiB route.
+  requestImageBudgetCount: 14,
 } as const
+
+/**
+ * The image-budget fields a resolved route carries, including the ones a
+ * given host line does not know.
+ *
+ * `ResolvedPiAiProviderProfile` names `requestImageMaxBytes` up to 0.2.2 and
+ * `maxImageBytes` from 0.2.3 on, and requires `requestImageBudgetCount` from
+ * 0.2.3 on. The profile this plugin builds is hand-written rather than
+ * resolved by the host, so it has to carry every spelling at once — and the
+ * host line that does not know a key ignores it.
+ *
+ * Naming them here, rather than inlining the object at the call site, is
+ * what keeps the route object assignable to the resolved-profile type of
+ * either host line: the extra keys reach the object through a spread, and a
+ * spread is not subject to the excess-property check that a written-out
+ * property is.
+ */
+type RouteImageBudgetFields = Pick<
+  ResolvedPiAiProviderProfile,
+  'maxRequestImageBytes' | 'requestImagePixelBudget' | 'maxRequestImages' | 'imageOffloadCountQuantum'
+> & {
+  /** 0.2.2 and earlier: the resolved profile's per-image cap. */
+  requestImageMaxBytes: number
+  /** 0.2.3 and later: the same cap, under its new resolved-profile name. */
+  maxImageBytes: number
+  /** 0.2.3 and later: required divisor of the aggregate byte budget. */
+  requestImageBudgetCount: number
+}
+
+/**
+ * The image-request policy this hand-built route hands to `dsh-llm-pi-ai`.
+ *
+ * @returns The budget fields, in every spelling the host lines read.
+ */
+function requestImageBudgets(): RouteImageBudgetFields {
+  return REQUEST_IMAGE_BUDGETS
+}
 
 /** Unknown price, stated as zero rather than invented. */
 const NO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
@@ -443,7 +520,7 @@ export function createMinimaxCodeAdapter(options: AdapterOptions): AdapterBundle
       retryPolicy: resolveRetryPolicy(undefined, 'dsh-connect-minimaxcode retryPolicy'),
       configuredMaxTokens: new Map(),
       modelErrors: new Map(),
-      ...REQUEST_IMAGE_BUDGETS,
+      ...requestImageBudgets(),
       piProvider: provider,
     }
     return new Map([[MINIMAXCODE_PROVIDER_ID, route]])

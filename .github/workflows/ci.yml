@@ -15,7 +15,30 @@ permissions:
 
 jobs:
   check:
+    # Two host lines, one matrix. This plugin supports DSH 0.2.2-rc.5 (the
+    # floor) and DSH 0.3.0-rc.1, and the code has to hold on both: 0.3.0
+    # renamed a field on the resolved route profile and added a required
+    # divisor, so a build against one line alone would not prove the other.
+    #
+    # The host packages are PEERS, and a peer range cannot pin an exact
+    # version, so the line under test is selected by the overrides in
+    # pnpm-workspace.yaml. Each matrix entry rewrites that file's host
+    # versions before installing, and installs without the frozen lockfile —
+    # the committed lockfile belongs to the floor.
+    name: check (${{ matrix.host.label }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        host:
+          - version: 0.2.2-rc.5
+            cordis: 4.1.0
+            schemastery: 3.19.0
+            label: 0.2.2-rc.5 (floor)
+          - version: 0.3.0-rc.1
+            cordis: 4.2.0
+            schemastery: 3.20.0
+            label: 0.3.0-rc.1
     steps:
       - uses: actions/checkout@v7
 
@@ -28,7 +51,42 @@ jobs:
           node-version: 24.x
           cache: pnpm
 
-      - run: pnpm install --frozen-lockfile
+      # Point the workspace overrides at the host line under test. The host
+      # packages ship under the same version numbers as the desktop, so one
+      # version names the whole line; cordis and schemastery each line asks
+      # for are named with it.
+      - name: Select the host line under test
+        env:
+          HOST_VERSION: ${{ matrix.host.version }}
+          HOST_CORDIS: ${{ matrix.host.cordis }}
+          HOST_SCHEMASTERY: ${{ matrix.host.schemastery }}
+        run: |
+          node -e "
+            const fs = require('node:fs')
+            const file = 'pnpm-workspace.yaml'
+            const version = process.env.HOST_VERSION
+            const cordis = process.env.HOST_CORDIS
+            const schemastery = process.env.HOST_SCHEMASTERY
+            const text = fs.readFileSync(file, 'utf8')
+            const rewritten = text
+              .replace(/^(\s*'@deepseek-ai\/dsh-[a-z-]+':\s*).*$/gm, (_, prefix) => prefix + version)
+              .replace(/^(\s*'@deepseek-ai\/cordis':\s*).*$/gm, (_, prefix) => prefix + cordis)
+              .replace(/^(\s*'@deepseek-ai\/schemastery':\s*).*$/gm, (_, prefix) => prefix + schemastery)
+            fs.writeFileSync(file, rewritten)
+          "
+          cat pnpm-workspace.yaml
+
+      # The floor keeps the committed lockfile; the newer line has none, so it
+      # resolves its own.
+      - name: Install dependencies
+        env:
+          HOST_VERSION: ${{ matrix.host.version }}
+        run: |
+          if [ "$HOST_VERSION" = '0.2.2-rc.5' ]; then
+            pnpm install --frozen-lockfile
+          else
+            pnpm install --no-frozen-lockfile
+          fi
 
       # typecheck + test + build
       - run: pnpm run check
