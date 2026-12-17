@@ -29,7 +29,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **This project is for learning and research only.** It is not aimed at production use and comes with no commercial support.
 - **This is an unofficial plugin.** It is not affiliated with MiniMax or DeepSeek, and is not endorsed or authorized by either of them.
 - The plugin only **reads the credentials of the MiniMax Code account already signed in on your own machine**, and only drives **your own account on your own computer**.
-- **Do not** use this plugin for commercial purposes, beyond reasonable personal use, or for any bulk / multi-account / limit-evasion purpose.
+- **Do not** use this plugin for commercial purposes, beyond reasonable personal use, or for any **bulk** account creation/use or for cycling multiple accounts to **evade a single account's free allowance or rate limits**. The optional account pool is only for managing **accounts you legitimately own yourself**, and switching is always manual.
 - The plugin depends on **undocumented (non-public) MiniMax client APIs**. When MiniMax updates its client, those APIs may change and the plugin may stop working.
 - You are responsible for complying with the [MiniMax Terms of Service](https://agent.minimax.cn/doc/zh/terms-of-service.html). You bear all consequences of using this plugin (account restrictions, quota resets, service interruption, and so on).
 - The authors of this project are not liable for any direct or indirect loss caused by the use or misuse of this plugin.
@@ -48,6 +48,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **Reuses the official adapter**: upstream speaks the standard Anthropic Messages protocol, so DSH's built-in provider is reused as is; tool calls, reasoning blocks and context compaction are all handled by DSH
 - **Works without the desktop app**: the plugin can sign in on its own with the OAuth device code flow; you confirm in your own browser and the plugin never sees a password
 - **Daily check-in**: MiniMax Code grants credits every day and the desktop app does **not** claim them for you; the plugin shows the seven-day cycle and can claim the day's grant
+- **An optional account pool**: add your own other MiniMax Code accounts on the plugin page, check in for each of them, and switch which one is active by hand; without added accounts the plugin behaves exactly as before (no accounts file is created). Cycling accounts to get around a single account's free allowance may violate MiniMax's terms, the page says so, and the plugin **never switches on its own**
 - **Spending order is yours to set**: upstream's "use credits once the allowance is reached" is off by default, and while it is off a spent weekly allowance refuses calls even with credits in hand — the plugin page switches it, along with "paid credits first for image and video"
 - **Reset cards and the subscription expiry are visible**: when a window is spent, a reset card is the only way to start a fresh one — the plugin lists each card's deadline and says when to use it, and can spend one after a two-press confirmation (the only irreversible thing the plugin does)
 - **The subscription expiry is visible**: the date, with an "N days left" countdown beside it
@@ -132,7 +133,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.15.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.16.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -568,6 +569,36 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.16.0 (2026-12-17)
+
+> The version is **minor**: this release **adds** a user-visible capability (an optional account pool: manual switching and per-account check-in). The old keys of `status` and the routes are **unchanged**; **no configuration key is new**, and the meaning of the existing ones is unchanged.
+>
+> What this release **deliberately did not do**: no automatic rotation (switching on 401/402/429 or a balance threshold), no per-account remaining-credit display, and no renaming of accounts.
+
+#### New
+
+- **An optional account pool** (design in [`docs/ACCOUNTS.md`](docs/ACCOUNTS.md)): beside the primary credential you can add **other MiniMax Code accounts you legitimately own**, switch which one is active **by hand** on the plugin page, and **check in per account**.
+  - **Nothing exists until you add it**: extra accounts live in their own file, `.minimaxcode-accounts.json`, created only when you add an account yourself; the format, path and resolution chain of `.minimaxcode-auth.json` are unchanged, and a single-account installation sees the same behaviour as before.
+  - **The primary account is still the same one**: the reserved id `default` names it (the `.minimaxcode-auth.json` credential or the desktop app's login). When the server refuses an extra account, only that account is marked as needing a new sign-in; if it was the active one the selection falls back to the primary account and the others are untouched. A refused primary account keeps its old behaviour.
+  - **A switch covers every surface**: the model gateway, credits/plan/reset cards/spending flags, the advisor mount and check-in all follow the active account; the cached open-platform plan key is cleared on a switch or removal, so an old account's key never pays for a new account.
+  - **Refreshes are serialised per account**: concurrent resolutions of one account share a single refresh (a rotating refresh token is never sent twice), while different accounts do not block each other.
+- **The accounts section and the risk notice**: the plugin page lists each account's sign-in state, days left and today's check-in state, with switch / check in / remove / add controls (adding reuses the device-code flow and only appends an account, never takes over the active one). With more than one account, or while an account is being added, a risk notice appears in Chinese and English: only add accounts you legitimately own; cycling accounts to get around a single account's free allowance or rate limits may violate MiniMax's terms; the plugin never switches accounts on its own.
+- **Verified on DSH `0.3.0-rc.3`**: between rc.1 and rc.3 the host changed no interface the plugin uses (the published packages differ only in version metadata, peer ranges, one comment link and one additive optional slot in the plugin manager), and the 0.3.0 line in the CI matrix now points at `0.3.0-rc.3` (cordis `4.2.1`, schemastery `3.20.1`), running the full typecheck, suite and build alongside the `0.2.2-rc.5` floor.
+
+#### Fixed
+
+- **Plugin state is read at startup**: the process used to not load `PluginState` on start, so settings and check-in records only entered memory on the first write; startup now loads it through one shared read, preserved across restarts and safe under concurrency.
+
+#### Changed
+
+- **The README's "Important notice" wording matches the new capability**: commercial use, bulk account creation/use and cycling accounts to evade a single account's allowance or rate limits remain **forbidden**; the optional account pool is explicitly only for accounts you legitimately own, with switching always manual.
+
+#### Deliberately not done
+
+- **No automatic rotation**: the plugin will not switch accounts for you on 401/402/429 or a balance threshold — that would make switching the plugin's own act, while the quota and terms risk is yours to decide.
+- **No per-account remaining credits**: the credit card still describes the active account only.
+- **No account renaming**: extra accounts are labelled by list position ("Account 2 / Account 3…"), and removing an earlier one reorders the rest.
 
 ### 0.15.0 (2026-12-14)
 
