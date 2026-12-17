@@ -9,6 +9,7 @@
  * @module dsh-connect-minimaxcode
  */
 
+import { randomUUID } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { Context } from '@deepseek-ai/cordis'
@@ -38,7 +39,7 @@ import {
   normalizeImageArea,
 } from './image-model.ts'
 import { cooldownFor } from './failure.ts'
-import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type PreferenceStatus, type RateLimitStatus, type ResetCardStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
+import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type AccountStatus, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type PreferenceStatus, type RateLimitStatus, type ResetCardStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
 import {
   GenerationError,
   IMAGE_AREAS,
@@ -60,14 +61,20 @@ import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCredit
 import { MINIMAX_GATEWAYS } from './auth.ts'
 import {
   credentialNeedsRefresh,
+  DEFAULT_ACCOUNT_ID,
   deletePluginCredential,
+  readAccountsDocument,
   readPluginCredential,
   readPluginState,
   toOAuthCredential,
+  writeAccountsDocument,
   writePluginCredential,
   writePluginState,
+  type AccountClaimRecord,
+  type AccountsDocument,
   type PluginCredential,
   type PluginState,
+  type StoredAccount,
 } from './credentials.ts'
 import { pollDeviceLogin, refreshPluginCredential, startDeviceLogin } from './login.ts'
 import {
@@ -110,18 +117,27 @@ export {
 } from './credits.ts'
 export { EMPTY_USAGE, MODEL_PRICES, UsageMeter, estimateCny, priceFor, type ModelUsage } from './usage.ts'
 export {
+  DEFAULT_ACCOUNT_ID,
+  PLUGIN_ACCOUNTS_FILENAME,
   PLUGIN_CREDENTIAL_FILENAME,
   PLUGIN_STATE_FILENAME,
   deletePluginCredential,
   dshHome,
+  parsePluginCredential,
+  pluginAccountsPath,
   pluginCredentialPath,
   pluginStatePath,
+  readAccountsDocument,
   readPluginCredential,
   readPluginState,
+  writeAccountsDocument,
   writePluginCredential,
   writePluginState,
+  type AccountClaimRecord,
+  type AccountsDocument,
   type PluginCredential,
   type PluginState,
+  type StoredAccount,
 } from './credentials.ts'
 export {
   DEVICE_CODE_GRANT,
@@ -215,6 +231,15 @@ const isUnauthorized = (message: string | undefined): boolean =>
 const isRefreshRefused = (message: string): boolean =>
   message.includes('没有可用于续期的 refresh token') || /\bHTTP (400|401)\b/.test(message)
 
+/** A fresh, opaque id for a new account in the pool, distinct from every id already taken. */
+function newAccountId(existing: AccountsDocument): string {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    const id = `acct_${randomUUID().slice(0, 8)}`
+    if (!existing.accounts.some(account => account.id === id)) return id
+  }
+  return `acct_${randomUUID()}`
+}
+
 const name = 'dsh-connect-minimaxcode'
 
 /** Services this plugin needs before it can serve anything. */
@@ -303,12 +328,26 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   let modelToken: string | undefined
   /** The plugin's own settings, read from its own file. */
   let pluginState: PluginState = { schemaVersion: 1, autoCheckin: false }
-  /** The cycle as the account last reported it. */
-  let signinPanel: SigninPanel | undefined
-  /** What the last claim answered. */
-  let signinClaim: SigninClaim | undefined
-  /** Why the cycle or the claim could not be read. */
-  let signinError: string | undefined
+  /** The one read of the plugin's own state; concurrent callers share it. */
+  let stateLoad: Promise<void> | undefined
+  /** Read the plugin's own state once, before anything reads or writes it. */
+  const ensureState = async (): Promise<void> => {
+    stateLoad ??= (async () => {
+      pluginState = await readPluginState()
+    })()
+    await stateLoad
+  }
+  /** What each account's check-in last reported, keyed by account id. */
+  interface AccountSigninEntry {
+    panel?: SigninPanel
+    claim?: SigninClaim
+    error?: string
+    /** When the panel was last read, in milliseconds since the epoch. */
+    atMs: number
+  }
+  const signinStates = new Map<string, AccountSigninEntry>()
+  /** Refreshes in flight, keyed by account id: one refresh per account at a time. */
+  const refreshingCredentials = new Map<string, Promise<PluginCredential>>()
   /** Where the sign-in came from. */
   let loginSource: 'plugin' | 'desktop-app' | undefined
   /**
@@ -336,6 +375,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   let lastUpstreamError: string | undefined
   /** The plan the account subscribes to, as the last read found it. */
   let plan: PlanStatus | undefined
+  /**
+   * The plan's open-platform API key, remembered for the selected account.
+   *
+   * It belongs to the account that fetched it, so it is dropped whenever the
+   * selection changes or that account's credential is refused.
+   */
+  let planApiKey: string | undefined
 
   /**
    * Give up on the plugin's own credential after the server refused it.
@@ -357,15 +403,122 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     loginSource = undefined
     loginPending = false
     creditState = 'signed-out'
-    signinPanel = undefined
-    signinClaim = undefined
-    signinError = undefined
+    planApiKey = undefined
+    signinStates.delete(DEFAULT_ACCOUNT_ID)
     catalog.invalidate()
     // Throttled rather than immediate: the refusal is already known, and a new
     // credential is what should change these reads, not another retry.
     lastCreditAtMs = Date.now()
     lastSigninAtMs = Date.now()
     lastCatalogAtMs = 0
+  }
+
+  /** The active account id as stored; `default` when none is named or the named account is gone. */
+  const activeAccountIdFrom = (doc: AccountsDocument): string => {
+    const id = doc.activeId
+    if (id === undefined || id === DEFAULT_ACCOUNT_ID) return DEFAULT_ACCOUNT_ID
+    return doc.accounts.some(account => account.id === id) ? id : DEFAULT_ACCOUNT_ID
+  }
+
+  /** The active account id, read from the accounts file. */
+  const activeAccountId = async (): Promise<string> => activeAccountIdFrom(await readAccountsDocument())
+
+  /**
+   * The account requests currently use, and its credential when it is a plugin one.
+   *
+   * The primary account is the single credential file the plugin has always
+   * used; the desktop app's login is the fallback the rest of the code already
+   * knows. An extra account is selected explicitly and holds its own credential.
+   */
+  const readActivePluginCredential = async (): Promise<{ id: string; credential?: PluginCredential }> => {
+    const doc = await readAccountsDocument()
+    const activeId = activeAccountIdFrom(doc)
+    if (activeId !== DEFAULT_ACCOUNT_ID) {
+      const account = doc.accounts.find(entry => entry.id === activeId)
+      if (account !== undefined && account.needsLogin !== true) {
+        return { id: account.id, credential: account.credential }
+      }
+    }
+    return { id: DEFAULT_ACCOUNT_ID, credential: await readPluginCredential() }
+  }
+
+  /** Where a refreshed credential for an account is written back. */
+  const saveCredentialFor = async (id: string, next: PluginCredential): Promise<void> => {
+    if (id === DEFAULT_ACCOUNT_ID) {
+      await writePluginCredential(next)
+      return
+    }
+    const doc = await readAccountsDocument()
+    await writeAccountsDocument({
+      ...doc,
+      accounts: doc.accounts.map(account => account.id === id
+        ? { ...account, credential: next, needsLogin: false }
+        : account),
+    })
+  }
+
+  /** Drop the cached views of the active account; the next read refills them. */
+  const dropActiveCaches = (): void => {
+    credential = undefined
+    modelToken = undefined
+    loginSource = undefined
+    loginPending = false
+    revokedByServer = false
+    creditState = 'unavailable'
+    planApiKey = undefined
+    lastCreditAtMs = 0
+    lastSigninAtMs = 0
+    lastCatalogAtMs = 0
+    catalog.invalidate()
+  }
+
+  /**
+   * Give up on one account's credential after the server refused it.
+   *
+   * The primary account keeps its old behaviour: its single credential file is
+   * deleted and the card asks for a sign-in. An extra account is only marked
+   * as needing one, so the accounts beside it keep working; when it was the
+   * selected account, the selection falls back to the primary account.
+   */
+  const revokeAccount = async (id: string): Promise<void> => {
+    if (id === DEFAULT_ACCOUNT_ID) {
+      await revokePluginCredential()
+      return
+    }
+    const doc = await readAccountsDocument()
+    const account = doc.accounts.find(entry => entry.id === id)
+    if (account === undefined) return
+    const wasActive = activeAccountIdFrom(doc) === id
+    await writeAccountsDocument({
+      ...doc,
+      ...(wasActive ? { activeId: DEFAULT_ACCOUNT_ID } : {}),
+      accounts: doc.accounts.map(entry => entry.id === id ? { ...entry, needsLogin: true } : entry),
+    })
+    signinStates.delete(id)
+    if (pluginState.claims?.[id] !== undefined) {
+      const rest = { ...pluginState.claims }
+      delete rest[id]
+      pluginState = { ...pluginState, claims: rest }
+      await writePluginState(pluginState)
+    }
+    if (wasActive) dropActiveCaches()
+  }
+
+  /** Give up on whichever account is selected after the server refused it. */
+  const revokeActiveAccount = async (): Promise<void> => {
+    await revokeAccount(await activeAccountId())
+  }
+
+  /** Refresh one account's credential; concurrent callers share the one request. */
+  const refreshCredentialOnce = (id: string, own: PluginCredential, now?: number): Promise<PluginCredential> => {
+    const running = refreshingCredentials.get(id)
+    if (running !== undefined) return running
+    let tracked: Promise<PluginCredential>
+    tracked = refreshPluginCredential(own, region, fetch, now).finally(() => {
+      if (refreshingCredentials.get(id) === tracked) refreshingCredentials.delete(id)
+    })
+    refreshingCredentials.set(id, tracked)
+    return tracked
   }
 
   /**
@@ -382,12 +535,14 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * before that JWT, or a working machine looks broken.
    */
   const resolveGatewayCredential = async (): Promise<Credential | undefined> => {
-    const own = await readPluginCredential()
+    const selected = await readActivePluginCredential()
+    const own = selected.credential
+    const extra = selected.id !== DEFAULT_ACCOUNT_ID
     if (own !== undefined) {
       if (credentialNeedsRefresh(own)) {
         try {
-          const next = await refreshPluginCredential(own, region)
-          await writePluginCredential(next)
+          const next = await refreshCredentialOnce(selected.id, own)
+          await saveCredentialFor(selected.id, next)
           loginSource = 'plugin'
           modelToken = next.accessToken
           revokedByServer = false
@@ -396,12 +551,17 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           const message = error instanceof Error ? error.message : String(error)
           if (isRefreshRefused(message)) {
             // The refresh token is spent: no retry can bring this credential
-            // back, so it is dropped and a new sign-in is asked for.
-            await revokePluginCredential()
-            return undefined
+            // back, so it is dropped and a new sign-in is asked for. When an
+            // extra account was refused, the selection has fallen back to the
+            // primary account and this same read resolves it.
+            await revokeAccount(selected.id)
+            return extra ? resolveGatewayCredential() : undefined
           }
           // Any other failure is transient: the desktop app may still hold a
-          // working token, so the chain below is still worth walking.
+          // working token, so the chain below is still worth walking for the
+          // primary account. An extra account has no such fallback, and
+          // quietly serving the desktop app instead would be another account.
+          if (extra) return undefined
         }
       } else {
         loginSource = 'plugin'
@@ -409,6 +569,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         return { token: own.accessToken, claims: { exp: Math.floor((own.expiresAtMs ?? Date.now()) / 1000) } }
       }
     }
+    if (extra) return undefined
     const oauth = await ensureOAuthCredential(region, process.env)
     desktopOauth = oauth
     if (oauth.state === 'signed-in') {
@@ -437,12 +598,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * is a second credential: the plugin's own sign-in when there is one, and
    * otherwise the token the desktop app stored.
    */
-  const resolveAccountCredential = async (now = Date.now()): Promise<OAuthState> => {
+  /** The primary account: the plugin's own credential file, then the desktop app's login. */
+  const resolveDefaultAccountCredential = async (now = Date.now()): Promise<OAuthState> => {
     const own = await readPluginCredential()
     if (own !== undefined) {
       if (credentialNeedsRefresh(own, now)) {
         try {
-          const next = await refreshPluginCredential(own, region, fetch, now)
+          const next = await refreshCredentialOnce(DEFAULT_ACCOUNT_ID, own, now)
           await writePluginCredential(next)
           return { state: 'signed-in', credential: toOAuthCredential(next) }
         } catch (error) {
@@ -459,6 +621,57 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       return { state: 'signed-in', credential: toOAuthCredential(own) }
     }
     return ensureOAuthCredential(region, process.env, now)
+  }
+
+  /** One named account's credential, whether or not it is the selected account. */
+  const resolveAccountCredentialFor = async (id: string, now = Date.now()): Promise<OAuthState> => {
+    if (id === DEFAULT_ACCOUNT_ID) return resolveDefaultAccountCredential(now)
+    const doc = await readAccountsDocument()
+    const account = doc.accounts.find(entry => entry.id === id)
+    if (account === undefined || account.needsLogin === true) {
+      return { state: 'signed-out', reason: 'not-signed-in' }
+    }
+    const own = account.credential
+    if (credentialNeedsRefresh(own, now)) {
+      try {
+        const next = await refreshCredentialOnce(id, own, now)
+        await saveCredentialFor(id, next)
+        return { state: 'signed-in', credential: toOAuthCredential(next) }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (isRefreshRefused(message)) {
+          await revokeAccount(id)
+          return { state: 'signed-out', reason: 'not-signed-in' }
+        }
+        return { state: 'expired', credential: toOAuthCredential(own) }
+      }
+    }
+    return { state: 'signed-in', credential: toOAuthCredential(own) }
+  }
+
+  /** The selected account's credential: the primary's chain, or the selected extra account's own. */
+  const resolveAccountCredential = async (now = Date.now()): Promise<OAuthState> => {
+    const selected = await readActivePluginCredential()
+    if (selected.id === DEFAULT_ACCOUNT_ID) return resolveDefaultAccountCredential(now)
+    const own = selected.credential
+    if (own === undefined) return { state: 'signed-out', reason: 'not-signed-in' }
+    if (credentialNeedsRefresh(own, now)) {
+      try {
+        const next = await refreshCredentialOnce(selected.id, own, now)
+        await saveCredentialFor(selected.id, next)
+        return { state: 'signed-in', credential: toOAuthCredential(next) }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (isRefreshRefused(message)) {
+          await revokeAccount(selected.id)
+          // The selection fell back to the primary account; resolve it now
+          // rather than reporting the refused account's answer.
+          return resolveAccountCredential(now)
+        }
+        return { state: 'expired', credential: toOAuthCredential(own) }
+      }
+    }
+    return { state: 'signed-in', credential: toOAuthCredential(own) }
   }
 
   /**
@@ -598,7 +811,14 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     const refused = [credits.error, credits.ledgerError]
       .find(message => isUnauthorized(message))
     if (refused !== undefined) {
-      await revokePluginCredential()
+      const before = await activeAccountId()
+      await revokeActiveAccount()
+      // An extra account that was refused hands the selection back to the
+      // primary account; read the balance of the account now in use rather
+      // than reporting the refused one's answer.
+      if (await activeAccountId() !== before) {
+        await refreshCredits()
+      }
       return
     }
     // A working read is proof the credential is alive again, whatever an
@@ -615,69 +835,132 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * claimed never produces a request, and a claim that already happened
    * upstream is answered with "already claimed" and grants nothing.
    */
-  const refreshSignin = async (): Promise<void> => {
-    const now = Date.now()
-    // The cycle only changes once a day, so it is not worth reading as often
-    // as the balance is. The claim itself is gated on the day, not on this.
-    if (now - lastSigninAtMs < SIGNIN_TTL_MS && signinPanel !== undefined) return
-    lastSigninAtMs = now
-    const state = await resolveAccountCredential()
+  /** The check-in entry of one account, created empty on first sight. */
+  const signinEntry = (id: string): AccountSigninEntry => {
+    let entry = signinStates.get(id)
+    if (entry === undefined) {
+      entry = { atMs: 0 }
+      signinStates.set(id, entry)
+    }
+    return entry
+  }
+
+  /** What the plugin remembers about the last claim on one account. */
+  const claimRecordFor = (id: string): AccountClaimRecord | undefined => {
+    const stored = pluginState.claims?.[id]
+    if (stored !== undefined) return stored
+    if (id === DEFAULT_ACCOUNT_ID) {
+      // A state file from before the pool existed carries the primary account's
+      // last claim in the old top-level fields; it reads the same way.
+      if (pluginState.lastClaimDay === undefined && pluginState.lastClaimAtMs === undefined) return undefined
+      return {
+        ...pluginState.lastClaimDay === undefined ? {} : { lastClaimDay: pluginState.lastClaimDay },
+        ...pluginState.lastClaimAtMs === undefined ? {} : { lastClaimAtMs: pluginState.lastClaimAtMs },
+        ...pluginState.lastClaimPoints === undefined ? {} : { lastClaimPoints: pluginState.lastClaimPoints },
+      }
+    }
+    return undefined
+  }
+
+  /**
+   * Read one account's check-in cycle, and claim its day when the plugin may.
+   *
+   * Every account is read and claimed with its own credential, and its last
+   * claim is remembered under its own id, so one account's failure never stops
+   * another account's check-in.
+   */
+  const refreshSigninFor = async (id: string, state: OAuthState, now: number): Promise<void> => {
+    const entry = signinEntry(id)
     if (state.state !== 'signed-in') {
-      signinPanel = undefined
+      entry.panel = undefined
       return
     }
+    // The cycle only changes once a day, so it is not worth reading as often
+    // as the balance is. The claim itself is gated on the day, not on this.
+    if (now - entry.atMs < SIGNIN_TTL_MS && entry.panel !== undefined) return
     let panel: SigninPanel | undefined
     try {
       panel = await fetchSigninPanel(state.credential, region, fetch)
-      signinPanel = panel
-      signinError = undefined
+      entry.panel = panel
+      entry.error = undefined
+      entry.atMs = now
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (isUnauthorized(message)) {
-        await revokePluginCredential()
+        await revokeAccount(id)
+        signinStates.delete(id)
         return
       }
-      signinError = message
+      entry.error = message
+      entry.atMs = now
       return
     }
     if (!pluginState.autoCheckin || panel === undefined) return
     const today = panel.days.find(day => day.isToday)
     if (today === undefined || today.status !== SIGNIN_DAY_STATUS.claimable) return
-    if (pluginState.lastClaimDay === localDay()) return
-    await performClaim(state.credential)
+    if (claimRecordFor(id)?.lastClaimDay === localDay()) return
+    await performClaim(id, state.credential)
   }
 
-  /** Claim today's grant and remember that it happened. */
-  const performClaim = async (credential: OAuthCredential): Promise<SigninClaim | undefined> => {
+  /** Read every account's check-in cycle, claiming each account's day when asked to. */
+  const refreshSignin = async (): Promise<void> => {
+    const now = Date.now()
+    await ensureState()
+    // The primary account is resolved by the same chain as before, so a
+    // single-account user sees the same one read and one claim.
+    const primary = await resolveDefaultAccountCredential(now)
+    await refreshSigninFor(DEFAULT_ACCOUNT_ID, primary, now)
+    const doc = await readAccountsDocument()
+    for (const account of doc.accounts) {
+      if (account.needsLogin === true) continue
+      const state = await resolveAccountCredentialFor(account.id, now)
+      await refreshSigninFor(account.id, state, now)
+    }
+  }
+
+  /** Claim today's grant for one account and remember that it happened. */
+  const performClaim = async (id: string, credential: OAuthCredential): Promise<SigninClaim | undefined> => {
+    const entry = signinEntry(id)
     try {
       const claim = await claimSignin(credential, region, fetch)
       if (claim === undefined) {
-        signinError = '签到接口没有返回可识别的结果'
+        entry.error = '签到接口没有返回可识别的结果'
         return undefined
       }
-      signinClaim = claim
-      signinError = undefined
-      if (claim.panel !== undefined) signinPanel = claim.panel
+      entry.claim = claim
+      entry.error = undefined
+      if (claim.panel !== undefined) entry.panel = claim.panel
       // The claim happened, whatever the day was; the day is what stops a
-      // second claim from being made.
+      // second claim from being made. It is recorded per account, so each
+      // account's day is its own; the primary account also keeps the old
+      // top-level fields so an older state file still reads the same way.
+      const day = localDay()
+      const atMs = Date.now()
       pluginState = {
         ...pluginState,
-        lastClaimDay: localDay(),
-        lastClaimAtMs: Date.now(),
-        lastClaimPoints: claim.points,
+        claims: {
+          ...(pluginState.claims ?? {}),
+          [id]: { lastClaimDay: day, lastClaimAtMs: atMs, lastClaimPoints: claim.points, lastClaimResult: claim.result },
+        },
+        ...(id === DEFAULT_ACCOUNT_ID
+          ? { lastClaimDay: day, lastClaimAtMs: atMs, lastClaimPoints: claim.points }
+          : {}),
       }
       await writePluginState(pluginState)
-      // The balance moved, so the balance is worth re-reading.
-      lastCreditAtMs = 0
-      void refreshCredits()
+      // The balance moved, so the balance is worth re-reading — when the
+      // account that moved is the one the balance describes.
+      if (id === await activeAccountId()) {
+        lastCreditAtMs = 0
+        void refreshCredits()
+      }
       return claim
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (isUnauthorized(message)) {
-        await revokePluginCredential()
+        await revokeAccount(id)
         return undefined
       }
-      signinError = message
+      entry.error = message
       return undefined
     }
   }
@@ -943,11 +1226,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     }
   }
 
-  /** The check-in cycle, as the card reads it. */
-  const buildSigninStatus = (): SigninStatus | undefined => {
-    if (signinPanel === undefined && signinError === undefined) return undefined
-    const panel = signinPanel
+  /** The check-in cycle of one account, as the card reads it. */
+  const buildSigninStatus = (id: string = DEFAULT_ACCOUNT_ID): SigninStatus | undefined => {
+    const entry = signinStates.get(id)
+    const panel = entry?.panel
+    if (panel === undefined && entry?.error === undefined) return undefined
     const today = panel?.days.find(day => day.isToday)
+    const record = claimRecordFor(id)
     return {
       state: panel === undefined ? 'unavailable' : 'ok',
       ...today === undefined
@@ -973,13 +1258,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
             cyclePoints: panel.days.reduce((sum, day) => sum + day.points, 0),
           },
       autoCheckin: pluginState.autoCheckin,
-      ...pluginState.lastClaimDay === undefined ? {} : { lastClaimDay: pluginState.lastClaimDay },
-      ...pluginState.lastClaimAtMs === undefined ? {} : { lastClaimAtMs: pluginState.lastClaimAtMs },
-      ...pluginState.lastClaimPoints === undefined ? {} : { lastClaimPoints: pluginState.lastClaimPoints },
-      ...signinClaim === undefined
+      ...record?.lastClaimDay === undefined ? {} : { lastClaimDay: record.lastClaimDay },
+      ...record?.lastClaimAtMs === undefined ? {} : { lastClaimAtMs: record.lastClaimAtMs },
+      ...record?.lastClaimPoints === undefined ? {} : { lastClaimPoints: record.lastClaimPoints },
+      ...entry?.claim === undefined
         ? {}
-        : { lastClaimResult: signinClaim.result, lastClaimPoints: signinClaim.points },
-      ...signinError === undefined ? {} : { error: signinError },
+        : { lastClaimResult: entry.claim.result, lastClaimPoints: entry.claim.points },
+      ...entry?.error === undefined ? {} : { error: entry.error },
     }
   }
 
@@ -999,6 +1284,125 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           }
         : {},
     }
+  }
+
+  /** A pending device login that is adding an account, when one is waiting. */
+  const buildAccountLoginStatus = (): LoginStatus | undefined => {
+    const session = pluginState.accountLogin
+    if (session === undefined) return undefined
+    return {
+      state: 'pending',
+      userCode: session.userCode,
+      verificationUri: session.verificationUri,
+      verificationUriComplete: session.verificationUriComplete,
+      expiresAtMs: session.expiresAtMs,
+    }
+  }
+
+  /** Expiry facts about one credential, in the shape the card reads. */
+  const describeAccountExpiry = (expiresAtMs: number | undefined, now: number): Pick<AccountStatus, 'state' | 'daysRemaining' | 'expiry' | 'expiresAtMs'> => {
+    if (expiresAtMs === undefined) return { state: 'signed-in' }
+    if (expiresAtMs <= now) return { state: 'expired', daysRemaining: 0, expiry: 'expired', expiresAtMs }
+    const claims = { exp: Math.floor(expiresAtMs / 1000) }
+    return {
+      state: 'signed-in',
+      daysRemaining: Math.max(1, Math.ceil((expiresAtMs - now) / (24 * 60 * 60 * 1000))),
+      expiry: expiryLevel(claims, now),
+      expiresAtMs,
+    }
+  }
+
+  /** One account's check-in, in the short form the pool list reads. */
+  const buildAccountSignin = (id: string): AccountStatus['signin'] | undefined => {
+    const entry = signinStates.get(id)
+    const record = claimRecordFor(id)
+    if (entry === undefined && record === undefined) return undefined
+    if (entry?.panel === undefined && entry?.error === undefined && record === undefined) return undefined
+    const today = entry?.panel?.days.find(day => day.isToday)
+    return {
+      ...today === undefined
+        ? {}
+        : {
+            claimableToday: today.status === SIGNIN_DAY_STATUS.claimable,
+            claimedToday: today.status === SIGNIN_DAY_STATUS.claimed,
+          },
+      ...record?.lastClaimDay === undefined ? {} : { lastClaimDay: record.lastClaimDay },
+      ...record?.lastClaimAtMs === undefined ? {} : { lastClaimAtMs: record.lastClaimAtMs },
+      ...record?.lastClaimPoints === undefined ? {} : { lastClaimPoints: record.lastClaimPoints },
+      ...record?.lastClaimResult === undefined ? {} : { lastClaimResult: record.lastClaimResult },
+      ...entry?.error === undefined ? {} : { error: entry.error },
+    }
+  }
+
+  /**
+   * Every account in the pool, primary first.
+   *
+   * The primary account is the one the plugin has always had: the single
+   * credential file or the desktop app's login. Extra accounts come after it,
+   * each with its own credential and its own check-in record.
+   */
+  const buildAccountsStatus = async (now = Date.now()): Promise<AccountStatus[]> => {
+    const doc = await readAccountsDocument()
+    const selectedId = activeAccountIdFrom(doc)
+    const accounts: AccountStatus[] = []
+    const primaryCred = await readPluginCredential()
+    const primary = await resolveDefaultAccountCredential(now)
+    const primarySignin = buildAccountSignin(DEFAULT_ACCOUNT_ID)
+    if (primary.state === 'signed-in') {
+      const source = primaryCred !== undefined
+        ? 'plugin'
+        : desktopOauth?.state === 'signed-in' ? 'desktop-app' : 'plugin'
+      accounts.push({
+        id: DEFAULT_ACCOUNT_ID,
+        active: selectedId === DEFAULT_ACCOUNT_ID,
+        source,
+        ...describeAccountExpiry(primary.credential.expiresAtMs, now),
+        ...primarySignin === undefined ? {} : { signin: primarySignin },
+      })
+    } else {
+      // A pre-OAuth desktop install leaves only the legacy JWT, which the
+      // gateway still accepts; report it as the desktop app's sign-in rather
+      // than as signed out.
+      const legacy = primaryCred === undefined && !revokedByServer ? await readCredential() : undefined
+      if (legacy?.state === 'signed-in') {
+        accounts.push({
+          id: DEFAULT_ACCOUNT_ID,
+          active: selectedId === DEFAULT_ACCOUNT_ID,
+          source: 'desktop-app',
+          ...describeAccountExpiry(legacy.credential.claims.exp * 1000, now),
+          ...primarySignin === undefined ? {} : { signin: primarySignin },
+        })
+      } else {
+        accounts.push({
+          id: DEFAULT_ACCOUNT_ID,
+          active: selectedId === DEFAULT_ACCOUNT_ID,
+          source: primaryCred !== undefined ? 'plugin' : desktopOauth === undefined ? 'none' : 'desktop-app',
+          state: primary.state,
+          ...revokedByServer ? { needsLogin: true } : {},
+          ...primarySignin === undefined ? {} : { signin: primarySignin },
+        })
+      }
+    }
+    for (const account of doc.accounts) {
+      const signin = buildAccountSignin(account.id)
+      const base: AccountStatus = {
+        id: account.id,
+        ...account.label === undefined ? {} : { label: account.label },
+        active: selectedId === account.id,
+        source: 'plugin',
+        state: 'signed-out',
+      }
+      if (account.needsLogin === true) {
+        accounts.push({ ...base, needsLogin: true, ...signin === undefined ? {} : { signin } })
+        continue
+      }
+      accounts.push({
+        ...base,
+        ...describeAccountExpiry(account.credential.expiresAtMs, now),
+        ...signin === undefined ? {} : { signin },
+      })
+    }
+    return accounts
   }
 
   const { adapter, invalidate } = createMinimaxCodeAdapter({
@@ -1072,7 +1476,12 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * gateway was working report a signed-out, expired card.
    */
   const buildAuthStatus = async (): Promise<StatusDeps['auth']> => {
-    if (revokedByServer) return { state: 'signed-out', reason: 'credential-revoked' }
+    // A refusal belongs to the primary account. When another account is the
+    // one selected, a refused primary credential is reported on the primary
+    // account's own row and must not blank out the selected account's card.
+    if (revokedByServer && await activeAccountId() === DEFAULT_ACCOUNT_ID) {
+      return { state: 'signed-out', reason: 'credential-revoked' }
+    }
     const current = await readNow()
     if (current !== undefined) {
       const remaining = expiresInMs(current.claims)
@@ -1100,6 +1509,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
 
   /** Build the document the card renders, without ever exposing the token. */
   const buildStatus = async () => {
+    await ensureState()
     // The balance and the cycle are read on demand: a card that is never
     // opened costs the account API nothing. They come first because a
     // credential the server refuses is repaired, or dropped, while they run —
@@ -1110,6 +1520,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     // what is known now, and the retry that may improve it should not make
     // the card wait for a network round trip.
     scheduleCatalogRefresh()
+    const currentAccountId = await activeAccountId()
     return statusDocument({
       auth: await buildAuthStatus(),
       region,
@@ -1120,8 +1531,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       credits: buildCreditStatus(),
       rateLimit: buildRateLimitStatus(),
       usage: buildUsageStatus(),
-      signin: buildSigninStatus(),
+      signin: buildSigninStatus(currentAccountId),
       login: buildLoginStatus(),
+      accounts: await buildAccountsStatus(),
+      accountLogin: buildAccountLoginStatus(),
       usageProfile: buildUsageProfileStatus(),
       plan: buildPlanStatus(),
       activity: buildActivityStatus(),
@@ -1159,6 +1572,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
 
   // Prime the catalog once at start so the picker is not empty on first open.
   void (async () => {
+    await ensureState()
     const current = await readNow()
     if (current !== undefined) {
       region = pickRegion(undefined)
@@ -1176,16 +1590,23 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * with the same device code.
    */
   const runAction = async (action: string, body: Record<string, unknown>): Promise<Record<string, unknown>> => {
+    await ensureState()
     switch (action) {
       case 'claim': {
-        const state = await resolveAccountCredential()
+        // A named account claims for itself; without one the selected account
+        // claims, which is what the single-account card has always meant.
+        const accountId = typeof body.accountId === 'string' && body.accountId.length > 0
+          ? body.accountId
+          : await activeAccountId()
+        const state = await resolveAccountCredentialFor(accountId)
         if (state.state !== 'signed-in') {
-          return { ok: false, state: state.state, error: '尚未登录' }
+          return { ok: false, accountId, state: state.state, error: '尚未登录' }
         }
-        const claim = await performClaim(state.credential)
+        const claim = await performClaim(accountId, state.credential)
+        const entry = signinStates.get(accountId)
         return claim === undefined
-          ? { ok: false, error: signinError ?? '签到失败' }
-          : { ok: true, claim, panel: signinPanel }
+          ? { ok: false, accountId, error: entry?.error ?? '签到失败' }
+          : { ok: true, accountId, claim, panel: entry?.panel }
       }
       case 'login-start': {
         const session = await startDeviceLogin(region)
@@ -1222,6 +1643,8 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           catalog.invalidate()
           lastCatalogAtMs = 0
           lastCreditAtMs = 0
+          lastSigninAtMs = 0
+          signinStates.delete(DEFAULT_ACCOUNT_ID)
           void readNow()
           return { ok: true, state: 'signed-in' }
         }
@@ -1232,6 +1655,95 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           return { ok: false, state: result.state, error: result.message }
         }
         return { ok: true, state: result.state }
+      }
+      case 'account-login-start': {
+        // Adding an account never touches the primary credential: the new
+        // account is written to the accounts file and selected only when the
+        // person switches to it.
+        const session = await startDeviceLogin(region)
+        if (session === undefined) {
+          return { ok: false, error: '没有拿到设备码' }
+        }
+        pluginState = { ...pluginState, accountLogin: session }
+        await writePluginState(pluginState)
+        return {
+          ok: true,
+          userCode: session.userCode,
+          verificationUri: session.verificationUri,
+          verificationUriComplete: session.verificationUriComplete,
+          expiresAtMs: session.expiresAtMs,
+        }
+      }
+      case 'account-login-poll': {
+        const session = pluginState.accountLogin
+        if (session === undefined) {
+          return { ok: false, state: 'signed-out', error: '没有待完成的账号登录' }
+        }
+        const result = await pollDeviceLogin(session, region)
+        if (result.state === 'signed-in') {
+          const doc = await readAccountsDocument()
+          const id = newAccountId(doc)
+          const account: StoredAccount = { id, addedAtMs: Date.now(), credential: result.credential }
+          await writeAccountsDocument({ ...doc, accounts: [...doc.accounts, account] })
+          pluginState = { ...pluginState, accountLogin: undefined }
+          await writePluginState(pluginState)
+          // The new account's check-in is read on the next status read; the
+          // active account is left as it was — switching is the user's call.
+          lastSigninAtMs = 0
+          return { ok: true, state: 'signed-in', accountId: id }
+        }
+        if (result.state === 'expired' || result.state === 'denied') {
+          pluginState = { ...pluginState, accountLogin: undefined }
+          await writePluginState(pluginState)
+          return { ok: false, state: result.state, error: result.message }
+        }
+        return { ok: true, state: result.state }
+      }
+      case 'account-remove': {
+        const accountId = typeof body.accountId === 'string' ? body.accountId : ''
+        if (accountId.length === 0 || accountId === DEFAULT_ACCOUNT_ID) {
+          return { ok: false, error: '主账号不能移除' }
+        }
+        const doc = await readAccountsDocument()
+        if (!doc.accounts.some(account => account.id === accountId)) {
+          return { ok: false, error: '账号不存在' }
+        }
+        const wasActive = activeAccountIdFrom(doc) === accountId
+        await writeAccountsDocument({
+          ...doc,
+          ...(wasActive ? { activeId: DEFAULT_ACCOUNT_ID } : {}),
+          accounts: doc.accounts.filter(account => account.id !== accountId),
+        })
+        signinStates.delete(accountId)
+        if (pluginState.claims?.[accountId] !== undefined) {
+          const rest = { ...pluginState.claims }
+          delete rest[accountId]
+          pluginState = { ...pluginState, claims: rest }
+          await writePluginState(pluginState)
+        }
+        if (wasActive) dropActiveCaches()
+        return { ok: true, accountId }
+      }
+      case 'switchAccount': {
+        const accountId = typeof body.accountId === 'string' ? body.accountId : ''
+        if (accountId.length === 0) {
+          return { ok: false, error: '缺少账号标识' }
+        }
+        const doc = await readAccountsDocument()
+        if (accountId !== DEFAULT_ACCOUNT_ID) {
+          const account = doc.accounts.find(entry => entry.id === accountId)
+          if (account === undefined) {
+            return { ok: false, error: '账号不存在' }
+          }
+          if (account.needsLogin === true) {
+            return { ok: false, error: '该账号需要重新登录' }
+          }
+        }
+        // The selection is saved as given; `default` names the primary account.
+        await writeAccountsDocument({ ...doc, activeId: accountId })
+        dropActiveCaches()
+        void readNow()
+        return { ok: true, activeId: accountId }
       }
       case 'pillVisible': {
         // A display choice: it changes nothing about the account and
@@ -1351,7 +1863,6 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * credit endpoint hands it out to the OAuth credential the plugin already
    * holds. It is fetched once and kept for as long as the plugin runs.
    */
-  let planApiKey: string | undefined
   const resolvePlanApiKey = async (): Promise<string> => {
     if (planApiKey !== undefined) return planApiKey
     const account = await resolveAccountCredential()
