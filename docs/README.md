@@ -20,6 +20,7 @@
 | [ACCOUNT-ENDPOINTS.md](ACCOUNT-ENDPOINTS.md) | The account endpoints: the membership answer, the credit ledger, the plan's limit windows, and the usage profile. |
 | [CREDENTIALS.md](CREDENTIALS.md) | Where the login state comes from, and the two paths it can arrive by. |
 | [ERROR-TAXONOMY.md](ERROR-TAXONOMY.md) | How a failure is classified, and why the classification is by shape rather than by code. |
+| [ACCOUNTS.md](ACCOUNTS.md) | The optional multi-account pool: storage beside the primary credential, manual switching, per-account check-in, and the risk notice. |
 
 ## How a measurement is recorded
 

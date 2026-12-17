@@ -35,6 +35,12 @@ export const PLUGIN_CREDENTIAL_FILENAME = '.minimaxcode-auth.json'
 /** The file the plugin's own settings and session live in. */
 export const PLUGIN_STATE_FILENAME = '.minimaxcode-state.json'
 
+/** The file the plugin's extra accounts live in, beside the primary credential. */
+export const PLUGIN_ACCOUNTS_FILENAME = '.minimaxcode-accounts.json'
+
+/** The account id that names the primary sign-in: the single credential file, or the desktop app's login. */
+export const DEFAULT_ACCOUNT_ID = 'default'
+
 /** The credential the plugin obtained for itself. */
 export interface PluginCredential {
   /** The document's shape. */
@@ -98,6 +104,46 @@ export interface PluginState {
   lastClaimPoints?: number
   /** A device login waiting to be authorized. */
   deviceLogin?: DeviceLoginSession
+  /** A device login waiting to be authorized, adding a new account to the pool. */
+  accountLogin?: DeviceLoginSession
+  /** What the last claim answered, keyed by account id. */
+  claims?: Record<string, AccountClaimRecord>
+}
+
+/** What the plugin remembers about one account's last check-in. */
+export interface AccountClaimRecord {
+  /** The day the last claim happened, in the account's time zone. */
+  lastClaimDay?: string
+  /** When the last claim happened, in milliseconds since the epoch. */
+  lastClaimAtMs?: number
+  /** The points the last claim granted. */
+  lastClaimPoints?: number
+  /** Whether the last claim was credited, or the day was already claimed. */
+  lastClaimResult?: number
+}
+
+/** One account held beside the primary one, signed in with its own credential. */
+export interface StoredAccount {
+  /** Stable identifier chosen by the plugin; never derived from the token. */
+  id: string
+  /** Optional display name; the card names an unlabelled account by its position. */
+  label?: string
+  /** When the account was added, in milliseconds since the epoch. */
+  addedAtMs?: number
+  /** The account's own credential. */
+  credential: PluginCredential
+  /** Whether the server refused the credential, so it needs a fresh sign-in. */
+  needsLogin?: boolean
+}
+
+/** The file holding the extra accounts, and which account is selected. */
+export interface AccountsDocument {
+  /** The document's shape. */
+  schemaVersion: number
+  /** The selected account id; absent or `'default'` means the primary account. */
+  activeId?: string
+  /** Every extra account. */
+  accounts: StoredAccount[]
 }
 
 /**
@@ -123,12 +169,36 @@ export function pluginStatePath(env: NodeJS.ProcessEnv = process.env): string {
   return join(dshHome(env), PLUGIN_STATE_FILENAME)
 }
 
+/** Where the plugin's extra accounts live. */
+export function pluginAccountsPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(dshHome(env), PLUGIN_ACCOUNTS_FILENAME)
+}
+
 /** Write a document atomically, readable by its owner only. */
 async function writePrivate(path: string, payload: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.tmp`
   await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
   await rename(temporary, path)
+}
+
+/** Parse a single credential document, refusing anything that is not one. */
+export function parsePluginCredential(document: unknown): PluginCredential | undefined {
+  if (typeof document !== 'object' || document === null) return undefined
+  const record = document as Record<string, unknown>
+  const accessToken = record.accessToken
+  if (typeof accessToken !== 'string' || accessToken.length === 0) return undefined
+  const expiresAtMs = typeof record.expiresAtMs === 'number' ? record.expiresAtMs : undefined
+  return {
+    schemaVersion: typeof record.schemaVersion === 'number' ? record.schemaVersion : 1,
+    clientId: typeof record.clientId === 'string' ? record.clientId : MINIMAX_OAUTH_CLIENT_ID,
+    scopes: Array.isArray(record.scopes) ? record.scopes.filter((s): s is string => typeof s === 'string') : [...MINIMAX_OAUTH_SCOPES],
+    audience: typeof record.audience === 'string' ? record.audience : MINIMAX_OAUTH_AUDIENCE,
+    accessToken,
+    refreshToken: typeof record.refreshToken === 'string' ? record.refreshToken : undefined,
+    expiresAtMs,
+    obtainedAtMs: typeof record.obtainedAtMs === 'number' ? record.obtainedAtMs : undefined,
+  }
 }
 
 /** Read the plugin's own credential. */
@@ -147,21 +217,7 @@ export async function readPluginCredential(
   } catch {
     return undefined
   }
-  if (typeof document !== 'object' || document === null) return undefined
-  const record = document as Record<string, unknown>
-  const accessToken = record.accessToken
-  if (typeof accessToken !== 'string' || accessToken.length === 0) return undefined
-  const expiresAtMs = typeof record.expiresAtMs === 'number' ? record.expiresAtMs : undefined
-  return {
-    schemaVersion: typeof record.schemaVersion === 'number' ? record.schemaVersion : 1,
-    clientId: typeof record.clientId === 'string' ? record.clientId : MINIMAX_OAUTH_CLIENT_ID,
-    scopes: Array.isArray(record.scopes) ? record.scopes.filter((s): s is string => typeof s === 'string') : [...MINIMAX_OAUTH_SCOPES],
-    audience: typeof record.audience === 'string' ? record.audience : MINIMAX_OAUTH_AUDIENCE,
-    accessToken,
-    refreshToken: typeof record.refreshToken === 'string' ? record.refreshToken : undefined,
-    expiresAtMs,
-    obtainedAtMs: typeof record.obtainedAtMs === 'number' ? record.obtainedAtMs : undefined,
-  }
+  return parsePluginCredential(document)
 }
 
 /** Write the plugin's own credential. */
@@ -176,6 +232,66 @@ export async function writePluginCredential(
 export async function deletePluginCredential(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const { rm } = await import('node:fs/promises')
   await rm(pluginCredentialPath(env), { force: true })
+}
+
+/** An empty pool: what a machine that never added an account reads. */
+export function emptyAccountsDocument(): AccountsDocument {
+  return { schemaVersion: 1, accounts: [] }
+}
+
+/** Read the extra accounts, refusing any entry that is not a whole account. */
+export async function readAccountsDocument(env: NodeJS.ProcessEnv = process.env): Promise<AccountsDocument> {
+  let text: string
+  try {
+    text = await readFile(pluginAccountsPath(env), 'utf8')
+  } catch {
+    return emptyAccountsDocument()
+  }
+  let document: unknown
+  try {
+    document = JSON.parse(text)
+  } catch {
+    return emptyAccountsDocument()
+  }
+  if (typeof document !== 'object' || document === null) return emptyAccountsDocument()
+  const record = document as Record<string, unknown>
+  const accounts: StoredAccount[] = []
+  if (Array.isArray(record.accounts)) {
+    for (const entry of record.accounts) {
+      if (typeof entry !== 'object' || entry === null) continue
+      const value = entry as Record<string, unknown>
+      const id = value.id
+      // `default` names the primary account, so an extra account may not take it.
+      if (typeof id !== 'string' || id.length === 0 || id === DEFAULT_ACCOUNT_ID) continue
+      const credential = parsePluginCredential(value.credential)
+      if (credential === undefined) continue
+      accounts.push({
+        id,
+        ...(typeof value.label === 'string' && value.label.length > 0 ? { label: value.label } : {}),
+        ...(typeof value.addedAtMs === 'number' ? { addedAtMs: value.addedAtMs } : {}),
+        credential,
+        ...(value.needsLogin === true ? { needsLogin: true } : {}),
+      })
+    }
+  }
+  const activeId = typeof record.activeId === 'string' && record.activeId.length > 0 ? record.activeId : undefined
+  return {
+    schemaVersion: typeof record.schemaVersion === 'number' ? record.schemaVersion : 1,
+    ...(activeId === undefined ? {} : { activeId }),
+    accounts,
+  }
+}
+
+/** Write the extra accounts, readable by their owner only. */
+export async function writeAccountsDocument(
+  document: AccountsDocument,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  await writePrivate(pluginAccountsPath(env), {
+    schemaVersion: document.schemaVersion,
+    ...(document.activeId === undefined ? {} : { activeId: document.activeId }),
+    accounts: document.accounts,
+  })
 }
 
 /** Read the plugin's own state. */
@@ -194,21 +310,9 @@ export async function readPluginState(env: NodeJS.ProcessEnv = process.env): Pro
   }
   if (typeof document !== 'object' || document === null) return { schemaVersion: 1, autoCheckin: false }
   const record = document as Record<string, unknown>
-  const session = record.deviceLogin
-  const deviceLogin = typeof session === 'object' && session !== null
-    ? (() => {
-        const value = session as Record<string, unknown>
-        if (typeof value.deviceCode !== 'string' || typeof value.codeVerifier !== 'string') return undefined
-        return {
-          deviceCode: value.deviceCode,
-          codeVerifier: value.codeVerifier,
-          userCode: typeof value.userCode === 'string' ? value.userCode : '',
-          verificationUri: typeof value.verificationUri === 'string' ? value.verificationUri : '',
-          verificationUriComplete: typeof value.verificationUriComplete === 'string' ? value.verificationUriComplete : '',
-          expiresAtMs: typeof value.expiresAtMs === 'number' ? value.expiresAtMs : 0,
-        }
-      })()
-    : undefined
+  const deviceLogin = parseDeviceLoginSession(record.deviceLogin)
+  const accountLogin = parseDeviceLoginSession(record.accountLogin)
+  const claims = parseAccountClaims(record.claims)
   return {
     schemaVersion: typeof record.schemaVersion === 'number' ? record.schemaVersion : 1,
     autoCheckin: record.autoCheckin === true,
@@ -223,7 +327,42 @@ export async function readPluginState(env: NodeJS.ProcessEnv = process.env): Pro
     lastClaimAtMs: typeof record.lastClaimAtMs === 'number' ? record.lastClaimAtMs : undefined,
     lastClaimPoints: typeof record.lastClaimPoints === 'number' ? record.lastClaimPoints : undefined,
     deviceLogin,
+    ...(accountLogin === undefined ? {} : { accountLogin }),
+    ...(claims === undefined ? {} : { claims }),
   }
+}
+
+/** Parse a pending device login, refusing anything that is not a session. */
+function parseDeviceLoginSession(session: unknown): DeviceLoginSession | undefined {
+  if (typeof session !== 'object' || session === null) return undefined
+  const value = session as Record<string, unknown>
+  if (typeof value.deviceCode !== 'string' || typeof value.codeVerifier !== 'string') return undefined
+  return {
+    deviceCode: value.deviceCode,
+    codeVerifier: value.codeVerifier,
+    userCode: typeof value.userCode === 'string' ? value.userCode : '',
+    verificationUri: typeof value.verificationUri === 'string' ? value.verificationUri : '',
+    verificationUriComplete: typeof value.verificationUriComplete === 'string' ? value.verificationUriComplete : '',
+    expiresAtMs: typeof value.expiresAtMs === 'number' ? value.expiresAtMs : 0,
+  }
+}
+
+/** Parse the per-account check-in record, dropping entries that carry no day. */
+function parseAccountClaims(value: unknown): Record<string, AccountClaimRecord> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const claims: Record<string, AccountClaimRecord> = {}
+  for (const [id, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const record = entry as Record<string, unknown>
+    if (typeof record.lastClaimDay !== 'string' && typeof record.lastClaimAtMs !== 'number') continue
+    claims[id] = {
+      ...(typeof record.lastClaimDay === 'string' ? { lastClaimDay: record.lastClaimDay } : {}),
+      ...(typeof record.lastClaimAtMs === 'number' ? { lastClaimAtMs: record.lastClaimAtMs } : {}),
+      ...(typeof record.lastClaimPoints === 'number' ? { lastClaimPoints: record.lastClaimPoints } : {}),
+      ...(typeof record.lastClaimResult === 'number' ? { lastClaimResult: record.lastClaimResult } : {}),
+    }
+  }
+  return Object.keys(claims).length === 0 ? undefined : claims
 }
 
 /** Write the plugin's own state. */

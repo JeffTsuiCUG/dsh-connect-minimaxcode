@@ -16,7 +16,7 @@ permissions:
 jobs:
   check:
     # Two host lines, one matrix. This plugin supports DSH 0.2.2-rc.5 (the
-    # floor) and DSH 0.3.0-rc.1, and the code has to hold on both: 0.3.0
+    # floor) and DSH 0.3.0-rc.3, and the code has to hold on both: 0.3.0
     # renamed a field on the resolved route profile and added a required
     # divisor, so a build against one line alone would not prove the other.
     #
@@ -35,10 +35,10 @@ jobs:
             cordis: 4.1.0
             schemastery: 3.19.0
             label: 0.2.2-rc.5 (floor)
-          - version: 0.3.0-rc.1
-            cordis: 4.2.0
-            schemastery: 3.20.0
-            label: 0.3.0-rc.1
+          - version: 0.3.0-rc.3
+            cordis: 4.2.1
+            schemastery: 3.20.1
+            label: 0.3.0-rc.3
     steps:
       - uses: actions/checkout@v7
 

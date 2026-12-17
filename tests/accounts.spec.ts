@@ -1,0 +1,634 @@
+/**
+ * The account pool: extra accounts stored beside the primary one, manual
+ * switching, and the per-account daily check-in.
+ *
+ * The first rule of the pool is that a single-account installation notices
+ * nothing: the primary credential file, the desktop app's login and the
+ * one-account status document all behave exactly as before. These cases pin
+ * that, then pin the pool itself — adding an account never overwrites the
+ * primary one, switching changes which credential every request carries, and
+ * every account is read and claimed for its own check-in.
+ */
+
+import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
+import { existsSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { Context } from '@deepseek-ai/cordis'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { apply, inject, name } from '../src/index.ts'
+import {
+  DEFAULT_ACCOUNT_ID,
+  PLUGIN_ACCOUNTS_FILENAME,
+  PLUGIN_CREDENTIAL_FILENAME,
+  PLUGIN_STATE_FILENAME,
+  pluginAccountsPath,
+  readAccountsDocument,
+  readPluginCredential,
+  readPluginState,
+  writeAccountsDocument,
+  writePluginCredential,
+  type PluginCredential,
+} from '../src/credentials.ts'
+import { MINIMAX_ACTION_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, type StatusDocument } from '../src/status-route.ts'
+import { SIGNIN_DAY_STATUS, localDay } from '../src/signin.ts'
+
+const plugin = { name, inject, apply }
+
+function credential(accessToken: string, overrides: Partial<PluginCredential> = {}): PluginCredential {
+  return {
+    schemaVersion: 1,
+    clientId: 'mcode-public',
+    scopes: ['agent.default'],
+    audience: 'agent-backend',
+    accessToken,
+    refreshToken: `refresh_${accessToken}`,
+    expiresAtMs: Date.now() + 60 * 60 * 1000,
+    obtainedAtMs: Date.now() - 60 * 1000,
+    ...overrides,
+  }
+}
+
+function signinPanel(todayStatus: number): unknown {
+  return {
+    data: {
+      scene: 3,
+      days: [1, 2, 3, 4, 5, 6, 7].map(n => ({
+        day_no: n,
+        points: 400,
+        bonus_points: 0,
+        status: n === 3 ? todayStatus : (n < 3 ? SIGNIN_DAY_STATUS.claimed : SIGNIN_DAY_STATUS.upcoming),
+        is_today: n === 3,
+      })),
+    },
+    base_resp: { status_code: 0, status_msg: 'ok' },
+  }
+}
+
+interface Asked {
+  url: string
+  method: string
+  token?: string
+  body?: string
+}
+
+interface Answer {
+  status: number
+  json: unknown
+}
+
+function tokenOf(init: { headers?: Record<string, string> } | undefined): string | undefined {
+  const value = init?.headers?.authorization ?? init?.headers?.Authorization
+  if (typeof value !== 'string') return undefined
+  return value.replace(/^Bearer\s+/i, '')
+}
+
+/** The answers every endpoint gives unless a case overrides one. */
+function defaultAnswer(url: string, token: string | undefined): Answer {
+  if (url.includes('/oauth2/device/code')) {
+    return {
+      status: 200,
+      json: {
+        device_code: 'dev_second',
+        user_code: 'ABCD-EFGH',
+        verification_uri: 'https://account.minimax.cn/oauth-authorize',
+        verification_uri_complete: 'https://account.minimax.cn/oauth-authorize?user_code=ABCD-EFGH',
+        expires_in: 300,
+        interval: 3,
+      },
+    }
+  }
+  if (url.includes('/oauth2/token')) {
+    return {
+      status: 200,
+      json: { access_token: 'mmoat_added', refresh_token: 'refresh_added', expires_in: 3600 },
+    }
+  }
+  if (url.includes('/signin/status')) {
+    // The added account has already claimed today; every other account can claim.
+    const claimed = token === 'mmoat_added' || token === 'mmoat_backup'
+    return { status: 200, json: signinPanel(claimed ? SIGNIN_DAY_STATUS.claimed : SIGNIN_DAY_STATUS.claimable) }
+  }
+  if (url.includes('/signin/claim')) {
+    return {
+      status: 200,
+      json: {
+        data: { claim_id: 'claim_1', claim_result: 1, day_no: 3, points: 400, expire_at_ms: 1_800_000_000_000 },
+        base_resp: { status_code: 0, status_msg: 'ok' },
+      },
+    }
+  }
+  if (url.includes('/mavis/api/v1/models')) return { status: 200, json: { version: '1.0', providers: [] } }
+  if (url.includes('get_membership_info')) {
+    return {
+      status: 200,
+      json: {
+        base_resp: { status_code: 0 },
+        has_token_plan: true,
+        token_plan_tier: 'Go',
+        token_plan_expires_at: 1_800_000_000_000,
+        op_credit_summary: { total_remaining_amount: '100', purchased_remaining_amount: '0', free_remaining_amount: '100' },
+      },
+    }
+  }
+  if (url.includes('/credit/details')) return { status: 200, json: { details: [] } }
+  if (url.includes('/reset_card/list')) return { status: 200, json: { cards: [], total: 0 } }
+  if (url.includes('/token_plan/usage_summary')) return { status: 200, json: {} }
+  if (url.includes('/token_plan_credit')) {
+    return { status: 200, json: { api_key: 'sk-cp-test', base_resp: { status_code: 0, status_msg: 'success' } } }
+  }
+  return { status: 200, json: {} }
+}
+
+function stubFetch(overrides: (url: string, token: string | undefined) => Answer | undefined = () => undefined): Asked[] {
+  const asked: Asked[] = []
+  const impl = async (input: unknown, init?: { method?: string; body?: string; headers?: Record<string, string> }) => {
+    const url = typeof input === 'string' ? input : String((input as { url?: string })?.url ?? input)
+    const token = tokenOf(init)
+    asked.push({
+      url,
+      method: init?.method ?? 'GET',
+      ...(token === undefined ? {} : { token }),
+      ...(init?.body === undefined ? {} : { body: init.body }),
+    })
+    const answer = overrides(url, token) ?? defaultAnswer(url, token)
+    return {
+      ok: answer.status >= 200 && answer.status < 300,
+      status: answer.status,
+      json: async () => answer.json,
+      text: async () => JSON.stringify(answer.json),
+    }
+  }
+  vi.stubGlobal('fetch', impl)
+  return asked
+}
+
+async function freshDir(): Promise<string> {
+  return mkdtemp(join(tmpdir(), 'mmx-accounts-'))
+}
+
+/** Write the primary account's credential file, as the plugin's own sign-in does. */
+async function writePrimary(dir: string, token = 'mmoat_primary'): Promise<void> {
+  await writePluginCredential(credential(token), { DSH_HOME: dir })
+}
+
+/** Seed an extra account into the accounts file. */
+async function seedExtra(
+  dir: string,
+  id: string,
+  token: string,
+  options: { active?: boolean; needsLogin?: boolean; credential?: Partial<PluginCredential> } = {},
+): Promise<void> {
+  const existing = await readAccountsDocument({ DSH_HOME: dir })
+  const accounts = [
+    ...existing.accounts.filter(account => account.id !== id),
+    {
+      id,
+      addedAtMs: Date.now(),
+      credential: credential(token, options.credential ?? {}),
+      ...(options.needsLogin === true ? { needsLogin: true } : {}),
+    },
+  ]
+  await writeAccountsDocument({
+    schemaVersion: 1,
+    ...(options.active === true ? { activeId: id } : {}),
+    accounts,
+  }, { DSH_HOME: dir })
+}
+
+interface Mounted {
+  status: () => Promise<StatusDocument>
+  action: (action: string, body?: Record<string, unknown>) => Promise<Record<string, unknown>>
+  generate: (body: Record<string, unknown>) => Promise<Record<string, unknown>>
+}
+
+/** Mount the plugin and return callers for its two routes. */
+async function mount(dir: string): Promise<Mounted> {
+  process.env.DSH_HOME = dir
+  // A data directory with no desktop app sign-in keeps the primary account
+  // the plugin's own credential, as the cases below describe.
+  process.env.MINIMAX_DATA_DIR = join(dir, 'app-data')
+  const handlers = new Map<string, (req: unknown, res: unknown) => unknown>()
+  const ctx = new Context()
+  ctx.reflect.provide('llm', { registerAdapter: () => vi.fn() } as never)
+  ctx.reflect.provide('webServer', {
+    register: ({ path, handler }: { path: string; handler: (req: unknown, res: unknown) => unknown }) => {
+      handlers.set(path, handler)
+      return () => handlers.delete(path)
+    },
+  } as never)
+  await ctx.plugin(plugin, undefined)
+  // The startup prime reads the state and the catalog; let it settle.
+  await new Promise(resolve => setTimeout(resolve, 30))
+
+  const invoke = async (handler: (req: unknown, res: unknown) => unknown, req: unknown): Promise<Record<string, unknown>> => {
+    let body = ''
+    await handler(req, {
+      writeHead: () => {},
+      end: (text: string) => { body = text },
+    })
+    return JSON.parse(body) as Record<string, unknown>
+  }
+
+  return {
+    status: async () => {
+      const handler = handlers.get(MINIMAX_STATUS_PATH)
+      expect(handler, 'the status route was not registered').toBeTypeOf('function')
+      return await invoke(handler!, { headers: { host: '127.0.0.1:19387' } }) as unknown as StatusDocument
+    },
+    action: async (actionName: string, body: Record<string, unknown> = {}) => {
+      const handler = handlers.get(MINIMAX_ACTION_PATH)
+      expect(handler, 'the action route was not registered').toBeTypeOf('function')
+      return await invoke(handler!, {
+        method: 'POST',
+        headers: { host: '127.0.0.1:19387', 'content-type': 'application/json' },
+        url: `${MINIMAX_ACTION_PATH}?action=${encodeURIComponent(actionName)}`,
+        async *[Symbol.asyncIterator]() {
+          yield JSON.stringify(body)
+        },
+      })
+    },
+    generate: async (body: Record<string, unknown>) => {
+      const handler = handlers.get(MINIMAX_GENERATE_PATH)
+      expect(handler, 'the generate route was not registered').toBeTypeOf('function')
+      return await invoke(handler!, {
+        method: 'POST',
+        headers: { host: '127.0.0.1:19387', 'content-type': 'application/json' },
+        url: MINIMAX_GENERATE_PATH,
+        async *[Symbol.asyncIterator]() {
+          yield JSON.stringify(body)
+        },
+      })
+    },
+  }
+}
+
+const originalHome = process.env.DSH_HOME
+const originalDataDir = process.env.MINIMAX_DATA_DIR
+
+afterEach(() => {
+  vi.unstubAllGlobals()
+  if (originalHome === undefined) delete process.env.DSH_HOME
+  else process.env.DSH_HOME = originalHome
+  if (originalDataDir === undefined) delete process.env.MINIMAX_DATA_DIR
+  else process.env.MINIMAX_DATA_DIR = originalDataDir
+})
+
+describe('the accounts file', () => {
+  it('is empty when no account was ever added', async () => {
+    const env = { DSH_HOME: await freshDir() } as NodeJS.ProcessEnv
+    expect(await readAccountsDocument(env)).toEqual({ schemaVersion: 1, accounts: [] })
+    expect(existsSync(pluginAccountsPath(env))).toBe(false)
+  })
+
+  it('round-trips extra accounts and the selected account', async () => {
+    const env = { DSH_HOME: await freshDir() } as NodeJS.ProcessEnv
+    await writeAccountsDocument({
+      schemaVersion: 1,
+      activeId: 'acct_backup',
+      accounts: [{
+        id: 'acct_backup',
+        label: '备用',
+        addedAtMs: 1_700_000_000_000,
+        credential: credential('mmoat_backup'),
+        needsLogin: true,
+      }],
+    }, env)
+    const read = await readAccountsDocument(env)
+    expect(read.activeId).toBe('acct_backup')
+    expect(read.accounts).toHaveLength(1)
+    expect(read.accounts[0]).toMatchObject({
+      id: 'acct_backup',
+      label: '备用',
+      addedAtMs: 1_700_000_000_000,
+      needsLogin: true,
+    })
+    expect(read.accounts[0]?.credential.accessToken).toBe('mmoat_backup')
+  })
+
+  it('drops an entry that is not a whole account, keeping the valid ones', async () => {
+    const dir = await freshDir()
+    const env = { DSH_HOME: dir } as NodeJS.ProcessEnv
+    await writeFile(join(dir, PLUGIN_ACCOUNTS_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      accounts: [
+        { id: DEFAULT_ACCOUNT_ID, credential: credential('mmoat_reserved') },
+        { id: '', credential: credential('mmoat_empty_id') },
+        { id: 'acct_ok', credential: credential('mmoat_ok') },
+        { id: 'acct_no_credential' },
+      ],
+    }), 'utf8')
+    const read = await readAccountsDocument(env)
+    expect(read.accounts.map(account => account.id)).toEqual(['acct_ok'])
+  })
+
+  it('leaves the primary credential file alone', async () => {
+    const dir = await freshDir()
+    const env = { DSH_HOME: dir } as NodeJS.ProcessEnv
+    await writePrimary(dir, 'mmoat_primary')
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup')
+    expect((await readPluginCredential(env))?.accessToken).toBe('mmoat_primary')
+    expect((await readAccountsDocument(env)).accounts.map(account => account.credential.accessToken))
+      .toEqual(['mmoat_backup'])
+  })
+})
+
+describe('a single-account installation', () => {
+  it('behaves exactly as before: one primary account, one claim, no accounts file', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    const asked = stubFetch()
+    const { status, action } = await mount(dir)
+
+    const doc = await status()
+    expect(doc.state).toBe('signed-in')
+    expect(doc.login?.source).toBe('plugin')
+    expect(doc.accounts).toHaveLength(1)
+    expect(doc.accounts?.[0]).toMatchObject({
+      id: DEFAULT_ACCOUNT_ID,
+      active: true,
+      source: 'plugin',
+      state: 'signed-in',
+    })
+    expect(doc.accounts?.[0]?.signin?.claimableToday).toBe(true)
+    expect(doc.signin?.today?.claimable).toBe(true)
+
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(true)
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.lastClaimDay).toBe(localDay())
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.lastClaimDay).toBe(localDay())
+
+    // Every request that carried an account token carried the primary account's.
+    // (The open-platform plan key is a separate bearer and not an account token.)
+    const tokens = new Set(asked.map(call => call.token).filter(token => token?.startsWith('mmoat_')))
+    expect([...tokens]).toEqual(['mmoat_primary'])
+    // And no accounts file was ever created for a machine that added none.
+    expect(existsSync(pluginAccountsPath({ DSH_HOME: dir }))).toBe(false)
+  })
+})
+
+describe('the account pool', () => {
+  it('adds a second account by device login without touching the primary one', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    stubFetch()
+    const { status, action } = await mount(dir)
+
+    const started = await action('account-login-start')
+    expect(started.ok).toBe(true)
+    expect(started.userCode).toBe('ABCD-EFGH')
+    const pending = await status()
+    expect(pending.accountLogin?.state).toBe('pending')
+    expect(pending.accountLogin?.userCode).toBe('ABCD-EFGH')
+    // Nothing joins the pool until the person has confirmed in the browser.
+    expect(pending.accounts).toHaveLength(1)
+
+    const polled = await action('account-login-poll') as { ok: boolean; state?: string; accountId?: string }
+    expect(polled.ok).toBe(true)
+    expect(polled.state).toBe('signed-in')
+    expect(typeof polled.accountId).toBe('string')
+
+    const stored = await readAccountsDocument({ DSH_HOME: dir })
+    expect(stored.accounts).toHaveLength(1)
+    expect(stored.accounts[0]?.id).toBe(polled.accountId)
+    expect(stored.accounts[0]?.credential.accessToken).toBe('mmoat_added')
+    expect(stored.activeId ?? DEFAULT_ACCOUNT_ID).toBe(DEFAULT_ACCOUNT_ID)
+    // The primary credential file is exactly what it was.
+    expect((await readPluginCredential({ DSH_HOME: dir }))?.accessToken).toBe('mmoat_primary')
+    // The pending login is cleared once it has landed.
+    expect((await readPluginState({ DSH_HOME: dir })).accountLogin).toBeUndefined()
+
+    const after = await status()
+    expect(after.accountLogin).toBeUndefined()
+    expect(after.accounts?.map(account => account.id)).toEqual([DEFAULT_ACCOUNT_ID, polled.accountId])
+    expect(after.accounts?.[0]?.active).toBe(true)
+    expect(after.accounts?.[1]?.active).toBe(false)
+    expect(after.accounts?.[1]?.state).toBe('signed-in')
+    // The added account's check-in is its own: its panel says today is claimed.
+    expect(after.accounts?.[1]?.signin?.claimedToday).toBe(true)
+    // The primary account is still the one requests use.
+    expect(after.login?.source).toBe('plugin')
+  })
+
+  it('sends requests with the selected account and switches back on request', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup')
+    const asked = stubFetch()
+    const { status, action } = await mount(dir)
+
+    await status()
+    expect(asked.filter(call => call.url.includes('get_membership_info')).at(-1)?.token).toBe('mmoat_primary')
+
+    const switched = await action('switchAccount', { accountId: 'acct_backup' })
+    expect(switched).toMatchObject({ ok: true, activeId: 'acct_backup' })
+    const doc = await status()
+    expect(doc.accounts?.find(account => account.id === 'acct_backup')?.active).toBe(true)
+    expect(doc.accounts?.find(account => account.id === DEFAULT_ACCOUNT_ID)?.active).toBe(false)
+    expect(asked.filter(call => call.url.includes('get_membership_info')).at(-1)?.token).toBe('mmoat_backup')
+    expect((await readAccountsDocument({ DSH_HOME: dir })).activeId).toBe('acct_backup')
+
+    const back = await action('switchAccount', { accountId: DEFAULT_ACCOUNT_ID })
+    expect(back).toMatchObject({ ok: true, activeId: DEFAULT_ACCOUNT_ID })
+    await status()
+    expect(asked.filter(call => call.url.includes('get_membership_info')).at(-1)?.token).toBe('mmoat_primary')
+  })
+
+  it('drops the cached open-platform key when the selected account changes', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup')
+    const asked = stubFetch()
+    const { status, action, generate } = await mount(dir)
+
+    // The first generation attempt fetches the open-platform key with the
+    // active account's credential and keeps it for the session.
+    await generate({ kind: 'image', prompt: 'a cat' })
+    expect(asked.filter(call => call.url.includes('/token_plan_credit')).at(-1)?.token).toBe('mmoat_primary')
+
+    await action('switchAccount', { accountId: 'acct_backup' })
+    await status()
+    const before = asked.filter(call => call.url.includes('/token_plan_credit')).length
+    await generate({ kind: 'image', prompt: 'a cat' })
+    const after = asked.filter(call => call.url.includes('/token_plan_credit'))
+    // A fresh key is fetched — the first account's key must not pay for the
+    // second account's picture — and it is fetched with the new account's token.
+    expect(after.length).toBe(before + 1)
+    expect(after.at(-1)?.token).toBe('mmoat_backup')
+  })
+
+  it('refuses to select an account that is missing or needs a new sign-in', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_revoked', 'mmoat_revoked', { needsLogin: true })
+    stubFetch()
+    const { action } = await mount(dir)
+
+    expect(await action('switchAccount', { accountId: 'acct_missing' })).toMatchObject({ ok: false })
+    expect(await action('switchAccount', { accountId: 'acct_revoked' })).toMatchObject({ ok: false, error: '该账号需要重新登录' })
+    expect(await action('switchAccount', {})).toMatchObject({ ok: false })
+  })
+
+  it('removes an extra account and hands the selection back to the primary one', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup', { active: true })
+    stubFetch()
+    const { status, action } = await mount(dir)
+
+    const before = await status()
+    expect(before.accounts?.find(account => account.id === 'acct_backup')?.active).toBe(true)
+
+    const removed = await action('account-remove', { accountId: 'acct_backup' })
+    expect(removed).toMatchObject({ ok: true, accountId: 'acct_backup' })
+    const stored = await readAccountsDocument({ DSH_HOME: dir })
+    expect(stored.accounts).toHaveLength(0)
+    const after = await status()
+    expect(after.accounts?.map(account => account.id)).toEqual([DEFAULT_ACCOUNT_ID])
+    expect(after.accounts?.[0]?.active).toBe(true)
+    expect(after.login?.source).toBe('plugin')
+
+    // The primary account is not the pool's to remove.
+    expect(await action('account-remove', { accountId: DEFAULT_ACCOUNT_ID })).toMatchObject({ ok: false, error: '主账号不能移除' })
+    expect(await action('account-remove', { accountId: 'acct_missing' })).toMatchObject({ ok: false, error: '账号不存在' })
+  })
+
+  it('marks one refused extra account as needing a sign-in without touching the others', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup', {
+      active: true,
+      // Expired, so the next resolution has to refresh it.
+      credential: { expiresAtMs: Date.now() - 60_000 },
+    })
+    stubFetch((url, token) => {
+      if (url.includes('/oauth2/token') && token === undefined) return { status: 400, json: { error: 'invalid_grant' } }
+      return undefined
+    })
+    const { status } = await mount(dir)
+    const doc = await status()
+
+    const stored = await readAccountsDocument({ DSH_HOME: dir })
+    expect(stored.accounts.find(account => account.id === 'acct_backup')?.needsLogin).toBe(true)
+    expect(stored.activeId ?? DEFAULT_ACCOUNT_ID).toBe(DEFAULT_ACCOUNT_ID)
+    // The primary account is untouched and is what the status now describes.
+    expect((await readPluginCredential({ DSH_HOME: dir }))?.accessToken).toBe('mmoat_primary')
+    expect(doc.state).toBe('signed-in')
+    const primary = doc.accounts?.find(account => account.id === DEFAULT_ACCOUNT_ID)
+    const refused = doc.accounts?.find(account => account.id === 'acct_backup')
+    expect(primary).toMatchObject({ active: true, state: 'signed-in' })
+    expect(refused).toMatchObject({ active: false, state: 'signed-out', needsLogin: true })
+  })
+
+  it('marks an extra account refused by the account API as needing a sign-in, falling back to the primary account', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup', { active: true })
+    const asked = stubFetch((url, token) => {
+      if (token === 'mmoat_backup' && url.includes('get_membership_info')) return { status: 401, json: { code: 401, message: 'auth failed' } }
+      return undefined
+    })
+    const { status } = await mount(dir)
+    const doc = await status()
+
+    const stored = await readAccountsDocument({ DSH_HOME: dir })
+    expect(stored.accounts.find(account => account.id === 'acct_backup')?.needsLogin).toBe(true)
+    expect(stored.activeId ?? DEFAULT_ACCOUNT_ID).toBe(DEFAULT_ACCOUNT_ID)
+    expect(doc.state).toBe('signed-in')
+    expect(doc.accounts?.find(account => account.id === 'acct_backup')).toMatchObject({ needsLogin: true, state: 'signed-out' })
+    expect(doc.accounts?.find(account => account.id === DEFAULT_ACCOUNT_ID)).toMatchObject({ active: true, state: 'signed-in' })
+    // The refused token was dropped; the primary credential is intact.
+    expect((await readPluginCredential({ DSH_HOME: dir }))?.accessToken).toBe('mmoat_primary')
+    expect(asked.some(call => call.token === 'mmoat_primary')).toBe(true)
+  })
+
+  it('reports a refused primary credential on its own row without hiding the selected extra account', async () => {
+    const dir = await freshDir()
+    // The primary credential is expired and its refresh token is spent; the
+    // selected extra account is healthy.
+    await writePluginCredential(credential('mmoat_primary', { expiresAtMs: Date.now() - 60_000 }), { DSH_HOME: dir })
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup', { active: true })
+    stubFetch((url, token) => {
+      if (url.includes('/oauth2/token') && token === undefined) return { status: 400, json: { error: 'invalid_grant' } }
+      return undefined
+    })
+    const { status } = await mount(dir)
+    const doc = await status()
+
+    const stored = await readAccountsDocument({ DSH_HOME: dir })
+    expect(stored.accounts.find(account => account.id === 'acct_backup')?.needsLogin).toBeUndefined()
+    expect(stored.activeId).toBe('acct_backup')
+    // The selected extra account still answers the card.
+    expect(doc.state).toBe('signed-in')
+    expect(doc.login?.source).toBe('plugin')
+    expect(doc.accounts?.find(account => account.id === 'acct_backup')).toMatchObject({ active: true, state: 'signed-in' })
+    // The primary credential file is gone and its row says a sign-in is needed.
+    expect(existsSync(join(dir, PLUGIN_CREDENTIAL_FILENAME))).toBe(false)
+    expect(doc.accounts?.find(account => account.id === DEFAULT_ACCOUNT_ID)).toMatchObject({ active: false, state: 'signed-out', needsLogin: true })
+  })
+})
+
+describe('the per-account check-in', () => {
+  it('reads and claims each account with its own credential', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup')
+    const asked = stubFetch()
+    const { status, action } = await mount(dir)
+
+    const doc = await status()
+    const primary = doc.accounts?.find(account => account.id === DEFAULT_ACCOUNT_ID)
+    const backup = doc.accounts?.find(account => account.id === 'acct_backup')
+    // Each panel was read with its own account's token.
+    const panels = asked.filter(call => call.url.includes('/signin/status'))
+    expect(panels.map(call => call.token).sort()).toEqual(['mmoat_backup', 'mmoat_primary'])
+    // The stub marks the backup account as already claimed today, the
+    // primary account as claimable: the summary is per account.
+    expect(primary?.signin?.claimableToday).toBe(true)
+    expect(backup?.signin?.claimedToday).toBe(true)
+
+    // Claiming for the backup account sends the backup account's token and
+    // records the day under that account only.
+    const claimedBackup = await action('claim', { accountId: 'acct_backup' })
+    expect(claimedBackup.ok).toBe(true)
+    const claimCalls = asked.filter(call => call.url.includes('/signin/claim'))
+    expect(claimCalls.at(-1)?.token).toBe('mmoat_backup')
+    let state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.['acct_backup']?.lastClaimDay).toBe(localDay())
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]).toBeUndefined()
+
+    // And the primary account claims with its own token, under its own id.
+    const claimedPrimary = await action('claim', { accountId: DEFAULT_ACCOUNT_ID })
+    expect(claimedPrimary.ok).toBe(true)
+    expect(asked.filter(call => call.url.includes('/signin/claim')).at(-1)?.token).toBe('mmoat_primary')
+    state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.lastClaimDay).toBe(localDay())
+    expect(state.lastClaimDay).toBe(localDay())
+  })
+
+  it('auto-checkin claims every account once a day and skips a day already claimed', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedExtra(dir, 'acct_backup', 'mmoat_backup')
+    // Turn the automatic claim on before the plugin mounts.
+    await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({ schemaVersion: 1, autoCheckin: true }), 'utf8')
+    // Both accounts can claim today for this case.
+    const asked = stubFetch((url, token) => {
+      if (url.includes('/signin/status')) return { status: 200, json: signinPanel(SIGNIN_DAY_STATUS.claimable) }
+      return undefined
+    })
+    const { status } = await mount(dir)
+
+    await status()
+    const claims = asked.filter(call => call.url.includes('/signin/claim'))
+    expect(claims.map(call => call.token).sort()).toEqual(['mmoat_backup', 'mmoat_primary'])
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.lastClaimDay).toBe(localDay())
+    expect(state.claims?.['acct_backup']?.lastClaimDay).toBe(localDay())
+
+    // A second read the same day does not claim again for either account.
+    await status()
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(2)
+  })
+})

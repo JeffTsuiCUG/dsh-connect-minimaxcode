@@ -16,7 +16,7 @@ allowBuilds:
 # The host versions this plugin is built and tested against.
 #
 # This plugin supports two host lines, and the code has to hold on both of
-# them: DSH 0.2.2-rc.5 (the floor) and DSH 0.3.0-rc.1 (the newer line). The
+# them: DSH 0.2.2-rc.5 (the floor) and DSH 0.3.0-rc.3 (the newer line). The
 # OVERRIDES pin the host packages here so that the working tree resolves ONE
 # line at a time, which a peer range alone cannot do.
 #
@@ -28,8 +28,8 @@ allowBuilds:
 #
 # cordis and schemastery are pinned here too, and for a second reason: each
 # host line asks for its OWN pair (0.2.2-rc.5 wants cordis ~4.1.0 and
-# schemastery ~3.19.0; 0.3.0-rc.1 wants cordis ~4.2.0 and schemastery
-# ~3.20.0). Left to resolve on their own, the two lines would share one pair
+# schemastery ~3.19.0; 0.3.0-rc.3 wants cordis ~4.2.1 and schemastery
+# ~3.20.1). Left to resolve on their own, the two lines would share one pair
 # and the floor host's own peer would go UNMET — which is how two copies of
 # the host end up in one tree.
 #

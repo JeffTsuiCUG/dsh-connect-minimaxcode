@@ -88,6 +88,47 @@ export interface LoginStatus {
   expiresAtMs?: number
 }
 
+/** One account in the pool, as the card reads it. */
+export interface AccountStatus {
+  /** `'default'` for the primary account, or the extra account's id. */
+  id: string
+  /** Optional display name; the card names an unlabelled account by its position. */
+  label?: string
+  /** Whether this is the account requests are sent with. */
+  active: boolean
+  /** Where this account's credential came from. */
+  source: 'plugin' | 'desktop-app' | 'none'
+  /** Whether the server refused the credential, so a fresh sign-in is needed. */
+  needsLogin?: boolean
+  /** Whether the account currently holds a usable credential. */
+  state: 'signed-in' | 'expired' | 'signed-out'
+  /** Whole days until expiry, when known. */
+  daysRemaining?: number
+  /** When the credential expires, in milliseconds since the epoch. */
+  expiresAtMs?: number
+  /** Traffic-light state for the expiry warning. */
+  expiry?: 'healthy' | 'expiring' | 'expired'
+  /** What this account's check-in looks like right now. */
+  signin?: {
+    /** Whether today can be claimed for this account. */
+    claimableToday?: boolean
+    /** Whether today is already claimed for this account. */
+    claimedToday?: boolean
+    /** The day the last claim happened. */
+    lastClaimDay?: string
+    /** When the last claim happened, in milliseconds since the epoch. */
+    lastClaimAtMs?: number
+    /** The points the last claim granted. */
+    lastClaimPoints?: number
+    /** Whether the last claim was credited, or the day was already claimed. */
+    lastClaimResult?: number
+    /** Why this account's check-in could not be read or claimed. */
+    error?: string
+  }
+  /** Why this account cannot be used, when it cannot. */
+  error?: string
+}
+
 /** The account's credit balance, as the desktop app shows it. */
 export interface CreditStatus {
   /** Whether the balance could be read. */
@@ -383,6 +424,10 @@ export interface StatusDocument {
   signin?: SigninStatus
   /** How the plugin is signed in. */
   login?: LoginStatus
+  /** Every account in the pool, primary first. */
+  accounts?: AccountStatus[]
+  /** A device login waiting to add an account, while one is waiting. */
+  accountLogin?: LoginStatus
   /** The account's usage profile, when it could be read. */
   usageProfile?: UsageProfileStatus
   /** The plan the account subscribes to, when there is one. */
@@ -435,6 +480,10 @@ export interface StatusDeps {
   signin?: SigninStatus
   /** How the plugin is signed in. */
   login?: LoginStatus
+  /** Every account in the pool, primary first. */
+  accounts?: AccountStatus[]
+  /** A device login waiting to add an account, while one is waiting. */
+  accountLogin?: LoginStatus
   /** The account's usage profile, when the account API could be reached. */
   usageProfile?: UsageProfileStatus
   /** The plan the account subscribes to, when there is one. */
@@ -501,6 +550,8 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.usage === undefined ? {} : { usage: deps.usage },
     ...deps.signin === undefined ? {} : { signin: deps.signin },
     ...deps.login === undefined ? {} : { login: deps.login },
+    ...deps.accounts === undefined ? {} : { accounts: deps.accounts },
+    ...deps.accountLogin === undefined ? {} : { accountLogin: deps.accountLogin },
     ...deps.usageProfile === undefined ? {} : { usageProfile: deps.usageProfile },
     ...deps.plan === undefined ? {} : { plan: deps.plan },
     ...deps.activity === undefined ? {} : { activity: deps.activity },

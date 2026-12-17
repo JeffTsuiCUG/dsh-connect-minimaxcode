@@ -330,6 +330,34 @@ interface StatusDocument {
     verificationUriComplete?: string
     expiresAtMs?: number
   }
+  accounts?: {
+    id: string
+    label?: string
+    active: boolean
+    source: 'plugin' | 'desktop-app' | 'none'
+    needsLogin?: boolean
+    state: 'signed-in' | 'expired' | 'signed-out'
+    daysRemaining?: number
+    expiresAtMs?: number
+    expiry?: 'healthy' | 'expiring' | 'expired'
+    signin?: {
+      claimableToday?: boolean
+      claimedToday?: boolean
+      lastClaimDay?: string
+      lastClaimAtMs?: number
+      lastClaimPoints?: number
+      lastClaimResult?: number
+      error?: string
+    }
+    error?: string
+  }[]
+  accountLogin?: {
+    state: 'signed-in' | 'signed-out' | 'pending'
+    userCode?: string
+    verificationUri?: string
+    verificationUriComplete?: string
+    expiresAtMs?: number
+  }
 }
 
 /**
@@ -449,6 +477,24 @@ interface GenerationFailure {
     signinAuto: '每天自动签到',
     signinClaim: '签到',
     claimableToday: '今日可签到',
+    accountsTitle: '账号',
+    accountMain: '主账号',
+    accountN: '账号 {n}',
+    accountCurrent: '当前使用',
+    accountSignedIn: '已登录 · 剩余 {days} 天',
+    accountSignedInNoExpiry: '已登录',
+    accountExpired: '登录已过期',
+    accountNeedsLogin: '需重新登录',
+    accountSignedOut: '未登录',
+    accountSwitch: '切换到此账号',
+    accountClaim: '签到',
+    accountClaimedToday: '今日已签到',
+    accountClaimable: '今日可签到',
+    accountLastClaim: '上次签到 {day}，{points} 积分',
+    accountRemove: '移除',
+    accountAdd: '添加账号',
+    accountLoginPending: '等待你在浏览器里确认新账号的登录',
+    accountsRisk: '风险提示：请仅添加你本人合法拥有的账号。通过多个账号轮流使用来绕过单账号的每日免费额度或限流，可能违反 MiniMax 的使用条款，并导致账号被限制或封禁，后果由你自行承担。本插件不会自动切换账号，切换账号需要你手动操作。',
     usageWindow: '{duration}限额',
     resetIn: '{duration}后',
     accountUsage: '账户用量',
@@ -614,6 +660,24 @@ interface GenerationFailure {
     signinAuto: 'Claim daily on its own',
     signinClaim: 'Claim',
     claimableToday: 'Claimable today',
+    accountsTitle: 'Accounts',
+    accountMain: 'Main account',
+    accountN: 'Account {n}',
+    accountCurrent: 'in use',
+    accountSignedIn: 'Signed in · {days} days left',
+    accountSignedInNoExpiry: 'Signed in',
+    accountExpired: 'Sign-in expired',
+    accountNeedsLogin: 'Needs a new sign-in',
+    accountSignedOut: 'Not signed in',
+    accountSwitch: 'Switch to this account',
+    accountClaim: 'Claim',
+    accountClaimedToday: 'Claimed today',
+    accountClaimable: 'Claimable today',
+    accountLastClaim: 'Last claim on {day}, {points} credits',
+    accountRemove: 'Remove',
+    accountAdd: 'Add account',
+    accountLoginPending: 'Waiting for you to confirm the new account in the browser',
+    accountsRisk: 'Risk notice: only add accounts you legitimately own. Cycling through multiple accounts to get around a single account\'s daily free allowance or rate limits may violate MiniMax\'s terms of use and lead to accounts being restricted or banned, at your own risk. This plugin never switches accounts automatically; switching is always done by you.',
     usageWindow: '{duration} limit',
     resetIn: 'resets in {duration}',
     accountUsage: 'Account usage',
@@ -2316,6 +2380,119 @@ interface GenerationFailure {
       }
 
       /**
+       * The account pool: every account the plugin holds, which one requests
+       * are sent with, and the per-account check-in.
+       *
+       * A single-account installation sees one row and the add button; nothing
+       * about its sign-in changes. Once a second account is added, the risk
+       * notice is shown beside the list: pooling accounts to get around one
+       * account's daily allowance is what MiniMax's terms speak to.
+       */
+      function accountsBlock(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        accounts: StatusDocument['accounts'],
+        accountLogin: StatusDocument['accountLogin'],
+      ): unknown {
+        if (accounts === undefined && accountLogin === undefined) return null
+        const list = accounts ?? []
+        const pooled = list.length > 1 || accountLogin !== undefined
+        return h('div', { style: boxStyle, 'data-minimax-accounts': true },
+          h('div', { style: boxTitleStyle }, t('accountsTitle')),
+          pooled
+            ? h('div', { style: { ...mutedStyle, ...warnStyle }, 'data-minimax-accounts-warning': true }, t('accountsRisk'))
+            : null,
+          ...list.map((account, index) => {
+            const label = account.id === 'default'
+              ? t('accountMain')
+              : account.label ?? t('accountN', { n: index + 1 })
+            const statusLine = account.state === 'signed-in'
+              ? account.daysRemaining === undefined
+                ? t('accountSignedInNoExpiry')
+                : t('accountSignedIn', { days: account.daysRemaining })
+              : account.state === 'expired'
+                ? t('accountExpired')
+                : account.needsLogin === true ? t('accountNeedsLogin') : t('accountSignedOut')
+            const signin = account.signin
+            const signinLine = signin === undefined
+              ? null
+              : signin.claimedToday === true
+                ? t('accountClaimedToday')
+                : signin.claimableToday === true
+                  ? t('accountClaimable')
+                  : signin.lastClaimDay !== undefined
+                    ? t('accountLastClaim', { day: signin.lastClaimDay, points: signin.lastClaimPoints ?? 0 })
+                    : null
+            return h('div', {
+              key: account.id,
+              style: { display: 'flex', flexDirection: 'column', gap: '2px' },
+              'data-minimax-account': account.id,
+            },
+              h('div', { style: rowStyle },
+                h('span', null,
+                  label,
+                  account.active === true ? ` · ${t('accountCurrent')}` : ''),
+                h('span', { style: mutedStyle }, statusLine)),
+              signinLine === null ? null : h('div', { style: mutedStyle }, signinLine),
+              signin?.error !== undefined ? h('div', { style: mutedStyle }, signin.error) : null,
+              h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
+                account.active !== true && account.state === 'signed-in'
+                  ? h('button', {
+                      type: 'button',
+                      'data-minimax-account-switch': account.id,
+                      style: actionButtonStyle,
+                      onClick: () => { void act('switchAccount', { accountId: account.id }) },
+                    }, t('accountSwitch'))
+                  : null,
+                signin?.claimableToday === true && account.state === 'signed-in'
+                  ? h('button', {
+                      type: 'button',
+                      'data-minimax-account-claim': account.id,
+                      style: actionButtonStyle,
+                      onClick: () => { void act('claim', { accountId: account.id }) },
+                    }, t('accountClaim'))
+                  : null,
+                account.id !== 'default'
+                  ? h('button', {
+                      type: 'button',
+                      'data-minimax-account-remove': account.id,
+                      style: actionButtonStyle,
+                      onClick: () => { void act('account-remove', { accountId: account.id }) },
+                    }, t('accountRemove'))
+                  : null,
+              ),
+            )
+          }),
+          accountLogin === undefined
+            ? h('button', {
+                type: 'button',
+                'data-minimax-account-add': true,
+                style: actionButtonStyle,
+                onClick: () => { void act('account-login-start') },
+              }, t('accountAdd'))
+            : h('div', { style: { display: 'flex', flexDirection: 'column', gap: '4px' }, 'data-minimax-account-login': true },
+                h('div', { style: mutedStyle }, t('accountLoginPending')),
+                accountLogin.userCode !== undefined && accountLogin.userCode.length > 0
+                  ? row(t('loginCode'), accountLogin.userCode)
+                  : null,
+                accountLogin.verificationUriComplete !== undefined && accountLogin.verificationUriComplete.length > 0
+                  ? h('a', {
+                      href: accountLogin.verificationUriComplete,
+                      target: '_blank',
+                      rel: 'noreferrer',
+                      style: linkStyle,
+                    }, t('loginOpen'))
+                  : null,
+                h('button', {
+                  type: 'button',
+                  'data-minimax-account-login-poll': true,
+                  style: actionButtonStyle,
+                  onClick: () => { void act('account-login-poll') },
+                }, t('loginPolled')),
+              ),
+        )
+      }
+
+      /**
        * The card on the plugin's own page.
        *
        * The summary view is the one line the plugin list shows; the page view
@@ -2542,6 +2719,8 @@ interface GenerationFailure {
         const usage = status?.usage
         const signin = status?.signin
         const login = status?.login
+        const accounts = status?.accounts
+        const accountLogin = status?.accountLogin
         const available = credits_?.state === 'ok' && credits_.total !== undefined
 
         if (props.view === 'summary') {
@@ -2570,6 +2749,7 @@ interface GenerationFailure {
                 ? null
                 : h('div', { style: mutedStyle, 'data-minimax-hint': true }, status.hint),
               loginBlock(t, login, refresh),
+              accountsBlock(t, accounts, accountLogin),
             ),
             // The generation panel does not need the balance: it spends the
             // account's generation allowance, not its credits, so it stays
@@ -2659,6 +2839,9 @@ interface GenerationFailure {
               login !== undefined && login.state !== 'signed-in'
                 ? h('div', { style: span2Style }, loginBlock(t, login, refresh))
                 : null,
+              accounts === undefined && accountLogin === undefined
+                ? null
+                : h('div', { style: span2Style }, accountsBlock(t, accounts, accountLogin)),
               // The read-only facts, last in the card: a report is made from
               // them, and they are of no use to the person using the plugin.
               diagnosticsBlock(t, status?.diagnostics),

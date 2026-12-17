@@ -1122,6 +1122,10 @@ declare class UsageMeter {
 declare const PLUGIN_CREDENTIAL_FILENAME = ".minimaxcode-auth.json";
 /** The file the plugin's own settings and session live in. */
 declare const PLUGIN_STATE_FILENAME = ".minimaxcode-state.json";
+/** The file the plugin's extra accounts live in, beside the primary credential. */
+declare const PLUGIN_ACCOUNTS_FILENAME = ".minimaxcode-accounts.json";
+/** The account id that names the primary sign-in: the single credential file, or the desktop app's login. */
+declare const DEFAULT_ACCOUNT_ID = "default";
 /** The credential the plugin obtained for itself. */
 interface PluginCredential {
   /** The document's shape. */
@@ -1183,6 +1187,43 @@ interface PluginState {
   lastClaimPoints?: number;
   /** A device login waiting to be authorized. */
   deviceLogin?: DeviceLoginSession;
+  /** A device login waiting to be authorized, adding a new account to the pool. */
+  accountLogin?: DeviceLoginSession;
+  /** What the last claim answered, keyed by account id. */
+  claims?: Record<string, AccountClaimRecord>;
+}
+/** What the plugin remembers about one account's last check-in. */
+interface AccountClaimRecord {
+  /** The day the last claim happened, in the account's time zone. */
+  lastClaimDay?: string;
+  /** When the last claim happened, in milliseconds since the epoch. */
+  lastClaimAtMs?: number;
+  /** The points the last claim granted. */
+  lastClaimPoints?: number;
+  /** Whether the last claim was credited, or the day was already claimed. */
+  lastClaimResult?: number;
+}
+/** One account held beside the primary one, signed in with its own credential. */
+interface StoredAccount {
+  /** Stable identifier chosen by the plugin; never derived from the token. */
+  id: string;
+  /** Optional display name; the card names an unlabelled account by its position. */
+  label?: string;
+  /** When the account was added, in milliseconds since the epoch. */
+  addedAtMs?: number;
+  /** The account's own credential. */
+  credential: PluginCredential;
+  /** Whether the server refused the credential, so it needs a fresh sign-in. */
+  needsLogin?: boolean;
+}
+/** The file holding the extra accounts, and which account is selected. */
+interface AccountsDocument {
+  /** The document's shape. */
+  schemaVersion: number;
+  /** The selected account id; absent or `'default'` means the primary account. */
+  activeId?: string;
+  /** Every extra account. */
+  accounts: StoredAccount[];
 }
 /**
  * The Harness home.
@@ -1197,12 +1238,20 @@ declare function dshHome(env?: NodeJS.ProcessEnv): string;
 declare function pluginCredentialPath(env?: NodeJS.ProcessEnv): string;
 /** Where the plugin's state lives. */
 declare function pluginStatePath(env?: NodeJS.ProcessEnv): string;
+/** Where the plugin's extra accounts live. */
+declare function pluginAccountsPath(env?: NodeJS.ProcessEnv): string;
+/** Parse a single credential document, refusing anything that is not one. */
+declare function parsePluginCredential(document: unknown): PluginCredential | undefined;
 /** Read the plugin's own credential. */
 declare function readPluginCredential(env?: NodeJS.ProcessEnv): Promise<PluginCredential | undefined>;
 /** Write the plugin's own credential. */
 declare function writePluginCredential(credential: PluginCredential, env?: NodeJS.ProcessEnv): Promise<void>;
 /** Remove the plugin's own credential, which is what signing out means. */
 declare function deletePluginCredential(env?: NodeJS.ProcessEnv): Promise<void>;
+/** Read the extra accounts, refusing any entry that is not a whole account. */
+declare function readAccountsDocument(env?: NodeJS.ProcessEnv): Promise<AccountsDocument>;
+/** Write the extra accounts, readable by their owner only. */
+declare function writeAccountsDocument(document: AccountsDocument, env?: NodeJS.ProcessEnv): Promise<void>;
 /** Read the plugin's own state. */
 declare function readPluginState(env?: NodeJS.ProcessEnv): Promise<PluginState>;
 /** Write the plugin's own state. */
@@ -1431,6 +1480,46 @@ interface LoginStatus {
   verificationUriComplete?: string;
   /** When the device code stops working, in milliseconds since the epoch. */
   expiresAtMs?: number;
+}
+/** One account in the pool, as the card reads it. */
+interface AccountStatus {
+  /** `'default'` for the primary account, or the extra account's id. */
+  id: string;
+  /** Optional display name; the card names an unlabelled account by its position. */
+  label?: string;
+  /** Whether this is the account requests are sent with. */
+  active: boolean;
+  /** Where this account's credential came from. */
+  source: 'plugin' | 'desktop-app' | 'none';
+  /** Whether the server refused the credential, so a fresh sign-in is needed. */
+  needsLogin?: boolean;
+  /** Whether the account currently holds a usable credential. */
+  state: 'signed-in' | 'expired' | 'signed-out';
+  /** Whole days until expiry, when known. */
+  daysRemaining?: number;
+  /** When the credential expires, in milliseconds since the epoch. */
+  expiresAtMs?: number;
+  /** Traffic-light state for the expiry warning. */
+  expiry?: 'healthy' | 'expiring' | 'expired';
+  /** What this account's check-in looks like right now. */
+  signin?: {
+    /** Whether today can be claimed for this account. */
+    claimableToday?: boolean;
+    /** Whether today is already claimed for this account. */
+    claimedToday?: boolean;
+    /** The day the last claim happened. */
+    lastClaimDay?: string;
+    /** When the last claim happened, in milliseconds since the epoch. */
+    lastClaimAtMs?: number;
+    /** The points the last claim granted. */
+    lastClaimPoints?: number;
+    /** Whether the last claim was credited, or the day was already claimed. */
+    lastClaimResult?: number;
+    /** Why this account's check-in could not be read or claimed. */
+    error?: string;
+  };
+  /** Why this account cannot be used, when it cannot. */
+  error?: string;
 }
 /** The account's credit balance, as the desktop app shows it. */
 interface CreditStatus {
@@ -1734,6 +1823,10 @@ interface StatusDocument {
   signin?: SigninStatus;
   /** How the plugin is signed in. */
   login?: LoginStatus;
+  /** Every account in the pool, primary first. */
+  accounts?: AccountStatus[];
+  /** A device login waiting to add an account, while one is waiting. */
+  accountLogin?: LoginStatus;
   /** The account's usage profile, when it could be read. */
   usageProfile?: UsageProfileStatus;
   /** The plan the account subscribes to, when there is one. */
@@ -1788,6 +1881,10 @@ interface StatusDeps {
   signin?: SigninStatus;
   /** How the plugin is signed in. */
   login?: LoginStatus;
+  /** Every account in the pool, primary first. */
+  accounts?: AccountStatus[];
+  /** A device login waiting to add an account, while one is waiting. */
+  accountLogin?: LoginStatus;
   /** The account's usage profile, when the account API could be reached. */
   usageProfile?: UsageProfileStatus;
   /** The plan the account subscribes to, when there is one. */
@@ -2072,4 +2169,4 @@ interface MinimaxCodeConfig {
  */
 declare function apply(ctx: Context, config?: MinimaxCodeConfig): void;
 //#endregion
-export { type AuthState, type CatalogModel, type CatalogSource, type Credential, type CreditSummary, DEFAULT_IMAGE_AREA, DEFAULT_IMAGE_ASPECT_RATIO, DEVICE_CODE_GRANT, DEVICE_CODE_PATH, type DesktopAuthState, type DeviceLoginState, EMPTY_USAGE, FALLBACK_MODELS, IMAGE_MODEL_SPECS, MEMBERSHIP_PATH, MINIMAXCODE_PROVIDER_ID, MINIMAX_ACTION_PATH, MINIMAX_AUTH_FILENAME, MINIMAX_DATA_DIR, MINIMAX_GATEWAYS, MINIMAX_IMAGES_DIRNAME, MINIMAX_OAUTH_CLIENT_ID, MINIMAX_REGIONS, MINIMAX_STATUS_PATH, MINIMAX_STREAM_IDLE_TIMEOUT_MS, MODEL_PRICES, MinimaxCatalog, MinimaxCodeConfig, MinimaxCredits, type MinimaxRegion, type ModelUsage, type OAuthCredential, type OAuthState, PLUGIN_CREDENTIAL_FILENAME, PLUGIN_STATE_FILENAME, type PlanSummary, type PluginCredential, type PluginState, REMAINS_PERCENT_PATH, RESET_CARD_LIST_PATH, type RateLimitWindows, type ResetCard, SIGNIN_CLAIM_PATH, SIGNIN_CLAIM_RESULT, SIGNIN_CYCLE_DAYS, SIGNIN_DAY_STATUS, SIGNIN_PANEL_PATH, type SigninClaim, type SigninDay, type SigninPanel, type StatusDocument, type TokenClaims, UsageMeter, apply, authPath, bearerToken, buildAuxiliaryReply, catalogUrl, chatBaseUrl, claimSignin, createMinimaxCodeAdapter, dataDir, daysRemaining, decodeClaims, deletePluginCredential, detectAuxiliaryPurpose, dshHome, ensureOAuthCredential, estimateCny, expiresInMs, expiryLevel, extractImagePrompt, fetchCreditSummary, fetchMembershipDocument, fetchRateLimitWindows, fetchResetCards, fetchSigninPanel, formatImageResponseMarkdown, inject, isImageGenerationModel, listImageModels, localDay, makePkce, materializeGeneratedImages, name, normalizeAspectRatio, normalizeImageArea, parseAuthDocument, parseCatalog, parseCreditSummary, parseImagePromptDirectives, parseOAuthDocument, parsePlanSummary, parseRateLimitWindows, parseResetCards, parseSigninClaim, parseSigninPanel, pluginCredentialPath, pluginStatePath, pollDeviceLogin, priceFor, readCredential, readDesktopAuthState, readOAuthCredential, readPluginCredential, readPluginState, refreshPluginCredential, resolveCanonicalImageModelId, resolveImageModelInfo, saveImageToLocalDir, startDeviceLogin, statusDocument, streamImageModelCall, stripInjectedBlocks, timezoneId, writePluginCredential, writePluginState };
+export { type AccountClaimRecord, type AccountsDocument, type AuthState, type CatalogModel, type CatalogSource, type Credential, type CreditSummary, DEFAULT_ACCOUNT_ID, DEFAULT_IMAGE_AREA, DEFAULT_IMAGE_ASPECT_RATIO, DEVICE_CODE_GRANT, DEVICE_CODE_PATH, type DesktopAuthState, type DeviceLoginState, EMPTY_USAGE, FALLBACK_MODELS, IMAGE_MODEL_SPECS, MEMBERSHIP_PATH, MINIMAXCODE_PROVIDER_ID, MINIMAX_ACTION_PATH, MINIMAX_AUTH_FILENAME, MINIMAX_DATA_DIR, MINIMAX_GATEWAYS, MINIMAX_IMAGES_DIRNAME, MINIMAX_OAUTH_CLIENT_ID, MINIMAX_REGIONS, MINIMAX_STATUS_PATH, MINIMAX_STREAM_IDLE_TIMEOUT_MS, MODEL_PRICES, MinimaxCatalog, MinimaxCodeConfig, MinimaxCredits, type MinimaxRegion, type ModelUsage, type OAuthCredential, type OAuthState, PLUGIN_ACCOUNTS_FILENAME, PLUGIN_CREDENTIAL_FILENAME, PLUGIN_STATE_FILENAME, type PlanSummary, type PluginCredential, type PluginState, REMAINS_PERCENT_PATH, RESET_CARD_LIST_PATH, type RateLimitWindows, type ResetCard, SIGNIN_CLAIM_PATH, SIGNIN_CLAIM_RESULT, SIGNIN_CYCLE_DAYS, SIGNIN_DAY_STATUS, SIGNIN_PANEL_PATH, type SigninClaim, type SigninDay, type SigninPanel, type StatusDocument, type StoredAccount, type TokenClaims, UsageMeter, apply, authPath, bearerToken, buildAuxiliaryReply, catalogUrl, chatBaseUrl, claimSignin, createMinimaxCodeAdapter, dataDir, daysRemaining, decodeClaims, deletePluginCredential, detectAuxiliaryPurpose, dshHome, ensureOAuthCredential, estimateCny, expiresInMs, expiryLevel, extractImagePrompt, fetchCreditSummary, fetchMembershipDocument, fetchRateLimitWindows, fetchResetCards, fetchSigninPanel, formatImageResponseMarkdown, inject, isImageGenerationModel, listImageModels, localDay, makePkce, materializeGeneratedImages, name, normalizeAspectRatio, normalizeImageArea, parseAuthDocument, parseCatalog, parseCreditSummary, parseImagePromptDirectives, parseOAuthDocument, parsePlanSummary, parsePluginCredential, parseRateLimitWindows, parseResetCards, parseSigninClaim, parseSigninPanel, pluginAccountsPath, pluginCredentialPath, pluginStatePath, pollDeviceLogin, priceFor, readAccountsDocument, readCredential, readDesktopAuthState, readOAuthCredential, readPluginCredential, readPluginState, refreshPluginCredential, resolveCanonicalImageModelId, resolveImageModelInfo, saveImageToLocalDir, startDeviceLogin, statusDocument, streamImageModelCall, stripInjectedBlocks, timezoneId, writeAccountsDocument, writePluginCredential, writePluginState };

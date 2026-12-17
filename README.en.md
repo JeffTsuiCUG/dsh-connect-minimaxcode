@@ -65,7 +65,7 @@ Either:
 1. **The MiniMax Code desktop app (China region) installed and signed in** — the plugin reuses its sign-in (the easy way)
 2. **Nothing installed** — press "Sign in to MiniMax Code" on the plugin page; the plugin starts an OAuth device code flow and you confirm with your own MiniMax account in a browser (this needs `account.minimax.cn` to be reachable)
 
-Plus DSH desktop (built-in core `>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`, see `engines.dsh` in `package.json`; tested on `0.2.2-rc.5` and `0.3.0-rc.1`) or the Web profile.
+Plus DSH desktop (built-in core `>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`, see `engines.dsh` in `package.json`; tested on `0.2.2-rc.5` and `0.3.0-rc.3`) or the Web profile.
 
 > **Sending a picture needs the host's attachment service**: the plugin does not read images itself — the host's durable attachment service turns a stored reference into request bytes, and the plugin only connects the two. On a host without that service the plugin still loads and text still works; only image requests are refused (`pi-ai image input requires the durable attachment service`).
 
@@ -79,7 +79,7 @@ The floor is still `0.2.2-rc.5`. The previous release declared `0.1.6-alpha.2`, 
 
 `engines.dsh` reads `>=0.2.2-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0`, **not** the wider-looking `>=0.2.2-rc.5 <0.4.0-0`. The reason is npm's own semver rule: **a prerelease version is only admitted by a comparator that names a prerelease of the same tuple**. That wider interval contains `0.3.0` but **not `0.3.0-rc.1`**, so a user on the 0.3.0 prerelease would be refused outright. The first segment keeps the `0.2.x` line; the second picks up the `0.3.0` line from `0.3.0-rc.1` on.
 
-The host's own check of whether a plugin may install and run uses `semver.satisfies(version, range, { includePrerelease: true })` — so this release was **tested on both `0.2.2-rc.5` and `0.3.0-rc.1`**, and each line ran the whole suite.
+The host's own check of whether a plugin may install and run uses `semver.satisfies(version, range, { includePrerelease: true })` — so this release was **tested on both `0.2.2-rc.5` and `0.3.0-rc.3`**, and each line ran the whole suite.
 
 The host publishes its own packages under **the same version numbers as the desktop** (DSH `0.2.2-rc.5` ships `0.2.2-rc.5` packages), so "which release first had this API" can be answered straight from npm. Every row below was read out of that version's published source:
 
@@ -111,7 +111,7 @@ The plugin did work on `0.1.6-alpha.2` through `0.2.2-rc.4` (the models, the cre
 >
 > **And it does not stop at an inference**: this repository's lockfile resolves the host packages to `0.2.2-rc.5`, so every release compiles, builds and runs the whole suite **against that oldest host** — the floor is verified on every release, not concluded once. The method is written down in the repository: pull each host package at each version and look for the API in the source it shipped.
 >
-> **The upper bound is verified too**: CI runs the same tree against both `0.2.2-rc.5` and `0.3.0-rc.1`, with the full typecheck, test suite and build on each — both lines have to pass, because `0.3.0` changed the route's field contract and compiling on one line alone does not prove the other.
+> **The upper bound is verified too**: CI runs the same tree against both `0.2.2-rc.5` and `0.3.0-rc.3`, with the full typecheck, test suite and build on each — both lines have to pass, because `0.3.0` changed the route's field contract and compiling on one line alone does not prove the other.
 ## Installation
 
 **Option 1: install from the Git repository** (recommended, gets the latest code)
