@@ -1117,6 +1117,62 @@ declare class UsageMeter {
   reset(): void;
 }
 //#endregion
+//#region src/failure.d.ts
+/**
+ * What a failure is, and what it costs.
+ *
+ * A refusal from the upstream arrives in several shapes: an HTTP status, a
+ * business code, a sentence, sometimes all three. The reader needs three
+ * things out of it and none of them is the code: what kind of failure it is
+ * (so the remedy can be said), whether the upstream had already accepted the
+ * work (so a retry is not made to spend twice), and the upstream's own words
+ * (so a report carries the evidence).
+ *
+ * The classification reads the failure's *shape* — the HTTP status and the
+ * wording — and never names another system's identifiers. A code that some
+ * other component owns may be renamed or withdrawn; the fact it stands for
+ * does not go with it, so a classifier that keyed on that code would one day
+ * quietly stop matching. A classifier that keyed on the *kind* of failure
+ * keeps working across renames, and only has to be extended when a genuinely
+ * new kind appears.
+ *
+ * Two shapes are deliberately kept apart, because the difference decides
+ * whether a retry is sensible:
+ *
+ *  - a failure that cost nothing (a bad parameter, a refused credential, a
+ *    request this process refused to send) is fixed by changing something
+ *    and trying again, so it carries no wait;
+ *  - a failure that happened *after* the upstream accepted the work may
+ *    already have been charged for, so the caller is told to hold off.
+ */
+/** The kinds of failure this plugin distinguishes. */
+type FailureKind =
+/** The credential was refused; signing in again is the remedy. */
+'credentials' |
+/** The request itself was wrong; changing it is the remedy. */
+'parameters' |
+/** The account holds no plan; only a subscription is the remedy. */
+'subscription' |
+/** The allowance is spent; waiting is the remedy. */
+'quota' |
+/** The upstream is throttling; waiting is the remedy. */
+'rate-limited' |
+/** The upstream refused in a way this plugin does not recognise. */
+'upstream' |
+/** The request never left this process, so nothing was spent. */
+'local';
+//#endregion
+//#region src/rotation.d.ts
+/** A cooldown recorded against one account. */
+interface AccountCooldown {
+  /** When the account may be used again, in milliseconds since the epoch. */
+  untilMs: number;
+  /** What kind of refusal put it here. */
+  kind: FailureKind;
+  /** When the refusal happened, in milliseconds since the epoch. */
+  atMs: number;
+}
+//#endregion
 //#region src/credentials.d.ts
 /** The file the plugin's own credential lives in. */
 declare const PLUGIN_CREDENTIAL_FILENAME = ".minimaxcode-auth.json";
@@ -1191,6 +1247,39 @@ interface PluginState {
   accountLogin?: DeviceLoginSession;
   /** What the last claim answered, keyed by account id. */
   claims?: Record<string, AccountClaimRecord>;
+  /** Which account each request went to, and which ones are cooling down. */
+  rotation?: RotationState;
+}
+/**
+ * What the plugin remembers about the pool's per-request choice.
+ *
+ * Kept beside the settings rather than in the accounts file: a single-account
+ * installation never creates that file, and this record must not be the thing
+ * that makes one appear.
+ */
+interface RotationState {
+  /** Cooldowns recorded per account id. */
+  cooldowns?: Record<string, AccountCooldown>;
+  /**
+   * Consecutive credential refusals per account id.
+   *
+   * One refusal can be a token that was rotated between the read and the
+   * request, so an extra account is only treated as signed out after two in a
+   * row. A success clears the count.
+   */
+  strikes?: Record<string, number>;
+  /** The account the most recent request was sent with, and why. */
+  lastSelection?: {
+    accountId: string;
+    reason: string;
+    atMs: number;
+  };
+  /** The last few choices, newest first, so a switch can be seen after the fact. */
+  recent?: Array<{
+    accountId: string;
+    reason: string;
+    atMs: number;
+  }>;
 }
 /** What the plugin remembers about one account's last check-in. */
 interface AccountClaimRecord {
@@ -1493,6 +1582,10 @@ interface AccountStatus {
   source: 'plugin' | 'desktop-app' | 'none';
   /** Whether the server refused the credential, so a fresh sign-in is needed. */
   needsLogin?: boolean;
+  /** When the account may be used again, while it is cooling down. */
+  cooldownUntilMs?: number;
+  /** What kind of refusal put the account into its cooldown. */
+  cooldownReason?: string;
   /** Whether the account currently holds a usable credential. */
   state: 'signed-in' | 'expired' | 'signed-out';
   /** Whole days until expiry, when known. */
@@ -1520,6 +1613,26 @@ interface AccountStatus {
   };
   /** Why this account cannot be used, when it cannot. */
   error?: string;
+}
+/**
+ * Which account the pool sent the last requests with.
+ *
+ * Present only once the pool has made a choice, so a single-account
+ * installation never sees the field at all.
+ */
+interface RotationStatus {
+  /** The account the most recent request used, and why. */
+  lastSelection?: {
+    accountId: string;
+    reason: string;
+    atMs: number;
+  };
+  /** The last few choices, newest first. */
+  recent?: Array<{
+    accountId: string;
+    reason: string;
+    atMs: number;
+  }>;
 }
 /** The account's credit balance, as the desktop app shows it. */
 interface CreditStatus {
@@ -1827,6 +1940,8 @@ interface StatusDocument {
   accounts?: AccountStatus[];
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus;
+  /** Which account the pool sent the last requests with. */
+  rotation?: RotationStatus;
   /** The account's usage profile, when it could be read. */
   usageProfile?: UsageProfileStatus;
   /** The plan the account subscribes to, when there is one. */
@@ -1885,6 +2000,8 @@ interface StatusDeps {
   accounts?: AccountStatus[];
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus;
+  /** Which account the pool sent the last requests with. */
+  rotation?: RotationStatus;
   /** The account's usage profile, when the account API could be reached. */
   usageProfile?: UsageProfileStatus;
   /** The plan the account subscribes to, when there is one. */
@@ -2113,7 +2230,31 @@ interface AdapterOptions {
    * text chat gateway.
    */
   imageGeneration?: ImageStreamBridgeOptions;
+  /**
+   * Called before a call is prepared, so the caller can choose the account
+   * for it. The token the model descriptor carries is read right after this
+   * returns, so the choice made here is the one the request is sent with.
+   */
+  beforeCall?: () => Promise<void>;
+  /** The account `beforeCall` last selected, for the outcome below. */
+  currentAccountId?: () => string | undefined;
+  /**
+   * Called when a call's stream ends.
+   *
+   * `ok` means the stream ran to completion, so a cooldown recorded for this
+   * account no longer applies. A failure carries the message and status the
+   * transport reported, which is what decides how long to skip the account.
+   */
+  onCallOutcome?: (accountId: string, outcome: CallOutcome) => void;
 }
+/** What a call's stream ended with, as the pool needs to know it. */
+type CallOutcome = {
+  ok: true;
+} | {
+  ok: false;
+  message: string;
+  status?: number;
+};
 /** What {@link createMinimaxCodeAdapter} hands back. */
 interface AdapterBundle {
   /**

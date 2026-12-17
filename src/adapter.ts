@@ -29,6 +29,7 @@ import {
   type ImageStreamBridgeOptions,
 } from './image-model.ts'
 import type { ModelUsage } from './usage.ts'
+import { failureFromError } from './rotation.ts'
 
 /** How long a silent stream may last before the transport gives up. */
 export const MINIMAX_STREAM_IDLE_TIMEOUT_MS = 10 * 60 * 1000
@@ -359,6 +360,89 @@ export interface AdapterOptions {
    * text chat gateway.
    */
   imageGeneration?: ImageStreamBridgeOptions
+  /**
+   * Called before a call is prepared, so the caller can choose the account
+   * for it. The token the model descriptor carries is read right after this
+   * returns, so the choice made here is the one the request is sent with.
+   */
+  beforeCall?: () => Promise<void>
+  /** The account `beforeCall` last selected, for the outcome below. */
+  currentAccountId?: () => string | undefined
+  /**
+   * Called when a call's stream ends.
+   *
+   * `ok` means the stream ran to completion, so a cooldown recorded for this
+   * account no longer applies. A failure carries the message and status the
+   * transport reported, which is what decides how long to skip the account.
+   */
+  onCallOutcome?: (accountId: string, outcome: CallOutcome) => void
+}
+
+/** What a call's stream ended with, as the pool needs to know it. */
+export type CallOutcome =
+  | { ok: true }
+  | { ok: false; message: string; status?: number }
+
+/**
+ * Watch every call for the pool: choose the account first, report how it ended.
+ *
+ * This sits outside the metered wrapper so it sees a failure whatever layer
+ * raised it — the host's transport, the image bridge, or the stream idle
+ * timeout. It never retries anything: a stream that already produced output
+ * may have been billed, so the only reaction is to record the refusal and let
+ * the next request be the one that goes elsewhere.
+ */
+class ObservingAdapter extends LlmAdapter {
+  readonly #inner: LlmAdapter
+  readonly #options: AdapterOptions
+
+  constructor(inner: LlmAdapter, options: AdapterOptions) {
+    super()
+    this.#inner = inner
+    this.#options = options
+  }
+
+  providerInfo(provider: string): LlmProviderInfo {
+    return this.#inner.providerInfo(provider)
+  }
+
+  providerRetryPolicy(provider: string): ResolvedRetryPolicy | undefined {
+    return this.#inner.providerRetryPolicy(provider)
+  }
+
+  async listModels(provider: string): Promise<readonly LlmModelInfo[]> {
+    return this.#inner.listModels(provider)
+  }
+
+  resolveModel(provider: string, model: string, signal?: AbortSignal): Promise<LlmResolvedModelInfo> {
+    return this.#inner.resolveModel(provider, model, signal)
+  }
+
+  async prepareCall(provider: string, model: string, signal?: AbortSignal): Promise<PreparedAdapterCall> {
+    await this.#options.beforeCall?.()
+    const call = await this.#inner.prepareCall(provider, model, signal)
+    // Captured now, not read when the stream ends: later requests may already
+    // have selected another account, and this stream belongs to this one.
+    const accountId = this.#options.currentAccountId?.()
+    return { ...call, stream: (options: GenerateOptions) => this.#observe(call.stream(options), accountId) }
+  }
+
+  stream(options: GenerateOptions): AsyncIterable<StreamChunk> {
+    return this.#observe(this.#inner.stream(options), this.#options.currentAccountId?.())
+  }
+
+  /** Copy the stream through, reporting only how it ended. */
+  async *#observe(chunks: AsyncIterable<StreamChunk>, accountId: string | undefined): AsyncIterable<StreamChunk> {
+    try {
+      for await (const chunk of chunks) yield chunk
+    } catch (error) {
+      if (accountId !== undefined) {
+        this.#options.onCallOutcome?.(accountId, { ok: false, ...failureFromError(error) })
+      }
+      throw error
+    }
+    if (accountId !== undefined) this.#options.onCallOutcome?.(accountId, { ok: true })
+  }
 }
 
 /** What {@link createMinimaxCodeAdapter} hands back. */
@@ -539,9 +623,12 @@ export function createMinimaxCodeAdapter(options: AdapterOptions): AdapterBundle
     ...options.resolveAttachments === undefined ? {} : { resolveAttachments: options.resolveAttachments },
     ...options.resolveImageAccess === undefined ? {} : { resolveImageAccess: options.resolveImageAccess },
   })
-  const adapter = options.onUsage === undefined && options.imageGeneration === undefined
+  const metered = options.onUsage === undefined && options.imageGeneration === undefined
     ? inner
     : new MeteredAdapter(inner, options.onUsage, options.imageGeneration)
+  const adapter = options.beforeCall === undefined && options.onCallOutcome === undefined
+    ? metered
+    : new ObservingAdapter(metered, options)
   return {
     adapter,
     invalidate: () => {

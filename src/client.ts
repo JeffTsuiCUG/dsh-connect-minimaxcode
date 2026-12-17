@@ -336,6 +336,8 @@ interface StatusDocument {
     active: boolean
     source: 'plugin' | 'desktop-app' | 'none'
     needsLogin?: boolean
+    cooldownUntilMs?: number
+    cooldownReason?: string
     state: 'signed-in' | 'expired' | 'signed-out'
     daysRemaining?: number
     expiresAtMs?: number
@@ -357,6 +359,10 @@ interface StatusDocument {
     verificationUri?: string
     verificationUriComplete?: string
     expiresAtMs?: number
+  }
+  rotation?: {
+    lastSelection?: { accountId: string; reason: string; atMs: number }
+    recent?: Array<{ accountId: string; reason: string; atMs: number }>
   }
 }
 
@@ -494,7 +500,16 @@ interface GenerationFailure {
     accountRemove: '移除',
     accountAdd: '添加账号',
     accountLoginPending: '等待你在浏览器里确认新账号的登录',
-    accountsRisk: '风险提示：请仅添加你本人合法拥有的账号。通过多个账号轮流使用来绕过单账号的每日免费额度或限流，可能违反 MiniMax 的使用条款，并导致账号被限制或封禁，后果由你自行承担。本插件不会自动切换账号，切换账号需要你手动操作。',
+    accountsRisk: '风险提示：请仅添加你本人合法拥有的账号。通过多个账号轮流使用来绕过单账号的每日免费额度或限流，可能违反 MiniMax 的使用条款，并导致账号被限制或封禁，后果由你自行承担。某个账号被限流或额度用尽后，插件会把下一次请求交给下一个可用账号；你也可以随时手动切换。',
+    accountCoolingDown: '冷却中，约 {minutes} 分钟后恢复（{reason}）',
+    rotationLastPick: '上一次请求由{account}发出（{reason}）',
+    rotationReasonActive: '正常',
+    rotationReasonCoolingDown: '上一个账号在冷却',
+    rotationReasonNeedsLogin: '上一个账号需重新登录',
+    rotationReasonAllUnavailable: '所有账号都不可用',
+    rotationReasonRateLimited: '限流',
+    rotationReasonQuota: '额度用尽',
+    rotationReasonCredentials: '凭据被拒',
     usageWindow: '{duration}限额',
     resetIn: '{duration}后',
     accountUsage: '账户用量',
@@ -677,7 +692,16 @@ interface GenerationFailure {
     accountRemove: 'Remove',
     accountAdd: 'Add account',
     accountLoginPending: 'Waiting for you to confirm the new account in the browser',
-    accountsRisk: 'Risk notice: only add accounts you legitimately own. Cycling through multiple accounts to get around a single account\'s daily free allowance or rate limits may violate MiniMax\'s terms of use and lead to accounts being restricted or banned, at your own risk. This plugin never switches accounts automatically; switching is always done by you.',
+    accountsRisk: 'Risk notice: only add accounts you legitimately own. Cycling through multiple accounts to get around a single account\'s daily free allowance or rate limits may violate MiniMax\'s terms of use and lead to accounts being restricted or banned, at your own risk. Once an account is rate-limited or out of allowance, the plugin sends the next request with the next usable account; you can still switch by hand at any time.',
+    accountCoolingDown: 'cooling down, back in about {minutes} min ({reason})',
+    rotationLastPick: 'last request went to {account} ({reason})',
+    rotationReasonActive: 'healthy',
+    rotationReasonCoolingDown: 'the previous account was cooling down',
+    rotationReasonNeedsLogin: 'the previous account needs a new sign-in',
+    rotationReasonAllUnavailable: 'every account was unavailable',
+    rotationReasonRateLimited: 'rate-limited',
+    rotationReasonQuota: 'allowance spent',
+    rotationReasonCredentials: 'credential refused',
     usageWindow: '{duration} limit',
     resetIn: 'resets in {duration}',
     accountUsage: 'Account usage',
@@ -2388,14 +2412,35 @@ interface GenerationFailure {
        * notice is shown beside the list: pooling accounts to get around one
        * account's daily allowance is what MiniMax's terms speak to.
        */
+      /** The label for a cooldown's reason, in the reader's language. */
+      const cooldownReasonKey = (reason: string | undefined): string =>
+        reason === 'rate-limited' ? 'rotationReasonRateLimited'
+          : reason === 'quota' ? 'rotationReasonQuota'
+            : reason === 'credentials' ? 'rotationReasonCredentials'
+              : 'rotationReasonActive'
+
+      /** The label for why the pool chose the account it chose. */
+      const selectionReasonKey = (reason: string | undefined): string =>
+        reason === 'cooling-down' ? 'rotationReasonCoolingDown'
+          : reason === 'needs-login' ? 'rotationReasonNeedsLogin'
+            : reason === 'all-unavailable' ? 'rotationReasonAllUnavailable'
+              : 'rotationReasonActive'
+
       function accountsBlock(
         t: (key: string, params?: Record<string, unknown>) => string,
         accounts: StatusDocument['accounts'],
         accountLogin: StatusDocument['accountLogin'],
+        rotation: StatusDocument['rotation'],
       ): unknown {
         if (accounts === undefined && accountLogin === undefined) return null
         const list = accounts ?? []
         const pooled = list.length > 1 || accountLogin !== undefined
+        const labelOf = (id: string): string => {
+          if (id === 'default') return t('accountMain')
+          const index = list.findIndex(account => account.id === id)
+          const found = list[index]
+          return found === undefined ? id : found.label ?? t('accountN', { n: index + 1 })
+        }
         return h('div', { style: boxStyle, 'data-minimax-accounts': true },
           h('div', { style: boxTitleStyle }, t('accountsTitle')),
           pooled
@@ -2412,6 +2457,13 @@ interface GenerationFailure {
               : account.state === 'expired'
                 ? t('accountExpired')
                 : account.needsLogin === true ? t('accountNeedsLogin') : t('accountSignedOut')
+            const cooldownMs = account.cooldownUntilMs === undefined ? 0 : account.cooldownUntilMs - Date.now()
+            const cooldownLine = cooldownMs > 0
+              ? t('accountCoolingDown', {
+                  minutes: Math.max(1, Math.ceil(cooldownMs / 60000)),
+                  reason: t(cooldownReasonKey(account.cooldownReason)),
+                })
+              : null
             const signin = account.signin
             const signinLine = signin === undefined
               ? null
@@ -2433,6 +2485,7 @@ interface GenerationFailure {
                   account.active === true ? ` · ${t('accountCurrent')}` : ''),
                 h('span', { style: mutedStyle }, statusLine)),
               signinLine === null ? null : h('div', { style: mutedStyle }, signinLine),
+              cooldownLine === null ? null : h('div', { style: mutedStyle, 'data-minimax-account-cooldown': true }, cooldownLine),
               signin?.error !== undefined ? h('div', { style: mutedStyle }, signin.error) : null,
               h('div', { style: { display: 'flex', gap: '6px', flexWrap: 'wrap' } },
                 account.active !== true && account.state === 'signed-in'
@@ -2462,6 +2515,13 @@ interface GenerationFailure {
               ),
             )
           }),
+          rotation?.lastSelection === undefined || list.length < 2
+            ? null
+            : h('div', { style: mutedStyle, 'data-minimax-rotation': true },
+                t('rotationLastPick', {
+                  account: labelOf(rotation.lastSelection.accountId),
+                  reason: t(selectionReasonKey(rotation.lastSelection.reason)),
+                })),
           accountLogin === undefined
             ? h('button', {
                 type: 'button',
@@ -2749,7 +2809,7 @@ interface GenerationFailure {
                 ? null
                 : h('div', { style: mutedStyle, 'data-minimax-hint': true }, status.hint),
               loginBlock(t, login, refresh),
-              accountsBlock(t, accounts, accountLogin),
+              accountsBlock(t, accounts, accountLogin, status?.rotation),
             ),
             // The generation panel does not need the balance: it spends the
             // account's generation allowance, not its credits, so it stays
@@ -2841,7 +2901,7 @@ interface GenerationFailure {
                 : null,
               accounts === undefined && accountLogin === undefined
                 ? null
-                : h('div', { style: span2Style }, accountsBlock(t, accounts, accountLogin)),
+                : h('div', { style: span2Style }, accountsBlock(t, accounts, accountLogin, status?.rotation)),
               // The read-only facts, last in the card: a report is made from
               // them, and they are of no use to the person using the plugin.
               diagnosticsBlock(t, status?.diagnostics),

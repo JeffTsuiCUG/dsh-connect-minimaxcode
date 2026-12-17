@@ -28,6 +28,7 @@ import {
   MINIMAX_OAUTH_SCOPES,
 } from './credits.ts'
 import type { MinimaxRegion } from './auth.ts'
+import type { AccountCooldown } from './rotation.ts'
 
 /** The file the plugin's own credential lives in. */
 export const PLUGIN_CREDENTIAL_FILENAME = '.minimaxcode-auth.json'
@@ -108,6 +109,32 @@ export interface PluginState {
   accountLogin?: DeviceLoginSession
   /** What the last claim answered, keyed by account id. */
   claims?: Record<string, AccountClaimRecord>
+  /** Which account each request went to, and which ones are cooling down. */
+  rotation?: RotationState
+}
+
+/**
+ * What the plugin remembers about the pool's per-request choice.
+ *
+ * Kept beside the settings rather than in the accounts file: a single-account
+ * installation never creates that file, and this record must not be the thing
+ * that makes one appear.
+ */
+export interface RotationState {
+  /** Cooldowns recorded per account id. */
+  cooldowns?: Record<string, AccountCooldown>
+  /**
+   * Consecutive credential refusals per account id.
+   *
+   * One refusal can be a token that was rotated between the read and the
+   * request, so an extra account is only treated as signed out after two in a
+   * row. A success clears the count.
+   */
+  strikes?: Record<string, number>
+  /** The account the most recent request was sent with, and why. */
+  lastSelection?: { accountId: string; reason: string; atMs: number }
+  /** The last few choices, newest first, so a switch can be seen after the fact. */
+  recent?: Array<{ accountId: string; reason: string; atMs: number }>
 }
 
 /** What the plugin remembers about one account's last check-in. */
@@ -313,6 +340,7 @@ export async function readPluginState(env: NodeJS.ProcessEnv = process.env): Pro
   const deviceLogin = parseDeviceLoginSession(record.deviceLogin)
   const accountLogin = parseDeviceLoginSession(record.accountLogin)
   const claims = parseAccountClaims(record.claims)
+  const rotation = parseRotation(record.rotation)
   return {
     schemaVersion: typeof record.schemaVersion === 'number' ? record.schemaVersion : 1,
     autoCheckin: record.autoCheckin === true,
@@ -329,6 +357,7 @@ export async function readPluginState(env: NodeJS.ProcessEnv = process.env): Pro
     deviceLogin,
     ...(accountLogin === undefined ? {} : { accountLogin }),
     ...(claims === undefined ? {} : { claims }),
+    ...(rotation === undefined ? {} : { rotation }),
   }
 }
 
@@ -363,6 +392,68 @@ function parseAccountClaims(value: unknown): Record<string, AccountClaimRecord> 
     }
   }
   return Object.keys(claims).length === 0 ? undefined : claims
+}
+
+/**
+ * Parse the rotation record, dropping anything that is not one.
+ *
+ * A cooldown without a future deadline or a known kind is worthless, so it is
+ * dropped rather than trusted; the selection then simply starts from the
+ * account the person selected, which is the phase-one behaviour.
+ */
+function parseRotation(value: unknown): RotationState | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const cooldowns: Record<string, AccountCooldown> = {}
+  const rawCooldowns = record.cooldowns
+  if (typeof rawCooldowns === 'object' && rawCooldowns !== null && !Array.isArray(rawCooldowns)) {
+    for (const [id, entry] of Object.entries(rawCooldowns as Record<string, unknown>)) {
+      if (typeof entry !== 'object' || entry === null) continue
+      const cooldown = entry as Record<string, unknown>
+      if (typeof cooldown.untilMs !== 'number' || typeof cooldown.atMs !== 'number') continue
+      if (typeof cooldown.kind !== 'string') continue
+      cooldowns[id] = { untilMs: cooldown.untilMs, atMs: cooldown.atMs, kind: cooldown.kind as AccountCooldown['kind'] }
+    }
+  }
+  const strikes: Record<string, number> = {}
+  const rawStrikes = record.strikes
+  if (typeof rawStrikes === 'object' && rawStrikes !== null && !Array.isArray(rawStrikes)) {
+    for (const [id, entry] of Object.entries(rawStrikes as Record<string, unknown>)) {
+      if (typeof entry === 'number' && entry > 0) strikes[id] = entry
+    }
+  }
+  const lastSelection = parseSelection(record.lastSelection)
+  const recent: NonNullable<RotationState['recent']> = []
+  if (Array.isArray(record.recent)) {
+    for (const entry of record.recent) {
+      const selection = parseSelection(entry)
+      if (selection !== undefined) recent.push(selection)
+    }
+  }
+  const hasSomething = Object.keys(cooldowns).length > 0
+    || Object.keys(strikes).length > 0
+    || lastSelection !== undefined
+    || recent.length > 0
+  if (!hasSomething) return undefined
+  return {
+    ...(Object.keys(cooldowns).length === 0 ? {} : { cooldowns }),
+    ...(Object.keys(strikes).length === 0 ? {} : { strikes }),
+    ...(lastSelection === undefined ? {} : { lastSelection }),
+    ...(recent.length === 0 ? {} : { recent }),
+  }
+}
+
+/** One recorded choice, refused unless it names an account and a time. */
+function parseSelection(value: unknown): { accountId: string; reason: string; atMs: number } | undefined {
+  if (typeof value !== 'object' || value === null) return undefined
+  const record = value as Record<string, unknown>
+  if (typeof record.accountId !== 'string' || record.accountId.length === 0) return undefined
+  if (typeof record.atMs !== 'number') return undefined
+  return {
+    accountId: record.accountId,
+    reason: typeof record.reason === 'string' ? record.reason : 'active',
+    atMs: record.atMs,
+  }
 }
 
 /** Write the plugin's own state. */
