@@ -100,6 +100,10 @@ export interface AccountStatus {
   source: 'plugin' | 'desktop-app' | 'none'
   /** Whether the server refused the credential, so a fresh sign-in is needed. */
   needsLogin?: boolean
+  /** When the account may be used again, while it is cooling down. */
+  cooldownUntilMs?: number
+  /** What kind of refusal put the account into its cooldown. */
+  cooldownReason?: string
   /** Whether the account currently holds a usable credential. */
   state: 'signed-in' | 'expired' | 'signed-out'
   /** Whole days until expiry, when known. */
@@ -127,6 +131,19 @@ export interface AccountStatus {
   }
   /** Why this account cannot be used, when it cannot. */
   error?: string
+}
+
+/**
+ * Which account the pool sent the last requests with.
+ *
+ * Present only once the pool has made a choice, so a single-account
+ * installation never sees the field at all.
+ */
+export interface RotationStatus {
+  /** The account the most recent request used, and why. */
+  lastSelection?: { accountId: string; reason: string; atMs: number }
+  /** The last few choices, newest first. */
+  recent?: Array<{ accountId: string; reason: string; atMs: number }>
 }
 
 /** The account's credit balance, as the desktop app shows it. */
@@ -428,6 +445,8 @@ export interface StatusDocument {
   accounts?: AccountStatus[]
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus
+  /** Which account the pool sent the last requests with. */
+  rotation?: RotationStatus
   /** The account's usage profile, when it could be read. */
   usageProfile?: UsageProfileStatus
   /** The plan the account subscribes to, when there is one. */
@@ -484,6 +503,8 @@ export interface StatusDeps {
   accounts?: AccountStatus[]
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus
+  /** Which account the pool sent the last requests with. */
+  rotation?: RotationStatus
   /** The account's usage profile, when the account API could be reached. */
   usageProfile?: UsageProfileStatus
   /** The plan the account subscribes to, when there is one. */
@@ -552,6 +573,7 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.login === undefined ? {} : { login: deps.login },
     ...deps.accounts === undefined ? {} : { accounts: deps.accounts },
     ...deps.accountLogin === undefined ? {} : { accountLogin: deps.accountLogin },
+    ...deps.rotation === undefined ? {} : { rotation: deps.rotation },
     ...deps.usageProfile === undefined ? {} : { usageProfile: deps.usageProfile },
     ...deps.plan === undefined ? {} : { plan: deps.plan },
     ...deps.activity === undefined ? {} : { activity: deps.activity },

@@ -6,9 +6,15 @@ plugin's own OAuth credential from a device-code sign-in, kept in
 beside it: a few more accounts, each with its own credential and its own
 daily check-in, selected by hand.
 
-**Auto rotation is not part of this.** The plugin never switches accounts on
-its own. A switch is always a click, and the selection is stored in the
-accounts file.
+**Selection is per request.** The account a person picks keeps the traffic
+while it works; once it is rate-limited or out of allowance it is skipped until
+its cooldown ends, and the next usable account serves the request instead. A
+manual switch is still a click, and it is still stored in the accounts file —
+see "Automatic selection" below for exactly what moves and what does not.
+
+**A failed request is never replayed.** A stream that already produced output
+may have been billed, so the pool never sends the same turn to a second
+account. What changes is who gets the *next* request.
 
 ## What a single-account installation sees
 
@@ -90,10 +96,48 @@ credential:
   retried on its own;
 - with automatic check-in on, every signed-in account is claimed once a day.
 
+## Automatic selection
+
+The pool chooses the account for each call, from what it already knows:
+
+- **Order.** The selected account first, then the rest in the order the file
+  lists them. The default policy is therefore "priority": a person's choice
+  keeps the traffic while it is healthy.
+- **What is skipped.** An account whose credential the server refused
+  (`needsLogin`), one the server has no credential for, and one whose cooldown
+  has not elapsed.
+- **Cooldowns.** A rate-limit refusal keeps the account out for a minute; a
+  spent allowance keeps it out for an hour. The hour is a deliberate
+  underestimate of the reset window: a successful request clears the cooldown
+  at once, so a recharged account comes back on its own instead of waiting for
+  a click.
+- **Credential refusals** are a sign-in problem rather than a wait, so they do
+  not cool an account down. An extra account refused twice in a row is marked
+  as needing a new sign-in; the primary account is left to the person, because
+  dropping it would delete the plugin's only credential file.
+- **Nothing usable.** The selected account is used anyway, so its refusal is
+  what the person sees, rather than a request that vanishes into a fallback.
+- **A single account** resolves exactly as it did before this phase: no
+  selection, no skipping, and nothing new written to the state file.
+
+What is recorded, and where: `.minimaxcode-state.json` gains a `rotation`
+block — `cooldowns` per account, `strikes` for consecutive credential
+refusals, and the last few choices (`lastSelection`, `recent`). It lives
+beside the settings rather than in the accounts file so that a single-account
+installation still never creates that file. The card reads it back: a cooling
+account says how long it has left and why, and the block shows which account
+the last request went to.
+
 ## What this phase does not do
 
-- **No automatic rotation.** Only manual switching exists; the plugin never
-  changes the selection on its own.
+- **No round-robin policy and no balance thresholds.** The order is the file's
+  order; an account is skipped for a refusal or a wait, not for being low on
+  credits.
+- **No transparent retry.** A failed call is reported; the next call is the one
+  that may go elsewhere.
+- **Per-model availability is not tracked.** A model the account cannot use is
+  refused per request, and that refusal cools the whole account down even if
+  other models would still work.
 - **Remaining credits are shown for the selected account only.** The balance,
   plan, reset cards and usage boxes describe the selected account; the account
   list shows each account's sign-in state and check-in state, not its balance.
@@ -110,6 +154,6 @@ credential:
 The page shows this notice whenever the pool is in use (more than one account,
 or an add-account login waiting):
 
-> 风险提示：请仅添加你本人合法拥有的账号。通过多个账号轮流使用来绕过单账号的每日免费额度或限流，可能违反 MiniMax 的使用条款，并导致账号被限制或封禁，后果由你自行承担。本插件不会自动切换账号，切换账号需要你手动操作。
+> 风险提示：请仅添加你本人合法拥有的账号。通过多个账号轮流使用来绕过单账号的每日免费额度或限流，可能违反 MiniMax 的使用条款，并导致账号被限制或封禁，后果由你自行承担。某个账号被限流或额度用尽后，插件会把下一次请求交给下一个可用账号；你也可以随时手动切换。
 
 The English wording is in `src/client.ts` beside it.

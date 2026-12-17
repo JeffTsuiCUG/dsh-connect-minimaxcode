@@ -38,7 +38,9 @@ import {
   normalizeAspectRatio,
   normalizeImageArea,
 } from './image-model.ts'
-import { cooldownFor } from './failure.ts'
+import { classifyFailure, cooldownFor } from './failure.ts'
+import { cooldownForKind, pickAccount, type RotationPick } from './rotation.ts'
+import type { CallOutcome } from './adapter.ts'
 import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type AccountStatus, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type PreferenceStatus, type RateLimitStatus, type ResetCardStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
 import {
   GenerationError,
@@ -326,6 +328,8 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   let creditState: 'ok' | 'unavailable' | 'expired' | 'signed-out' = 'unavailable'
   /** The token the model descriptors carry, refreshed with the credential. */
   let modelToken: string | undefined
+  /** The account the call being prepared is sent with; `default` when there is no pool. */
+  let requestAccountId: string = DEFAULT_ACCOUNT_ID
   /** The plugin's own settings, read from its own file. */
   let pluginState: PluginState = { schemaVersion: 1, autoCheckin: false }
   /** The one read of the plugin's own state; concurrent callers share it. */
@@ -534,8 +538,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * is refused with `401 auth failed` — so the OAuth file has to be consulted
    * before that JWT, or a working machine looks broken.
    */
-  const resolveGatewayCredential = async (): Promise<Credential | undefined> => {
-    const selected = await readActivePluginCredential()
+  const resolveGatewayCredential = async (forceId?: string): Promise<Credential | undefined> => {
+    // A forced id names the account the request is for: `default` must resolve
+    // the primary chain even while a different account is selected, or the
+    // pool's choice would silently be replaced by the manual one.
+    const selected = forceId === DEFAULT_ACCOUNT_ID
+      ? { id: DEFAULT_ACCOUNT_ID, credential: await readPluginCredential() }
+      : await readActivePluginCredential()
     const own = selected.credential
     const extra = selected.id !== DEFAULT_ACCOUNT_ID
     if (own !== undefined) {
@@ -555,7 +564,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
             // extra account was refused, the selection has fallen back to the
             // primary account and this same read resolves it.
             await revokeAccount(selected.id)
-            return extra ? resolveGatewayCredential() : undefined
+            return extra ? resolveGatewayCredential(DEFAULT_ACCOUNT_ID) : undefined
           }
           // Any other failure is transient: the desktop app may still hold a
           // working token, so the chain below is still worth walking for the
@@ -589,6 +598,139 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     loginSource = 'desktop-app'
     modelToken = state.credential.token
     return state.credential
+  }
+
+  /**
+   * One named account's gateway credential.
+   *
+   * The primary account walks the same chain everything else does; an extra
+   * account has only its own credential, so a refusal there is recorded
+   * against that account and the pool moves on.
+   */
+  const resolveGatewayCredentialFor = async (id: string): Promise<Credential | undefined> => {
+    if (id === DEFAULT_ACCOUNT_ID) return resolveGatewayCredential(DEFAULT_ACCOUNT_ID)
+    const doc = await readAccountsDocument()
+    const account = doc.accounts.find(entry => entry.id === id)
+    if (account === undefined || account.needsLogin === true) return undefined
+    const own = account.credential
+    if (credentialNeedsRefresh(own)) {
+      try {
+        const next = await refreshCredentialOnce(id, own)
+        await saveCredentialFor(id, next)
+        return { token: next.accessToken, claims: { exp: Math.floor((next.expiresAtMs ?? Date.now()) / 1000) } }
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        if (isRefreshRefused(message)) await revokeAccount(id)
+        return undefined
+      }
+    }
+    return { token: own.accessToken, claims: { exp: Math.floor((own.expiresAtMs ?? Date.now()) / 1000) } }
+  }
+
+  /** The pool's recorded state: cooldowns, strikes and the last choices. */
+  const rotationOf = () => pluginState.rotation ?? {}
+
+  /**
+   * Choose the account for the call about to be prepared.
+   *
+   * The choice is made before the request and only from refusals already
+   * recorded, as `rotation.ts` explains: a stream that has already produced
+   * output may have been billed, so a failed turn is never replayed elsewhere.
+   *
+   * A single account is used exactly as before — no pool, no skipping, and
+   * nothing written to the state file beyond what phase one already wrote.
+   */
+  const chooseAccountForCall = async (): Promise<void> => {
+    await ensureState()
+    const doc = await readAccountsDocument()
+    const activeId = activeAccountIdFrom(doc)
+    if (doc.accounts.length === 0) {
+      requestAccountId = activeId
+      await readNow()
+      return
+    }
+    const pick = pickAccount({
+      activeId,
+      accounts: [
+        { id: DEFAULT_ACCOUNT_ID, usable: !revokedByServer },
+        ...doc.accounts.map(account => ({
+          id: account.id,
+          usable: account.credential !== undefined,
+          needsLogin: account.needsLogin === true,
+        })),
+      ],
+      cooldowns: rotationOf().cooldowns ?? {},
+      now: Date.now(),
+    })
+    const credential = pick.accountId === activeId
+      ? await readNow()
+      : await resolveGatewayCredentialFor(pick.accountId)
+    if (credential === undefined) {
+      // The chosen account could not produce a token after all. Falling back
+      // to the selected one keeps the request alive, and its own refusal is
+      // then what gets recorded, rather than a silent drop.
+      requestAccountId = activeId
+      await readNow()
+      return
+    }
+    requestAccountId = pick.accountId
+    modelToken = credential.token
+    await recordSelection(pick)
+  }
+
+  /** Remember which account a request went to, and why. */
+  const recordSelection = async (pick: RotationPick): Promise<void> => {
+    const rotation = rotationOf()
+    const last = rotation.lastSelection
+    if (last !== undefined && last.accountId === pick.accountId && last.reason === pick.reason) return
+    const now = Date.now()
+    pluginState = {
+      ...pluginState,
+      rotation: {
+        ...rotation,
+        lastSelection: { accountId: pick.accountId, reason: pick.reason, atMs: now },
+        recent: [{ accountId: pick.accountId, reason: pick.reason, atMs: now }, ...(rotation.recent ?? [])].slice(0, 5),
+      },
+    }
+    await writePluginState(pluginState)
+  }
+
+  /**
+   * Record how a call ended.
+   *
+   * A rate limit or a spent allowance keeps the account out of the pool for a
+   * while; a completed stream clears whatever was recorded, which is what lets
+   * a recharged account come back without anyone clicking anything. A refused
+   * credential is a sign-in problem rather than a wait, so an extra account is
+   * marked as needing one after two refusals in a row — the primary account is
+   * left alone, because dropping it would delete the plugin's only credential.
+   */
+  const recordCallOutcome = (accountId: string, outcome: CallOutcome): void => {
+    void (async () => {
+      await ensureState()
+      const rotation = rotationOf()
+      const cooldowns = { ...(rotation.cooldowns ?? {}) }
+      const strikes = { ...(rotation.strikes ?? {}) }
+      if (outcome.ok) {
+        delete cooldowns[accountId]
+        delete strikes[accountId]
+      } else {
+        const kind = classifyFailure(outcome.message, outcome.status)
+        const waitMs = cooldownForKind(kind)
+        const now = Date.now()
+        if (waitMs !== undefined) cooldowns[accountId] = { untilMs: now + waitMs, kind, atMs: now }
+        if (kind === 'credentials') strikes[accountId] = (strikes[accountId] ?? 0) + 1
+        else delete strikes[accountId]
+        if (kind === 'credentials' && accountId !== DEFAULT_ACCOUNT_ID && (strikes[accountId] ?? 0) >= 2) {
+          await revokeAccount(accountId)
+        }
+      }
+      pluginState = {
+        ...pluginState,
+        rotation: { ...(pluginState.rotation ?? {}), cooldowns, strikes },
+      }
+      await writePluginState(pluginState)
+    })()
   }
 
   /**
@@ -1341,6 +1483,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * credential file or the desktop app's login. Extra accounts come after it,
    * each with its own credential and its own check-in record.
    */
+  /** The cooldown a card should show for one account, when it is cooling down. */
+  const cooldownFields = (id: string, now: number): Partial<AccountStatus> => {
+    const cooldown = rotationOf().cooldowns?.[id]
+    if (cooldown === undefined || cooldown.untilMs <= now) return {}
+    return { cooldownUntilMs: cooldown.untilMs, cooldownReason: cooldown.kind }
+  }
+
   const buildAccountsStatus = async (now = Date.now()): Promise<AccountStatus[]> => {
     const doc = await readAccountsDocument()
     const selectedId = activeAccountIdFrom(doc)
@@ -1402,7 +1551,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         ...signin === undefined ? {} : { signin },
       })
     }
-    return accounts
+    return accounts.map(account => ({ ...account, ...cooldownFields(account.id, now) }))
   }
 
   const { adapter, invalidate } = createMinimaxCodeAdapter({
@@ -1414,6 +1563,12 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     // The value is the one the last credential resolution produced, so a
     // sign-in that came from the plugin alone is carried as well.
     bearerToken: () => modelToken,
+    // The pool chooses here, not at the last manual switch: a request is sent
+    // with the selected account while it is healthy, and with the next usable
+    // one while it cools down. A single account resolves exactly as before.
+    beforeCall: chooseAccountForCall,
+    currentAccountId: () => requestAccountId,
+    onCallOutcome: recordCallOutcome,
     // Image input: the catalog advertises `image` for models that take it, and
     // these two hooks are what lets pi-ai turn a durable attachment into the
     // request bytes that modality promises. Without them every image upload
@@ -1507,6 +1662,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     return { state: 'signed-in' }
   }
 
+  /** Which account the last request used, when the pool made the choice. */
+  const buildRotationStatus = () => {
+    const rotation = rotationOf()
+    const lastSelection = rotation.lastSelection
+    const recent = rotation.recent
+    if (lastSelection === undefined && recent === undefined) return undefined
+    return {
+      ...lastSelection === undefined ? {} : { lastSelection },
+      ...recent === undefined ? {} : { recent },
+    }
+  }
+
   /** Build the document the card renders, without ever exposing the token. */
   const buildStatus = async () => {
     await ensureState()
@@ -1535,6 +1702,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       login: buildLoginStatus(),
       accounts: await buildAccountsStatus(),
       accountLogin: buildAccountLoginStatus(),
+      rotation: buildRotationStatus(),
       usageProfile: buildUsageProfileStatus(),
       plan: buildPlanStatus(),
       activity: buildActivityStatus(),

@@ -194,6 +194,26 @@ describe('the account block', () => {
     expect(calls[0]!.url).toContain('action=account-login-start')
   })
 
+  it('shows a cooling-down account and which account the last request used', async () => {
+    const cooling = {
+      ...BACKUP,
+      active: true,
+      cooldownUntilMs: Date.now() + 5 * 60 * 1000,
+      cooldownReason: 'rate-limited',
+    }
+    const { rendered } = await renderPage({
+      ...STATUS,
+      accounts: [{ ...MAIN, active: false }, cooling],
+      rotation: { lastSelection: { accountId: 'default', reason: 'cooling-down', atMs: Date.now() } },
+    })
+    const text = textOf(rendered)
+    expect(text).toContain('冷却中')
+    expect(text).toContain('限流')
+    expect(text).toContain('上一次请求由主账号发出')
+    expect(all(rendered).some(entry => entry.props['data-minimax-account-cooldown'] !== undefined)).toBe(true)
+    expect(all(rendered).some(entry => entry.props['data-minimax-rotation'] !== undefined)).toBe(true)
+  })
+
   it('shows the risk notice once a pool is in use, with switch, claim and remove controls', async () => {
     const { loaded, rendered } = await renderPage({ ...STATUS, accounts: [MAIN, BACKUP] })
     const text = textOf(rendered)
@@ -201,7 +221,10 @@ describe('the account block', () => {
     expect(text).toContain('风险提示')
     expect(text).toContain('仅添加你本人合法拥有的账号')
     expect(text).toContain('使用条款')
-    expect(text).toContain('不会自动切换账号')
+    // Phase 2a changed what the notice has to say: the pool now does move a
+    // request off an account that is cooling down, so claiming otherwise
+    // would be the one thing this notice must never do.
+    expect(text).toContain('会把下一次请求交给下一个可用账号')
     const warning = all(rendered).find(entry => entry.props['data-minimax-accounts-warning'] !== undefined)
     expect(warning, '账号池风险提示没有被画出').toBeDefined()
     expect(text).toContain('主账号')
