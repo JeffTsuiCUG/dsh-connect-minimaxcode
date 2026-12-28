@@ -130,7 +130,7 @@ dsh plugin --profile desktop add dsh-connect-minimaxcode
 > **想立刻用上积分余额与到期提示**，请锁版本安装 —— pnpm 11 默认 `minimumReleaseAge` 为 1440 分钟，新版本发布后 24 小时内不带版本号的安装会解析到**较早的版本**（当前会落到 0.2.x，而积分功能是 0.3.0 才有的）：
 >
 > ```bash
-> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.18.0
+> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.19.0
 > ```
 
 Web profile 把 `--profile desktop` 换成 `--profile web`。
@@ -139,7 +139,7 @@ Web profile 把 `--profile desktop` 换成 `--profile web`。
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.18.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.19.0.tgz
 ```
 > 桌面版的 profile 由 Electron 应用独占，若 `dsh` 命令不在 PATH 中，请使用 DSH 应用自带的载体 CLI（路径随安装位置而变，例如 `<DSH安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 
@@ -533,6 +533,28 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.19.0（2026-12-28）
+
+> 版本号是 **minor**：新增三处界面能力 —— 周额度显示**剩余百分比**、「生成图片」入口可以关掉、参考社区插件重做的视觉。`status` 文档新增 `showGenerateDock` 字段，`action` 路由新增 `dockVisible` 动作；其余字段与配置键保持不变。
+>
+> **刻意没做**：没有把「生成图片」入口默认打开（默认隐藏，需在插件页「显示」里勾选）；没有改动签到与自动签到的触发时机；贡献者名单仍只写真实的提交者 —— DeepSeek 与 MiniMax 是组织账号，无法作为提交作者出现在贡献者图里。
+
+#### 周额度显示剩余百分比
+
+- 胶囊、插件页与控制台的周额度行现在写成「5h 50%（2小时后）· 剩 50%」的形式：在「已用多少」旁边补上**还剩多少**，因为周额度才是决定还能不能用的一档。
+- 胶囊本身只显示「周 剩 50% · 5h 50%」，不再带倒计时 —— 输入框里不该有一串一直在跳的数字。
+
+#### 「生成图片」入口可以关掉
+
+- 输入框工具行里的「生成图片」入口现在**默认不显示**；在插件页「显示」分块里勾选「在对话输入框显示「生成图片」入口」后才出现，选择保存在插件状态里（`showGenerateDock`）。
+- 入口仍然只在选中 MiniMax 模型时出现 —— 两个条件同时满足才会画出来。
+
+#### 界面重做（参考 dsh-doubao-dock）
+
+- 颜色统一走一组命名 token：宿主的 CSS 变量优先，回退值用半透明灰，同一个值在深浅两套主题下都成立；卡片改成 12px 圆角加柔和阴影，胶囊与按钮改成 8px 圆角，弹出层 360px 宽、按 Esc 或点外部都会关闭。
+- 生成面板的模式切换从两个按钮改成下划线式标签；失败提示块改成强调色底。
+- 插件页开头新增标题栏：徽标、名称、一句话简介，右侧是 **Star 引导链接**（新标签页打开、不带 referrer）与插件版本号；读不到余额时标题栏照样在。
 
 ### 0.18.0（2026-12-28）
 

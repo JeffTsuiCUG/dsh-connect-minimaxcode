@@ -1733,6 +1733,9 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       capability,
       diagnostics: await buildDiagnostics(),
       showPill: pluginState.showPill ?? true,
+      // Hidden until it is switched on: the entry is a button in every
+      // composer's tool row, and most people never generate from there.
+      showGenerateDock: pluginState.showGenerateDock ?? false,
       imageDefaults: {
         aspectRatio: normalizeAspectRatio(pluginState.imageAspectRatio) ?? DEFAULT_IMAGE_ASPECT_RATIO,
         area: normalizeImageArea(pluginState.imageArea) ?? DEFAULT_IMAGE_AREA,
@@ -1957,6 +1960,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         pluginState = { ...pluginState, showPill }
         await writePluginState(pluginState)
         return { ok: true, showPill }
+      }
+      case 'dockVisible': {
+        // The same kind of choice as the pill: a display switch that takes
+        // effect on the next status read. It defaults to off, so the entry
+        // stays out of the composer until it is asked for.
+        const showGenerateDock = body.showGenerateDock
+        if (typeof showGenerateDock !== 'boolean') {
+          return { ok: false, error: 'showGenerateDock 必须是布尔值' }
+        }
+        pluginState = { ...pluginState, showGenerateDock }
+        await writePluginState(pluginState)
+        return { ok: true, showGenerateDock }
       }
       case 'imageOptions': {
         const nextAspect = body.aspectRatio === undefined

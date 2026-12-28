@@ -1984,6 +1984,16 @@ interface PluginState {
    * once, with no draft to save — see the note on the settings below.
    */
   showPill?: boolean;
+  /**
+   * Whether the composer shows the "generate a picture" entry.
+   *
+   * Off unless it is switched on. The entry puts a button in the tool row of
+   * every composer this plugin reaches, and it is only useful to someone who
+   * generates pictures from the conversation, so it is not drawn until it is
+   * asked for. Like `showPill` it is a display choice: nothing upstream
+   * changes, and it takes effect on the next status read.
+   */
+  showGenerateDock?: boolean;
   /** Preferred default aspect ratio for direct image-model calls. */
   imageAspectRatio?: string;
   /** Preferred default output area (`1K`/`2K`/`4K`) for direct image-model calls. */
@@ -2723,6 +2733,8 @@ interface StatusDocument {
   diagnostics?: DiagnosticsStatus;
   /** Whether the balance is drawn beside the composer. */
   showPill?: boolean;
+  /** Whether the composer shows the "generate a picture" entry. */
+  showGenerateDock?: boolean;
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: {
     aspectRatio: string;
@@ -2783,6 +2795,8 @@ interface StatusDeps {
   diagnostics?: DiagnosticsStatus;
   /** Whether the balance is drawn beside the composer. */
   showPill?: boolean;
+  /** Whether the composer shows the "generate a picture" entry. */
+  showGenerateDock?: boolean;
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: {
     aspectRatio: string;

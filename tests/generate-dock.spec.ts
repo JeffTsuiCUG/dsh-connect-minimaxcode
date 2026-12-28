@@ -24,6 +24,9 @@ const CLIENT_PATH = join(dirname(fileURLToPath(import.meta.url)), '..', 'lib', '
 const PIXEL_JPEG =
   'data:image/jpeg;base64,/9j/4QTsRXhpZgAATAAAACAgIAAAEAAQMABAFBAAAABQAAAAcAAABBBAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AKp//2Q=='
 
+/** The status document that keeps the dock switched on. */
+const DOCK_ON = { ok: true, showGenerateDock: true }
+
 interface Slot {
   options: { name?: string; id?: string; key?: string; order?: number; inject?: (sessionId?: string) => Record<string, unknown> }
   component: (props: unknown) => unknown
@@ -36,8 +39,15 @@ interface Loaded {
   requests: { url: string; method: string; body?: string }[]
 }
 
+interface Harness {
+  react: Record<string, unknown>
+  /** The harness for the component a gate returns, created on first use. */
+  child?: Harness
+  render(component: (props: unknown) => unknown, props: unknown): unknown
+}
+
 /** A React stand-in that keeps state between renders. */
-function reactHarness() {
+function reactHarness(): Harness {
   const states: unknown[] = []
   let cursor = 0
   const react = {
@@ -55,6 +65,7 @@ function reactHarness() {
   }
   return {
     react,
+    child: undefined,
     render(component: (props: unknown) => unknown, props: unknown) {
       cursor = 0
       return component(props)
@@ -63,14 +74,20 @@ function reactHarness() {
 }
 
 /** Load the built artifact the way the host's loader does. */
-function loadClient(answer: unknown = { ok: true, dataUrl: PIXEL_JPEG, mediaType: 'image/jpeg' }): Loaded {
+function loadClient(
+  answer: unknown = { ok: true, dataUrl: PIXEL_JPEG, mediaType: 'image/jpeg' },
+  status: unknown = DOCK_ON,
+): Loaded {
   const source = readFileSync(CLIENT_PATH, 'utf8')
   const loaded: Loaded = { registrations: [], slots: [], fetchCount: 0, requests: [] }
   const sandbox: Record<string, unknown> = {
     fetch: async (url: string, init?: { method?: string; body?: string }) => {
       loaded.fetchCount += 1
       loaded.requests.push({ url: String(url), method: init?.method ?? 'GET', body: init?.body })
-      return { ok: true, json: async () => answer }
+      // The picture comes from the generation route; everything else — the
+      // status the gate reads, the capability report — is answered as status.
+      const isPicture = String(url).includes('/generate')
+      return { ok: true, json: async () => (isPicture ? answer : status) }
     },
     setInterval: () => 0,
     clearInterval: () => {},
@@ -87,18 +104,64 @@ function loadClient(answer: unknown = { ok: true, dataUrl: PIXEL_JPEG, mediaType
   return loaded
 }
 
-/** Render one level deeper, past a gate that returns its own element. */
+/**
+ * Render one level deeper, past a gate that returns its own element.
+ *
+ * The gate and what it returns are two components, and each one's hooks
+ * start from its own first slot, so the child is rendered by a harness of
+ * its own — kept on the parent, so the dock's state survives between renders.
+ */
 function renderDeep(
-  harness: ReturnType<typeof reactHarness>,
+  harness: Harness,
   component: (props: unknown) => unknown,
   props: unknown,
 ): unknown {
   const first = harness.render(component, props)
   if (typeof first === 'object' && first !== null && typeof (first as { type?: unknown }).type === 'function') {
     const element = first as { type: (childProps: unknown) => unknown; props: unknown }
-    return harness.render(element.type, element.props)
+    harness.child ??= reactHarness()
+    return harness.child.render(element.type, element.props)
   }
   return first
+}
+
+/** Let the status read the gate waits for land. */
+async function settle(): Promise<void> {
+  await new Promise(resolve => setTimeout(resolve, 0))
+}
+
+/**
+ * Start the status read the gate waits for, and let it land.
+ *
+ * The entry is registered behind a gate that reads the switch from the status
+ * document, and a status read is asynchronous: the first render starts it and
+ * returns nothing, and every later render sees the answer. That is the same
+ * sequence a real render goes through, so the cases do it too.
+ */
+async function ready(
+  harness: Harness,
+  component: (props: unknown) => unknown,
+  props: unknown,
+): Promise<void> {
+  harness.render(component, props)
+  await settle()
+}
+
+/** Apply the client with the services a dock needs, and return the dock. */
+function applyDock(loaded: Loaded, harness: Harness, sessions?: unknown): Slot {
+  loaded.registrations[0]!.factory(() => harness.react).apply({
+    slots: {
+      inject: (_name: string, register: () => unknown) => register(),
+      register: (options: Slot['options'], component: (props: unknown) => unknown) => {
+        loaded.slots.push({ options, component })
+        return () => {}
+      },
+    },
+    locale: { register: () => {}, bind: () => (key: string) => key },
+    ...(sessions === undefined ? {} : { sessions }),
+    effect: (effect: () => unknown) => effect(),
+  })
+  return dockOf(loaded)
 }
 
 /** Every element in a rendered tree that carries an `onClick`. */
@@ -224,6 +287,33 @@ describe('the image dock', () => {
     expect(injected?.sessionId).toBe('session-42')
   })
 
+  it('stays out of the composer until it is switched on', async () => {
+    const loaded = loadClient(undefined, { ok: true })
+    const harness = reactHarness()
+    const dock = applyDock(loaded, harness)
+    const props = { ...dock.options.inject?.('session-1'), t: (key: string) => key }
+
+    await ready(harness, dock.component, props)
+    // Nothing is switched on, so the composer gets no entry at all.
+    expect(renderDeep(harness, dock.component, props)).toBeNull()
+  })
+
+  it("stays out while another connector's model is in effect", async () => {
+    const loaded = loadClient()
+    const harness = reactHarness()
+    const dock = applyDock(loaded, harness)
+    const props = {
+      ...dock.options.inject?.('session-1'),
+      t: (key: string) => key,
+      useProjection: () => ({ next: { provider: 'other-connector', model: 'other-model' } }),
+    }
+
+    await ready(harness, dock.component, props)
+    // The entry spends this account's allowance, so it belongs to this
+    // provider: with another one selected there is nothing to offer.
+    expect(renderDeep(harness, dock.component, props)).toBeNull()
+  })
+
   it('sends the generated picture to the conversation as a turn', async () => {
     const loaded = loadClient()
     const harness = reactHarness()
@@ -244,6 +334,8 @@ describe('the image dock', () => {
     const dock = dockOf(loaded)
     // The props are the ones the host's injection produced.
     const props = { ...dock.options.inject?.('session-1'), t: (key: string) => key }
+
+    await ready(harness, dock.component, props)
 
     const collapsed = JSON.stringify(renderDeep(harness, dock.component, props))
     expect(collapsed).toContain('generateToChat')
@@ -299,6 +391,8 @@ describe('the image dock', () => {
       inputActions: { addAttachments: (ids: string[]) => { added.push(ids) } },
     }
 
+    await ready(harness, dock.component, props)
+
     clickables(renderDeep(harness, dock.component, props))[0]!.props.onClick!()
     fields(renderDeep(harness, dock.component, props))[0]!.props.onChange!({ target: { value: '一只橘猫' } })
     runButton(renderDeep(harness, dock.component, props))!.props.onClick!()
@@ -309,7 +403,7 @@ describe('the image dock', () => {
     expect(added).toHaveLength(1)
     expect(added[0]).toEqual(['draft-0'])
     // The picture's arrival is the feedback: it is in the input box now.
-    const tree = JSON.stringify(harness.render(dock.component, props))
+    const tree = JSON.stringify(renderDeep(harness, dock.component, props))
     expect(tree).not.toContain('generateSendFailed')
   })
 
@@ -331,12 +425,14 @@ describe('the image dock', () => {
     const dock = dockOf(loaded)
     const props = { ...dock.options.inject?.('session-1'), t: (key: string) => key }
 
+    await ready(harness, dock.component, props)
+
     clickables(renderDeep(harness, dock.component, props))[0]!.props.onClick!()
     fields(renderDeep(harness, dock.component, props))[0]!.props.onChange!({ target: { value: '一只橘猫' } })
     runButton(renderDeep(harness, dock.component, props))!.props.onClick!()
     await new Promise(resolve => setTimeout(resolve, 20))
 
-    const tree = JSON.stringify(harness.render(dock.component, props))
+    const tree = JSON.stringify(renderDeep(harness, dock.component, props))
     // The message now names the missing piece rather than one blanket failure.
     expect(tree).toContain('generateNoSessions')
   })
@@ -361,7 +457,10 @@ describe('the image dock', () => {
     const dock = dockOf(loaded)
     const props = { ...dock.options.inject?.('session-1'), t: (key: string) => key }
 
-    harness.render(dock.component, props)
+    await ready(harness, dock.component, props)
+    // The dock mounts once the status says it is switched on, and it reports
+    // what the host offers as it mounts.
+    renderDeep(harness, dock.component, props)
     await new Promise(resolve => setTimeout(resolve, 20))
 
     // The report went to the plugin's own route, so it can be read from the
@@ -396,12 +495,14 @@ describe('the image dock', () => {
     // A host that names no session at all.
     const props = { t: (key: string) => key }
 
+    await ready(harness, dock.component, props)
+
     clickables(renderDeep(harness, dock.component, props))[0]!.props.onClick!()
     fields(renderDeep(harness, dock.component, props))[0]!.props.onChange!({ target: { value: '一只橘猫' } })
     runButton(renderDeep(harness, dock.component, props))!.props.onClick!()
     await new Promise(resolve => setTimeout(resolve, 20))
 
-    const tree = JSON.stringify(harness.render(dock.component, props))
+    const tree = JSON.stringify(renderDeep(harness, dock.component, props))
     expect(tree).toContain('generateNoSession')
   })
 })
@@ -477,6 +578,8 @@ describe('the image dock sends through the session it was given', () => {
     const dock = dockOf(loaded)
     const props = { ...dock.options.inject?.('session-1'), t: (key: string) => key }
 
+    await ready(harness, dock.component, props)
+
     clickables(renderDeep(harness, dock.component, props))[0]!.props.onClick!()
     fields(renderDeep(harness, dock.component, props))[0]!.props.onChange!({
       target: { value: '一只橘猫' },
@@ -514,6 +617,8 @@ describe('the image dock sends through the session it was given', () => {
     })
     const dock = dockOf(loaded)
     const props = { ...dock.options.inject?.('session-1'), t: (key: string) => key }
+
+    await ready(harness, dock.component, props)
 
     clickables(renderDeep(harness, dock.component, props))[0]!.props.onClick!()
     fields(renderDeep(harness, dock.component, props))[0]!.props.onChange!({
@@ -556,6 +661,8 @@ describe('the image dock sends through the session it was given', () => {
     const dock = dockOf(loaded)
     const props = { ...dock.options.inject?.('session-1'), t: (key: string) => key }
 
+    await ready(harness, dock.component, props)
+
     clickables(renderDeep(harness, dock.component, props))[0]!.props.onClick!()
     fields(renderDeep(harness, dock.component, props))[0]!.props.onChange!({
       target: { value: '一只橘猫' },
@@ -565,7 +672,7 @@ describe('the image dock sends through the session it was given', () => {
 
     // A refused prompt resolves with `{ ok: false }` rather than throwing, so
     // the dock has to read the outcome instead of assuming it worked.
-    const tree = JSON.stringify(harness.render(dock.component, props))
+    const tree = JSON.stringify(renderDeep(harness, dock.component, props))
     expect(tree).toContain('generateSendFailed')
   })
 })

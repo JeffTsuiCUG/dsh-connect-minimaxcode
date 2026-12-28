@@ -133,7 +133,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.18.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.19.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -581,6 +581,28 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.19.0 (2026-12-28)
+
+> The version is **minor**: three interface capabilities are added — the weekly allowance now shows what is **left**, the "generate a picture" entry can be switched off, and the visuals are redone after a community plugin. The `status` document carries a new `showGenerateDock` field and the `action` route a new `dockVisible` action; every other field and configuration key is unchanged.
+>
+> **Deliberately not done**: the "generate a picture" entry is not switched on by default (it is hidden until ticked under "Display" on the plugin page); the check-in and its automatic trigger are untouched; the contributors stay the real committers — DeepSeek and MiniMax are organisation accounts and cannot appear as commit authors in the contributors graph.
+
+#### The weekly allowance shows what is left
+
+- The pill, the plugin page and the console now write the weekly row as "5h 50% (in 2h) · 50% left": next to how much was used, how much is **still there**, because the weekly window is the one that decides whether anything works.
+- The pill itself only shows "weekly 50% left · 5h 50%", without a countdown — the composer should not carry a number that keeps ticking.
+
+#### The "generate a picture" entry can be switched off
+
+- The entry in the composer's tool row is **hidden by default**; it appears once "Show the "generate a picture" entry in the composer" is ticked under "Display" on the plugin page, and the choice is kept in the plugin state (`showGenerateDock`).
+- The entry still only appears while a MiniMax model is selected — both conditions must hold.
+
+#### The interface, redone (after dsh-doubao-dock)
+
+- Colours go through one set of named tokens: the host's own CSS variables win, the fallbacks are translucent grays, so the same value reads on a light and on a dark theme. Cards get a 12px radius and a soft shadow, the pill and buttons an 8px radius, and the popover is 360px wide and closes on Escape or on a press outside it.
+- The generation panel's mode switch is two underlined tabs instead of two buttons; the failure notice gets an accent-tinted background.
+- The plugin page opens with a header: the mark, the name, a one-line summary, and on the far side a **Star link** (opens in a new tab, sends no referrer) and the plugin version. The header is there even when the balance cannot be read.
 
 ### 0.18.0 (2026-12-28)
 

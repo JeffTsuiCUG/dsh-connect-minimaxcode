@@ -463,6 +463,8 @@ export interface StatusDocument {
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
   showPill?: boolean
+  /** Whether the composer shows the "generate a picture" entry. */
+  showGenerateDock?: boolean
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: { aspectRatio: string; area: string }
   /** The choices the generation endpoints offer. */
@@ -522,6 +524,8 @@ export interface StatusDeps {
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
   showPill?: boolean
+  /** Whether the composer shows the "generate a picture" entry. */
+  showGenerateDock?: boolean
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: { aspectRatio: string; area: string }
   /** The choices the generation endpoints offer. */
@@ -581,6 +585,7 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.resetCardsError === undefined ? {} : { resetCardsError: deps.resetCardsError },
     ...deps.diagnostics === undefined ? {} : { diagnostics: deps.diagnostics },
     ...deps.showPill === undefined ? {} : { showPill: deps.showPill },
+    ...deps.showGenerateDock === undefined ? {} : { showGenerateDock: deps.showGenerateDock },
     ...deps.imageDefaults === undefined ? {} : { imageDefaults: deps.imageDefaults },
     ...deps.capability === undefined ? {} : { capability: deps.capability },
     ...deps.generation === undefined ? {} : { generation: deps.generation },

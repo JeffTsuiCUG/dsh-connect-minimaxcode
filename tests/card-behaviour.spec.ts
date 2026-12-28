@@ -301,6 +301,28 @@ describe('what the card draws', () => {
     expect(calls[0]!.body).toContain('"showPill":false')
   })
 
+  it('draws the picture-entry switch, off until it is asked for', async () => {
+    const loaded = loadClient({ status: STATUS, action: { ok: true, showGenerateDock: true } })
+    const harness = reactHarness()
+    loaded.registrations[0]!.factory(() => harness.react).apply(host(loaded))
+    const rendered = await settled(harness, pageOf(loaded).component, { t: (key: string) => key })
+
+    // It has a block of its own, so one switch is one block here too.
+    const block = all(rendered).find(entry => entry.props['data-minimax-dock-toggle'] !== undefined)
+    expect(block, '生成图片开关所在的分块没有被找到').toBeDefined()
+    const boxes = all(block!).filter(entry => entry.props.type === 'checkbox')
+    expect(boxes.length, '图片入口分块里只有一个开关').toBe(1)
+    // Nothing asked for the entry, so it is off: the status carries no switch.
+    expect(boxes[0]!.props.checked).toBe(false)
+
+    ;(boxes[0]!.props.onChange as (event: { target: { checked: boolean } }) => void)({ target: { checked: true } })
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const calls = loaded.requests.filter(entry => entry.url.includes('action'))
+    expect(calls.length, '开关拨动后 action 没有被调用').toBe(1)
+    expect(calls[0]!.url).toContain('action=dockVisible')
+    expect(calls[0]!.body).toContain('"showGenerateDock":true')
+  })
+
   it('shows the remedy, the charged warning and the upstream words when a call fails', async () => {
     const loaded = loadClient({
       status: STATUS,
@@ -459,5 +481,32 @@ describe('the diagnostics section is drawn like the rest of the card', () => {
     }
     // Only the upstream's own words stay collapsed.
     expect(all(rendered).some(entry => entry.props['data-minimax-generation-upstream'] !== undefined)).toBe(true)
+  })
+})
+
+describe('the page opens with a Star link and the plugin version', () => {
+  it('draws the header even when the balance cannot be read, and the link leaves in a new tab', async () => {
+    const loaded = loadClient({ status: { ok: true, state: 'signed-out', credits: { state: 'signed-out' } } })
+    const harness = reactHarness()
+    loaded.registrations[0]!.factory(() => harness.react).apply(host(loaded))
+    const rendered = await settled(harness, pageOf(loaded).component, { t: (key: string) => key })
+    const header = all(rendered).find(entry => entry.props['data-minimax-page-header'] !== undefined)
+    expect(header, '页面开头没有画出标题栏').toBeDefined()
+    const star = all(header).find(entry => entry.props['data-minimax-star'] !== undefined)
+    expect(star, '标题栏里没有 Star 链接').toBeDefined()
+    expect(star!.props.href).toBe('https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/stargazers')
+    expect(star!.props.target).toBe('_blank')
+    expect(star!.props.rel).toBe('noreferrer')
+    expect(textOf(header)).toContain('★')
+  })
+
+  it('shows the plugin version beside it when the status carries one', async () => {
+    const loaded = loadClient({ status: { ...STATUS, diagnostics: { pluginVersion: '0.19.0' } } })
+    const harness = reactHarness()
+    loaded.registrations[0]!.factory(() => harness.react).apply(host(loaded))
+    const rendered = await settled(harness, pageOf(loaded).component, { t: (key: string) => key })
+    const header = all(rendered).find(entry => entry.props['data-minimax-page-header'] !== undefined)
+    expect(header, '页面开头没有画出标题栏').toBeDefined()
+    expect(textOf(header)).toContain('v0.19.0')
   })
 })

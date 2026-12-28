@@ -286,6 +286,8 @@ interface StatusDocument {
   diagnostics?: DiagnosticsStatus
   /** Whether the balance is drawn beside the composer. */
   showPill?: boolean
+  /** Whether the composer shows the "generate a picture" entry. */
+  showGenerateDock?: boolean
   /** Active default aspect ratio and output area for direct image-model calls. */
   imageDefaults?: { aspectRatio: string; area: string }
   usageProfile?: {
@@ -429,6 +431,8 @@ interface GenerationFailure {
   const PANEL_ID = `${BUNDLE_NAME}:panel`
   const GENERATE_PATH = '/plugins/dsh-connect-minimaxcode/generate'
   const CAPABILITY_PATH = '/plugins/dsh-connect-minimaxcode/capability'
+  /** Where this plugin's own stars live, for the page's Star link. */
+  const REPO_STAR_URL = 'https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/stargazers'
   const POLL_INTERVAL_MS = 20_000
   /**
    * The provider id the host side registers with `llm.registerAdapter`.
@@ -523,6 +527,10 @@ interface GenerationFailure {
     quotaNoticeAll: 'Scale 档：所有模型都只消耗周额度，不占用 5 小时额度。',
     displayTitle: '显示',
     showPill: '在对话输入框显示积分余额',
+    showGenerateDock: '在对话输入框显示「生成图片」入口',
+    remaining: '剩 {percent}%',
+    pageSubtitle: '积分、计划额度、签到与图像生成',
+    starCta: '点个 Star',
     diagnosticsTitle: '诊断信息',
     diagnosticsHint: '这一栏是只读的，可整段复制进 issue，它不会改变任何设置。',
     diagnosticsPluginVersion: '插件版本',
@@ -720,6 +728,10 @@ interface GenerationFailure {
     quotaNoticeAll: 'Scale: every model draws on the weekly allowance only — the 5-hour window does not apply.',
     displayTitle: 'Display',
     showPill: 'Show the credit balance in the composer',
+    showGenerateDock: 'Show the "generate a picture" entry in the composer',
+    remaining: '{percent}% left',
+    pageSubtitle: 'Credits, plan allowance, check-in and image generation',
+    starCta: 'Give it a Star',
     diagnosticsTitle: 'Diagnostics',
     diagnosticsHint: 'This section is read-only. Copy it into an issue as it stands; it changes nothing.',
     diagnosticsPluginVersion: 'Plugin version',
@@ -986,6 +998,17 @@ interface GenerationFailure {
       }
 
       /**
+       * What a window still has, as a whole percent and never below zero.
+       *
+       * The upstream reports the share already used, and what is left is the
+       * number most people are looking for, so it is derived here once rather
+       * than in every place that shows a window.
+       */
+      function remainingPercent(usedPercent: number): number {
+        return Math.max(0, 100 - Math.round(usedPercent))
+      }
+
+      /**
        * The plan's two rolling usage windows, shared by the pill's detail and
        * the page card.
        *
@@ -999,7 +1022,9 @@ interface GenerationFailure {
         if (rateLimit.interval === undefined || rateLimit.weekly === undefined) return []
         return [
           row(t('usageWindow', { duration: windowLabel(rateLimit.interval) }), `${rateLimit.interval.usedPercent}%(${t('resetIn', { duration: countdown(rateLimit.interval.resetAtMs) })})`),
-          row(t('usageWindow', { duration: windowLabel(rateLimit.weekly) }), `${rateLimit.weekly.usedPercent}%(${t('resetIn', { duration: countdown(rateLimit.weekly.resetAtMs) })})`),
+          // The weekly window is the one the allowance is really spent from,
+          // so its row also says what is left.
+          row(t('usageWindow', { duration: windowLabel(rateLimit.weekly) }), `${rateLimit.weekly.usedPercent}%(${t('resetIn', { duration: countdown(rateLimit.weekly.resetAtMs) })}) · ${t('remaining', { percent: remainingPercent(rateLimit.weekly.usedPercent) })}`),
         ]
       }
 
@@ -1170,7 +1195,7 @@ interface GenerationFailure {
        * have taken the first one.
        */
       function generationNoteBlock(t: (key: string, params?: Record<string, unknown>) => string, note: GenerationNote): unknown {
-        return h('div', { style: mutedStyle, 'data-minimax-generation-note': true },
+        return h('div', { style: noticeStyle, 'data-minimax-generation-note': true },
           h('div', null, note.text),
           note.charged === true
             ? h('div', { style: warnStyle, 'data-minimax-generation-charged': true }, t('failureCharged'))
@@ -1532,10 +1557,40 @@ interface GenerationFailure {
         // still in progress until the cursor actually leaves.
         const pinned = React.useRef(false)
         const skipHover = React.useRef(false)
+        // The pill's own node, so a press elsewhere can be told apart from a
+        // press on the pill itself.
+        const rootRef = React.useRef<unknown>(null)
         const t = props.t ?? ((key: string, params?: Record<string, unknown>) => {
           const template = zh[key] ?? key
           return template.replace(/\{(\w+)\}/g, (_match, name: string) => String(params?.[name] ?? ''))
         })
+
+        // Escape closes the detail, and so does a press anywhere outside the
+        // pill: the two ways a small popover is expected to go away without
+        // hunting for the button again. Hover is left alone — the cursor
+        // leaving already closes a detail that is not pinned.
+        React.useEffect(() => {
+          if (!open || typeof document === 'undefined') return
+          const close = (): void => {
+            pinned.current = false
+            skipHover.current = true
+            setOpen(false)
+          }
+          const onKey = (event: KeyboardEvent): void => {
+            if (event.key === 'Escape') close()
+          }
+          const onPointer = (event: MouseEvent): void => {
+            const root = rootRef.current as { contains?: (node: unknown) => boolean } | null
+            if (root?.contains?.(event.target) === true) return
+            close()
+          }
+          document.addEventListener('keydown', onKey)
+          document.addEventListener('mousedown', onPointer)
+          return () => {
+            document.removeEventListener('keydown', onKey)
+            document.removeEventListener('mousedown', onPointer)
+          }
+        }, [open])
 
         const credits_ = status?.credits
         const usage = status?.usage
@@ -1546,10 +1601,12 @@ interface GenerationFailure {
           : undefined
         // A window that is used up means the plan cannot serve the next
         // request right now, so the balance is the number worth seeing.
-        // Otherwise the pill leads with the short window — the one that gates
-        // the next request — named by the length the server gives it. No
-        // windows, the balance again: the pill never shows nothing just
-        // because one read failed.
+        // Otherwise the pill leads with what the weekly window still has —
+        // the allowance most requests are drawn from, and the number that
+        // lasts — followed by the short window's used share. Both are named by
+        // the length the server gives them. No windows, the balance again:
+        // the pill never shows nothing just because one read failed, and an
+        // account without a plan reads exactly as it did before.
         const exhausted = windows !== undefined
           && (windows.interval.usedPercent >= 100 || windows.weekly.usedPercent >= 100)
         const balance = available
@@ -1557,7 +1614,7 @@ interface GenerationFailure {
           : t(credits_?.state === 'expired' ? 'expired' : credits_?.state === 'signed-out' ? 'signedOut' : 'unavailable')
         const label = windows === undefined || exhausted
           ? balance
-          : `${windowLabel(windows.interval)}  ${windows.interval.usedPercent}%(${t('resetIn', { duration: countdown(windows.interval.resetAtMs) })})`
+          : `${windowLabel(windows.weekly)} ${t('remaining', { percent: remainingPercent(windows.weekly.usedPercent) })} · ${windowLabel(windows.interval)} ${windows.interval.usedPercent}%`
 
         const detail = available
           ? h('div', { style: detailStyle, 'data-minimax-credits-detail': true },
@@ -1586,7 +1643,7 @@ interface GenerationFailure {
             ))
           : null
 
-        return h('div', { style: wrapStyle, 'data-minimax-credits': true },
+        return h('div', { style: wrapStyle, 'data-minimax-credits': true, ref: rootRef },
           h('button', {
             type: 'button',
             style: buttonStyle,
@@ -2050,6 +2107,25 @@ interface GenerationFailure {
         )
       }
 
+      /**
+       * The dock, only while it is switched on and this plugin's provider is
+       * the one in effect.
+       *
+       * The entry spends this account's generation allowance, so it belongs to
+       * the MiniMax provider the same way the balance does: with another
+       * connector's model selected it would offer a picture the next request
+       * has nothing to do with. It is also off until the person asks for it,
+       * because it is a button in the tool row of every composer.
+       */
+      function GenerateDockGate(props: SlotProps) {
+        const [status] = useStatus()
+        const projection = props.useProjection?.('modelSelection')
+        const provider = (projection?.next ?? projection?.lastUsed)?.provider
+        if (provider !== undefined && provider !== MINIMAX_PROVIDER_ID) return null
+        if (status?.showGenerateDock !== true) return null
+        return h(GenerateDock, props)
+      }
+
       /** The small count-up icon in the sidebar rail. */
       function PanelIcon(props: SlotProps): unknown {
         const size = props.size ?? 18
@@ -2100,13 +2176,16 @@ interface GenerationFailure {
         t: (key: string, params?: Record<string, unknown>) => string,
         label: string,
         value?: { usedPercent: number; resetAtMs: number },
+        showRemaining = false,
       ): unknown {
         if (value === undefined) return null
         const percent = Math.max(0, Math.min(100, value.usedPercent))
         return h('div', { style: { borderTop: '1px solid var(--dsh-panel-border, currentColor)', paddingTop: '6px' } },
           h('div', { style: rowStyle },
             h('span', null, label),
-            h('span', null, t('used', { percent: Math.round(value.usedPercent) }))),
+            h('span', null, showRemaining
+              ? t('remaining', { percent: remainingPercent(value.usedPercent) })
+              : t('used', { percent: Math.round(value.usedPercent) }))),
           h('div', { style: panelBarStyle }, h('div', { style: { ...panelBarFillStyle, width: `${percent}%` } })),
           h('div', { style: mutedStyle }, t('resetIn', { duration: countdown(value.resetAtMs) })),
         )
@@ -2182,7 +2261,7 @@ interface GenerationFailure {
               rateLimit?.state === 'ok'
                 ? h('div', null,
                   panelWindowRow(t, t('windowShort'), rateLimit.interval),
-                  panelWindowRow(t, t('windowWeekly'), rateLimit.weekly))
+                  panelWindowRow(t, t('windowWeekly'), rateLimit.weekly, true))
                 : h('div', { style: mutedStyle },
                   rateLimit?.reason === 'no-subscription' ? t('planNoSubscription') : t('planUnavailable')),
             ),
@@ -2814,12 +2893,12 @@ interface GenerationFailure {
           h('div', { style: rowStyle },
             h('button', {
               type: 'button',
-              style: mode === 'image' ? tabActiveStyle : actionButtonStyle,
+              style: mode === 'image' ? tabActiveStyle : tabStyle,
               onClick: () => { setMode('image'); setPicture(undefined); setVideo(undefined) },
             }, t('generateImage')),
             h('button', {
               type: 'button',
-              style: mode === 'video' ? tabActiveStyle : actionButtonStyle,
+              style: mode === 'video' ? tabActiveStyle : tabStyle,
               onClick: () => { setMode('video'); setPicture(undefined); setVideo(undefined) },
             }, t('generateVideo'))),
           h('textarea', {
@@ -2866,6 +2945,33 @@ interface GenerationFailure {
         )
       }
 
+      /**
+       * The page's opening: what this is, and where to say thanks.
+       *
+       * The Star link is the one thing on the page that leaves the app, so it
+       * opens in a new tab and sends no referrer. It is a plain link: nothing
+       * in the plugin's state depends on it. The version beside it is the
+       * plugin's own, so a report can start with it.
+       */
+      function pageHeader(t: (key: string, params?: Record<string, unknown>) => string, status?: StatusDocument): unknown {
+        const version = status?.diagnostics?.pluginVersion
+        return h('div', { style: headerStyle, 'data-minimax-page-header': true },
+          h('div', { style: logoStyle, 'aria-hidden': true }, 'M'),
+          h('div', { style: { minWidth: 0 } },
+            h('div', { style: titleStyle }, t('title')),
+            h('div', { style: subtitleStyle }, t('pageSubtitle'))),
+          h('div', { style: headerSideStyle },
+            h('a', {
+              style: starLinkStyle,
+              href: REPO_STAR_URL,
+              target: '_blank',
+              rel: 'noreferrer',
+              'data-minimax-star': true,
+            }, t('starCta'), h('span', { style: starGlyphStyle }, '★')),
+            version === undefined ? null : h('span', { style: versionBadgeStyle }, `v${version}`)),
+        )
+      }
+
       function PluginPage(props: SlotProps) {
         const [status, refresh] = useStatus()
         const t = props.t ?? ((key: string, params?: Record<string, unknown>) => {
@@ -2904,6 +3010,7 @@ interface GenerationFailure {
 
         if (!available) {
           return h('div', { style: pageStyle, 'data-minimax-page': true },
+            pageHeader(t, status),
             h('div', { style: cardStyle, 'data-minimax-credits-card': true },
               h('div', { style: cardTitleStyle }, t('title')),
               h('div', { style: rowStyle },
@@ -2944,6 +3051,7 @@ interface GenerationFailure {
           ? (login.source === 'plugin' ? t('loginPlugin') : t('loginDesktop'))
           : undefined
         return h('div', { style: pageStyle, 'data-minimax-page': true },
+          pageHeader(t, status),
           h('div', { style: cardStyle, 'data-minimax-credits-card': true },
             h('div', { style: cardHeadStyle },
               h('span', { style: cardTitleStyle }, t('title')),
@@ -3018,9 +3126,10 @@ interface GenerationFailure {
               // makes, and both change something upstream.
               spendSection,
               resetSection,
-              // A display choice: it takes effect at once, with no draft to
-              // save. The other things on this page are facts to read; this
-              // is the one control, and it changes only what is drawn.
+              // Display choices: they take effect at once, with no draft to
+              // save. The other things on this page are facts to read; these
+              // are the controls, and they change only what is drawn. Each
+              // sits in a block of its own, so one switch is one block.
               h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-pill-toggle': true },
                 h('div', { style: boxTitleStyle }, t('displayTitle')),
                 h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
@@ -3034,6 +3143,22 @@ interface GenerationFailure {
                   h('span', null, t('showPill')),
                 ),
               ),
+              // The picture entry is off until it is asked for: it is a
+              // button in the tool row of every composer, and it spends the
+              // account's generation allowance when it is used.
+              h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-dock-toggle': true },
+                h('div', { style: boxTitleStyle }, t('displayTitle')),
+                h('label', { style: checkboxStyle },
+                  h('input', {
+                    type: 'checkbox',
+                    checked: status?.showGenerateDock === true,
+                    onChange: (event: { target: { checked: boolean } }) => {
+                      void act('dockVisible', { showGenerateDock: event.target.checked })
+                    },
+                  }),
+                  h('span', null, t('showGenerateDock')),
+                ),
+              ),
             ),
           ),
           // The generation panel does not need the balance: it spends the
@@ -3042,6 +3167,78 @@ interface GenerationFailure {
           h(GenerationPanel, props),
         )
       }
+      /**
+       * The colours, named once.
+       *
+       * The host's own tokens win wherever it offers one, so a surface follows
+       * the theme the host is in. The fallbacks are translucent grays rather
+       * than fixed colours, so the same value reads on a light and on a dark
+       * panel. The accent and the Star's gold are the only fixed hues.
+       */
+      const color = {
+        panel: 'var(--dsh-panel-background, Canvas)',
+        ink: 'var(--dsh-panel-foreground, CanvasText)',
+        line: 'var(--dsh-panel-border, rgba(127, 127, 127, 0.28))',
+        row: 'var(--dsh-muted, rgba(127, 127, 127, 0.10))',
+        accent: 'var(--dsh-accent, #5686fe)',
+        accentSoft: 'rgba(86, 134, 254, 0.07)',
+        accentLine: 'rgba(86, 134, 254, 0.17)',
+        star: '#f5b942',
+        shadowCard: '0 5px 18px rgba(0, 0, 0, 0.03)',
+        shadowPopover: '0 12px 35px rgba(0, 0, 0, 0.13)',
+      }
+      // The page's opening line: the mark, the name and what the page is for,
+      // with the Star link and the version pushed to the far side.
+      const headerStyle = {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '14px',
+        flexWrap: 'wrap' as const,
+      }
+      const logoStyle = {
+        alignItems: 'center',
+        background: color.accentSoft,
+        border: `1px solid ${color.line}`,
+        borderRadius: '14px',
+        color: color.accent,
+        display: 'inline-flex',
+        flex: '0 0 auto',
+        fontSize: '24px',
+        fontWeight: 650,
+        height: '56px',
+        justifyContent: 'center',
+        width: '56px',
+      }
+      const titleStyle = { fontSize: '20px', fontWeight: 650, letterSpacing: '-0.4px', lineHeight: 1.3 }
+      const subtitleStyle = { fontSize: '12px', opacity: 0.7, marginTop: '2px' }
+      const headerSideStyle = { alignItems: 'center', display: 'flex', gap: '10px', marginLeft: 'auto' }
+      const starLinkStyle = {
+        alignItems: 'center',
+        color: color.accent,
+        display: 'inline-flex',
+        fontSize: '12px',
+        fontWeight: 500,
+        gap: '4px',
+        padding: '4px',
+        textDecoration: 'none',
+      }
+      const starGlyphStyle = { color: color.star }
+      const versionBadgeStyle = {
+        border: `1px solid ${color.line}`,
+        borderRadius: '8px',
+        fontFamily: 'var(--dsh-mono, ui-monospace, monospace)',
+        fontSize: '11px',
+        padding: '3px 10px',
+      }
+      // A notice is the page's one tinted block: it says "read this" without
+      // competing with the numbers.
+      const noticeStyle = {
+        background: color.accentSoft,
+        border: `1px solid ${color.accentLine}`,
+        borderRadius: '9px',
+        fontSize: '12px',
+        padding: '13px 15px',
+      }
       const wrapStyle = {
         position: 'relative' as const,
         display: 'inline-flex',
@@ -3049,16 +3246,17 @@ interface GenerationFailure {
       }
       const buttonStyle = {
         appearance: 'none' as const,
-        background: 'transparent',
-        border: '1px solid var(--dsh-composer-dock-inset, currentColor)',
-        borderRadius: '999px',
+        background: color.row,
+        border: 'none',
+        borderRadius: '8px',
         color: 'inherit',
         cursor: 'pointer',
         font: 'inherit',
         fontSize: '12px',
         lineHeight: 1.4,
-        opacity: 0.8,
-        padding: '1px 8px',
+        minHeight: '30px',
+        padding: '5px 10px',
+        whiteSpace: 'nowrap' as const,
       }
       const dockStyle = {
         display: 'flex',
@@ -3080,13 +3278,15 @@ interface GenerationFailure {
         bottom: 'calc(100% + 6px)',
         left: 0,
         zIndex: 10,
-        minWidth: '260px',
-        borderRadius: '14px',
-        background: 'var(--dsh-panel-background, Canvas)',
-        color: 'var(--dsh-panel-foreground, CanvasText)',
-        border: '1px solid var(--dsh-panel-border, currentColor)',
-        boxShadow: '0 6px 20px rgba(0,0,0,0.18)',
-        padding: '10px',
+        width: '360px',
+        maxWidth: 'min(360px, calc(100vw - 28px))',
+        boxSizing: 'border-box' as const,
+        borderRadius: '12px',
+        background: color.panel,
+        color: color.ink,
+        border: `1px solid ${color.line}`,
+        boxShadow: color.shadowPopover,
+        padding: '18px 20px',
         fontSize: '12px',
         lineHeight: 1.6,
         textAlign: 'left' as const,
@@ -3124,13 +3324,14 @@ interface GenerationFailure {
       const cardStyle = {
         display: 'flex',
         flexDirection: 'column' as const,
-        gap: '8px',
+        gap: '10px',
         fontSize: '13px',
         lineHeight: 1.6,
-        background: 'var(--dsh-panel-background, Canvas)',
-        border: '1px solid var(--dsh-panel-border, currentColor)',
-        borderRadius: '14px',
-        padding: '12px',
+        background: color.panel,
+        border: `1px solid ${color.line}`,
+        borderRadius: '12px',
+        boxShadow: color.shadowCard,
+        padding: '14px 16px',
       }
       const cardHeadStyle = {
         display: 'flex',
@@ -3165,13 +3366,14 @@ interface GenerationFailure {
       const genCardStyle = {
         display: 'flex',
         flexDirection: 'column' as const,
-        gap: '8px',
+        gap: '10px',
         fontSize: '13px',
         lineHeight: 1.6,
-        background: 'var(--dsh-panel-background, Canvas)',
-        border: '1px solid var(--dsh-panel-border, currentColor)',
-        borderRadius: '14px',
-        padding: '12px',
+        background: color.panel,
+        border: `1px solid ${color.line}`,
+        borderRadius: '12px',
+        boxShadow: color.shadowCard,
+        padding: '14px 16px',
       }
       const cardTitleStyle = { fontWeight: 600 }
       const bigNumberStyle = { fontSize: '20px', fontWeight: 600, marginBottom: '2px' }
@@ -3203,14 +3405,16 @@ interface GenerationFailure {
       }
       const actionButtonStyle = {
         appearance: 'none' as const,
-        background: 'transparent',
-        border: '1px solid var(--dsh-panel-border, currentColor)',
-        borderRadius: '6px',
+        background: color.panel,
+        border: `1px solid ${color.line}`,
+        borderRadius: '8px',
         color: 'inherit',
         cursor: 'pointer',
         font: 'inherit',
         fontSize: '12px',
-        padding: '2px 10px',
+        fontWeight: 500,
+        minHeight: '28px',
+        padding: '4px 12px',
         width: 'fit-content',
       }
       const linkStyle = { color: 'inherit', fontSize: '12px' }
@@ -3230,32 +3434,42 @@ interface GenerationFailure {
       const dayTodayStyle = { opacity: 1, fontWeight: 600 }
       const dayClaimedStyle = { background: 'var(--dsh-panel-border, currentColor)', opacity: 0.9 }
 
-      const tabActiveStyle = {
-        appearance: 'none',
-        padding: '2px 8px',
-        borderRadius: '6px',
-        border: '1px solid var(--dsh-panel-border, currentColor)',
-        background: 'var(--dsh-panel-bg, transparent)',
+      // The mode switch reads as tabs rather than as a pair of buttons: the one
+      // in effect carries a hairline in the accent colour, the other nothing.
+      const tabStyle = {
+        appearance: 'none' as const,
+        background: 'transparent',
+        border: 'none',
+        borderBottom: '2px solid transparent',
         color: 'inherit',
-        font: 'inherit',
         cursor: 'pointer',
+        font: 'inherit',
+        fontSize: '13px',
+        opacity: 0.7,
+        padding: '6px 10px 7px',
+      }
+      const tabActiveStyle = {
+        ...tabStyle,
+        borderBottom: `2px solid ${color.accent}`,
         fontWeight: 600,
+        opacity: 1,
       }
       const promptStyle = {
         width: '100%',
         boxSizing: 'border-box',
-        padding: '6px',
-        borderRadius: '6px',
-        border: '1px solid var(--dsh-panel-border, currentColor)',
+        padding: '8px 10px',
+        borderRadius: '8px',
+        border: `1px solid ${color.line}`,
         background: 'transparent',
         color: 'inherit',
         font: 'inherit',
+        lineHeight: 1.6,
         resize: 'vertical',
       }
       const selectStyle = {
-        padding: '2px 4px',
-        borderRadius: '6px',
-        border: '1px solid var(--dsh-panel-border, currentColor)',
+        padding: '4px 8px',
+        borderRadius: '8px',
+        border: `1px solid ${color.line}`,
         background: 'transparent',
         color: 'inherit',
         font: 'inherit',
@@ -3306,7 +3520,9 @@ interface GenerationFailure {
             inject: () => ({ t }),
           }, CreditPillGate))
           // The image dock sits beside the balance: it is the same provider's
-          // capability, and it needs the session the composer belongs to.
+          // capability, and it needs the session the composer belongs to. It
+          // goes through a gate — off until it is switched on, and hidden
+          // whenever another connector's model is in effect.
           context.slots.inject('conversation.input.left', () => context.slots.register({
             name: 'conversation.input.left',
             id: 'minimax-generate',
@@ -3316,7 +3532,7 @@ interface GenerationFailure {
             // session it is scoped to — which is how the dock learns which
             // conversation a picture belongs to.
             inject: (sessionId?: string) => ({ t, sessionId }),
-          }, GenerateDock))
+          }, GenerateDockGate))
           // Aspect-ratio and resolution pill: visible only when an H3 image
           // model is selected in the host's model picker.
           context.slots.inject('conversation.input.left', () => context.slots.register({
