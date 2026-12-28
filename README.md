@@ -130,7 +130,7 @@ dsh plugin --profile desktop add dsh-connect-minimaxcode
 > **想立刻用上积分余额与到期提示**，请锁版本安装 —— pnpm 11 默认 `minimumReleaseAge` 为 1440 分钟，新版本发布后 24 小时内不带版本号的安装会解析到**较早的版本**（当前会落到 0.2.x，而积分功能是 0.3.0 才有的）：
 >
 > ```bash
-> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.17.1
+> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.18.0
 > ```
 
 Web profile 把 `--profile desktop` 换成 `--profile web`。
@@ -139,7 +139,7 @@ Web profile 把 `--profile desktop` 换成 `--profile web`。
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.1.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.18.0.tgz
 ```
 > 桌面版的 profile 由 Electron 应用独占，若 `dsh` 命令不在 PATH 中，请使用 DSH 应用自带的载体 CLI（路径随安装位置而变，例如 `<DSH安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 
@@ -533,6 +533,22 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.18.0（2026-12-28）
+
+> 版本号是 **minor**：没有新增能力，但**签到提示的形状变了** —— 原来会把没签上的一天说成「签到成功」，现在会说出实情（失败原因、今天已签过、或上游周期不认这次签到）。`action` 路由的 `claim` 应答多了 `outcome` 字段，拒绝体一律带 `ok: false`；`status` 路由与既有配置键不变。
+>
+> **刻意没做**：不把「今天已签过」算成失败（它本来就什么都没发放，如实说即可）；不在上游周期与 `claim_result` 矛盾时替用户重试或补签；不改自动签到的触发时机（仍只在读取状态时检查一次）。
+
+#### 修复：提示「签到成功」而实际没有签上（issue #17）
+
+- **根因**：服务端与上游都是对的 —— `claim` 路由如实返回了失败或「今天已签过」。错在卡片的读法：除了显式的 `ok: false`，**任何**应答都被当成成功，包括根本没拿到应答、宿主返回的纯文本 401/403、解析不了的正文，以及 `claim_result: 2`（今天已签过，什么都没发放）。插件页上的两个签到按钮更糟：它们连结果都不看。
+- **修复**：
+  - `act()` 不再可能返回「没有应答」：请求没发出、HTTP 拒绝、正文不是 JSON，都变成带原因（`network` / `http` + 状态码 / `unreadable`）的失败。
+  - 只有 `ok: true` 才算成功。`claim` 的应答新增 `outcome`（`credited` / `already` / `unconfirmed`），卡片按它说话：「签到成功，获得 N 积分」「今天已经签过到，本次没有发放积分」「签到已提交，但上游的签到周期仍显示今日未签到」。
+  - `claimConfirmed()` 用签到应答里带回的周期做旁证：`claim_result` 说已发放、而周期仍显示今日可签到时，不报成功。
+  - 插件页的签到块与账号池签到按钮现在都会在按钮下方显示结果。
+- **验证**：新增 `tests/claim-feedback.spec.ts`（13 例，按宿主加载方式驱动构建产物、读真人会看到的中文文案），以及 `claimConfirmed` 与 `outcome` 的服务端用例；全套 47 个 spec / 561 例通过。
 
 ### 0.17.1（2026-12-28）
 

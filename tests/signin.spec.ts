@@ -11,6 +11,7 @@ import { describe, expect, it } from 'vitest'
 import {
   SIGNIN_CLAIM_RESULT,
   SIGNIN_DAY_STATUS,
+  claimConfirmed,
   claimSignin,
   fetchSigninPanel,
   localDay,
@@ -19,6 +20,7 @@ import {
   timezoneId,
 } from '../src/signin.ts'
 import type { OAuthCredential } from '../src/credits.ts'
+import type { SigninClaim, SigninPanel } from '../src/signin.ts'
 
 const CREDENTIAL: OAuthCredential = {
   token: 'mmoat_example',
@@ -167,5 +169,44 @@ describe('the time zone', () => {
     const instant = Date.parse('2026-10-20T16:30:00Z')
     expect(localDay(instant, 'Asia/Shanghai')).toBe('2026-10-21')
     expect(localDay(instant, 'UTC')).toBe('2026-10-20')
+  })
+})
+
+describe('claimConfirmed', () => {
+  const claimWith = (result: number, panel?: SigninPanel): SigninClaim => ({
+    claimId: 'x',
+    result: result as SigninClaim['result'],
+    dayNo: 3,
+    points: 400,
+    bonusPoints: 0,
+    expireAtMs: 1,
+    panel,
+  })
+  const cycle = (todayStatus: number): SigninPanel => ({
+    scene: 2,
+    days: [
+      { dayNo: 1, points: 400, bonusPoints: 0, status: SIGNIN_DAY_STATUS.claimed, isToday: false },
+      { dayNo: 3, points: 400, bonusPoints: 0, status: todayStatus as SigninPanel['days'][number]['status'], isToday: true },
+    ],
+  })
+
+  it('confirms a credited claim when the cycle shows today as claimed', () => {
+    expect(claimConfirmed(claimWith(SIGNIN_CLAIM_RESULT.credited, cycle(SIGNIN_DAY_STATUS.claimed)))).toBe(true)
+  })
+
+  it('refuses a credited claim whose cycle still shows today as claimable', () => {
+    expect(claimConfirmed(claimWith(SIGNIN_CLAIM_RESULT.credited, cycle(SIGNIN_DAY_STATUS.claimable)))).toBe(false)
+  })
+
+  it('takes a credited claim without a cycle at its word', () => {
+    expect(claimConfirmed(claimWith(SIGNIN_CLAIM_RESULT.credited))).toBe(true)
+  })
+
+  it('confirms an already-claimed day whatever the cycle says', () => {
+    expect(claimConfirmed(claimWith(SIGNIN_CLAIM_RESULT.alreadyClaimed, cycle(SIGNIN_DAY_STATUS.claimable)))).toBe(true)
+  })
+
+  it('confirms an already-claimed day without a cycle', () => {
+    expect(claimConfirmed(claimWith(SIGNIN_CLAIM_RESULT.alreadyClaimed))).toBe(true)
   })
 })

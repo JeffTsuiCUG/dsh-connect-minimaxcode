@@ -226,6 +226,23 @@ export function parseSigninClaim(document: unknown): SigninClaim | undefined {
 }
 
 /**
+ * Whether the cycle the claim came back with shows today as claimed.
+ *
+ * A claim that says the grant was credited, next to a cycle that still shows
+ * today as claimable, is two answers that contradict each other. The cycle is
+ * the evidence: it is what the person's own card shows, so a claim the cycle
+ * does not confirm is reported as unconfirmed rather than as a success
+ * (issue #17). A claim that says "already claimed" needs no confirmation —
+ * nothing was granted either way — and a claim whose answer carries no cycle
+ * has nothing to contradict it.
+ */
+export function claimConfirmed(claim: SigninClaim): boolean {
+  if (claim.result !== SIGNIN_CLAIM_RESULT.credited) return true
+  const today = claim.panel?.days.find(day => day.isToday)
+  return today === undefined || today.status === SIGNIN_DAY_STATUS.claimed
+}
+
+/**
  * Read the cycle.
  *
  * @returns The panel, or `undefined` when the account cannot read it.

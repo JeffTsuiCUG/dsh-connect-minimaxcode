@@ -624,10 +624,15 @@ interface GenerationFailure {
     spendUnknownShort: '上游未给出开关状态',
     resetFail: '重置失败：{error}',
     signinWorking: '签到中…',
-    signinDone: '签到成功',
+    signinDone: '签到成功，获得 {points} 积分',
+    signinAlready: '今天已经签过到，本次没有发放积分',
+    signinUnconfirmed: '签到已提交，但上游的签到周期仍显示今日未签到',
     signinFail: '签到失败：{error}',
     autoUpdated: '自动签到设置已更新',
     actionFailed: '操作未成功',
+    actionHttp: '插件接口返回 HTTP {status}',
+    actionUnreadable: '插件的应答无法解析',
+    actionNetwork: '请求没有到达插件接口',
     requestFail: '操作失败：{error}',
   }
   const en: Record<string, string> = {
@@ -817,10 +822,15 @@ interface GenerationFailure {
     spendUnknownShort: 'The upstream did not report the switch state',
     resetFail: 'Reset failed: {error}',
     signinWorking: 'Claiming…',
-    signinDone: 'Check-in claimed',
+    signinDone: 'Check-in claimed, {points} credits granted',
+    signinAlready: 'Already claimed today; nothing was granted',
+    signinUnconfirmed: 'The claim was submitted, but the upstream cycle still shows today as unclaimed',
     signinFail: 'Check-in failed: {error}',
     autoUpdated: 'Auto check-in setting updated',
     actionFailed: 'The action did not succeed',
+    actionHttp: 'The plugin route answered HTTP {status}',
+    actionUnreadable: 'The plugin answered something unreadable',
+    actionNetwork: 'The request never reached the plugin route',
     requestFail: 'Action failed: {error}',
   }
 
@@ -2115,17 +2125,12 @@ interface GenerationFailure {
         const [note, setNote] = React.useState<string | undefined>(undefined)
         const [pendingCard, setPendingCard] = React.useState<string | undefined>(undefined)
 
-        const run = async (action: string, body: Record<string, unknown>, failure: string, success?: string): Promise<void> => {
+        const run = async (action: string, body: Record<string, unknown>, failure: string, success?: string, already?: string): Promise<void> => {
           setBusy(action)
           setNote(undefined)
           const answer = await act(action, body)
-          if (answer !== undefined && answer.ok === false) {
-            setNote(t(failure, {
-              error: typeof answer.error === 'string' && answer.error.length > 0 ? answer.error : t('actionFailed'),
-            }))
-          } else if (success !== undefined) {
-            setNote(t(success))
-          }
+          const text = actionNote(answer, t, failure, success, already)
+          if (text !== undefined) setNote(text)
           setPendingCard(undefined)
           setBusy(undefined)
         }
@@ -2258,7 +2263,7 @@ interface GenerationFailure {
                   signin.today!.claimable === true
                     ? h('button', {
                       type: 'button', style: panelPrimaryButtonStyle, disabled: busy !== undefined,
-                      onClick: () => { void run('claim', {}, 'signinFail', 'signinDone') },
+                      onClick: () => { void run('claim', {}, 'signinFail', 'signinDone', 'signinAlready') },
                     }, busy === 'claim' ? t('signinWorking') : t('signinClaim'))
                     : null),
             ),
@@ -2273,9 +2278,16 @@ interface GenerationFailure {
        * The answer is returned as well as read: an action that was refused
        * says why in its own body, and a control that shows the reason is more
        * use than one that only re-reads the state and looks unchanged.
+       *
+       * A request that never reached the route, and one the route answered
+       * with something other than JSON, come back as a refusal carrying a
+       * machine reason. The answer is never `undefined`: a caller that cannot
+       * tell a refusal from silence has to guess, and guessing is how a
+       * check-in that granted nothing came to be reported as a success
+       * (issue #17).
        */
-      async function act(action: string, body?: Record<string, unknown>): Promise<Record<string, unknown> | undefined> {
-        let answer: Record<string, unknown> | undefined
+      async function act(action: string, body?: Record<string, unknown>): Promise<Record<string, unknown>> {
+        let answer: Record<string, unknown> = { ok: false, reason: 'network' }
         try {
           const response = await fetch(`${ACTION_PATH}?action=${encodeURIComponent(action)}`, {
             method: 'POST',
@@ -2283,17 +2295,89 @@ interface GenerationFailure {
             body: JSON.stringify(body ?? {}),
           })
           const text = await response.text()
-          if (text.length > 0) {
-            const parsed = JSON.parse(text) as unknown
-            if (typeof parsed === 'object' && parsed !== null) answer = parsed as Record<string, unknown>
+          let parsed: Record<string, unknown> | undefined
+          try {
+            if (text.length > 0) {
+              const value = JSON.parse(text) as unknown
+              if (typeof value === 'object' && value !== null) parsed = value as Record<string, unknown>
+            }
+          } catch {
+            // A body that is not JSON is still an answer; it is the status
+            // that says what kind.
+            parsed = undefined
+          }
+          if (parsed === undefined) {
+            answer = { ok: false, reason: response.ok ? 'unreadable' : 'http', status: response.status }
+          } else if (!response.ok && parsed.ok !== false) {
+            // A refusal that arrived with a status and a body that does not
+            // say so: the status is the stronger of the two, since a route
+            // that succeeded answers 200.
+            answer = { ...parsed, ok: false, reason: 'http', status: response.status }
+          } else {
+            answer = parsed
           }
         } catch {
-          // The card shows the state the host reports; a failed request is
-          // reported there too.
+          answer = { ok: false, reason: 'network' }
         }
         // Read the state the host produced, so the card shows what happened.
         void load()
         return answer
+      }
+
+      /**
+       * Why an action did not succeed, in the host's own words when it gave
+       * any and in this card's words when it did not.
+       */
+      function answerError(
+        answer: Record<string, unknown>,
+        t: (key: string, params?: Record<string, unknown>) => string,
+      ): string {
+        if (typeof answer.error === 'string' && answer.error.length > 0) return answer.error
+        if (answer.reason === 'http') return t('actionHttp', { status: answer.status ?? '' })
+        if (answer.reason === 'unreadable') return t('actionUnreadable')
+        if (answer.reason === 'network') return t('actionNetwork')
+        return t('actionFailed')
+      }
+
+      /**
+       * The note an action's answer earns.
+       *
+       * Only `ok === true` is a success. Everything else — a refusal, a host
+       * that answered with something other than JSON, a request that never
+       * left — is a failure, and says why. A check-in the server says was
+       * already claimed grants nothing, so it says that rather than report a
+       * success (issue #17).
+       */
+      function actionNote(
+        answer: Record<string, unknown>,
+        t: (key: string, params?: Record<string, unknown>) => string,
+        failure: string,
+        success?: string,
+        already?: string,
+      ): string | undefined {
+        if (answer.ok !== true) return t(failure, { error: answerError(answer, t) })
+        const claim = typeof answer.claim === 'object' && answer.claim !== null
+          ? answer.claim as { result?: unknown; points?: unknown }
+          : undefined
+        const outcome = typeof answer.outcome === 'string' ? answer.outcome : undefined
+        if (already !== undefined && (outcome === 'already' || claim?.result === 2)) return t(already)
+        if (outcome === 'unconfirmed') return t('signinUnconfirmed')
+        if (success === undefined) return undefined
+        return t(success, { points: typeof claim?.points === 'number' ? claim.points : 0 })
+      }
+
+      /**
+       * The check-in as the plugin page offers it: the same answer the
+       * console reads, reported beside the block that asked for it.
+       */
+      async function claimWithFeedback(
+        accountId: string | undefined,
+        t: (key: string, params?: Record<string, unknown>) => string,
+        report: (text: string) => void,
+      ): Promise<void> {
+        const answer = await act('claim', accountId === undefined ? {} : { accountId })
+        const text = actionNote(answer, t, 'signinFail', 'signinDone', 'signinAlready')
+        if (text !== undefined) report(text)
       }
 
       /**
@@ -2349,6 +2433,8 @@ interface GenerationFailure {
         t: (key: string, params?: Record<string, unknown>) => string,
         signin: StatusDocument['signin'],
         refresh: () => void,
+        note?: string,
+        report?: (text: string) => void,
       ): unknown {
         if (signin === undefined) return null
         // The day's status sits at the title's right end: it is a property of
@@ -2396,9 +2482,19 @@ interface GenerationFailure {
               }),
               h('span', null, t('signinAuto'))),
             signin.today?.claimable === true
-              ? h('button', { type: 'button', style: actionButtonStyle, onClick: () => { void act('claim') } }, t('signinClaim'))
+              ? h('button', {
+                type: 'button',
+                style: actionButtonStyle,
+                onClick: () => {
+                  if (report === undefined) void act('claim')
+                  else void claimWithFeedback(undefined, t, report)
+                },
+              }, t('signinClaim'))
               : null,
           ),
+          note === undefined
+            ? null
+            : h('div', { style: mutedStyle, role: 'status', 'data-minimax-signin-note': true }, note),
           signin.error !== undefined ? h('div', { style: mutedStyle }, signin.error) : null,
         )
       }
@@ -2431,6 +2527,8 @@ interface GenerationFailure {
         accounts: StatusDocument['accounts'],
         accountLogin: StatusDocument['accountLogin'],
         rotation: StatusDocument['rotation'],
+        note?: string,
+        report?: (text: string) => void,
       ): unknown {
         if (accounts === undefined && accountLogin === undefined) return null
         const list = accounts ?? []
@@ -2501,7 +2599,10 @@ interface GenerationFailure {
                       type: 'button',
                       'data-minimax-account-claim': account.id,
                       style: actionButtonStyle,
-                      onClick: () => { void act('claim', { accountId: account.id }) },
+                      onClick: () => {
+                        if (report === undefined) void act('claim', { accountId: account.id })
+                        else void claimWithFeedback(account.id, t, report)
+                      },
                     }, t('accountClaim'))
                   : null,
                 account.id !== 'default'
@@ -2543,12 +2644,15 @@ interface GenerationFailure {
                     }, t('loginOpen'))
                   : null,
                 h('button', {
-                  type: 'button',
-                  'data-minimax-account-login-poll': true,
-                  style: actionButtonStyle,
-                  onClick: () => { void act('account-login-poll') },
-                }, t('loginPolled')),
+                    type: 'button',
+                    'data-minimax-account-login-poll': true,
+                    style: actionButtonStyle,
+                    onClick: () => { void act('account-login-poll') },
+                  }, t('loginPolled')),
               ),
+          note === undefined
+            ? null
+            : h('div', { style: mutedStyle, role: 'status', 'data-minimax-accounts-note': true }, note),
         )
       }
 
@@ -2768,6 +2872,10 @@ interface GenerationFailure {
           const template = zh[key] ?? key
           return template.replace(/\{(\w+)\}/g, (_match, name: string) => String(params?.[name] ?? ''))
         })
+        // The page's own action note. It sits above every early return for
+        // the same reason the two blocks below do: a hook that first appears
+        // on a later render tears the page down.
+        const [pageNote, setPageNote] = React.useState<string | undefined>(undefined)
         // spendBlock and resetBlock call React.useState internally but are
         // invoked as plain functions. They must therefore run before every
         // early return, otherwise the first render (status still undefined)
@@ -2809,7 +2917,7 @@ interface GenerationFailure {
                 ? null
                 : h('div', { style: mutedStyle, 'data-minimax-hint': true }, status.hint),
               loginBlock(t, login, refresh),
-              accountsBlock(t, accounts, accountLogin, status?.rotation),
+              accountsBlock(t, accounts, accountLogin, status?.rotation, pageNote, setPageNote),
             ),
             // The generation panel does not need the balance: it spends the
             // account's generation allowance, not its credits, so it stays
@@ -2872,7 +2980,7 @@ interface GenerationFailure {
               // knowing before sending one.
               activityBlock(t, status?.activity),
               modelsBlock(t, status?.models),
-              signinBlock(t, signin, refresh),
+              signinBlock(t, signin, refresh, pageNote, setPageNote),
               h('div', { style: boxStyle },
                 h('div', { style: boxTitleStyle }, t('lots')),
                 // The upstream already caps the list at the five soonest lots
@@ -2901,7 +3009,7 @@ interface GenerationFailure {
                 : null,
               accounts === undefined && accountLogin === undefined
                 ? null
-                : h('div', { style: span2Style }, accountsBlock(t, accounts, accountLogin, status?.rotation)),
+                : h('div', { style: span2Style }, accountsBlock(t, accounts, accountLogin, status?.rotation, pageNote, setPageNote)),
               // The read-only facts, last in the card: a report is made from
               // them, and they are of no use to the person using the plugin.
               diagnosticsBlock(t, status?.diagnostics),

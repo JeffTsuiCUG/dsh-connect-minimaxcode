@@ -355,6 +355,7 @@ describe('a single-account installation', () => {
 
     const claimed = await action('claim')
     expect(claimed.ok).toBe(true)
+    expect(claimed.outcome).toBe('credited')
     const state = await readPluginState({ DSH_HOME: dir })
     expect(state.lastClaimDay).toBe(localDay())
     expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.lastClaimDay).toBe(localDay())
@@ -630,5 +631,57 @@ describe('the per-account check-in', () => {
     // A second read the same day does not claim again for either account.
     await status()
     expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(2)
+  })
+})
+
+describe('what a claim says it did', () => {
+  const claimAnswer = (claimResult: number, panel?: unknown): Answer => ({
+    status: 200,
+    json: {
+      data: {
+        claim_id: 'claim_x',
+        claim_result: claimResult,
+        day_no: 3,
+        points: claimResult === 1 ? 400 : 0,
+        expire_at_ms: 1_800_000_000_000,
+        ...(panel === undefined ? {} : { panel }),
+      },
+      base_resp: { status_code: 0, status_msg: 'ok' },
+    },
+  })
+
+  it('names a grant, when the cycle the claim came back with agrees', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    stubFetch(url => url.includes('/signin/claim')
+      ? claimAnswer(1, { scene: 3, days: [{ day_no: 3, points: 400, bonus_points: 0, status: SIGNIN_DAY_STATUS.claimed, is_today: true }] })
+      : undefined)
+    const { action } = await mount(dir)
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(true)
+    expect(claimed.outcome).toBe('credited')
+  })
+
+  it('names a day that was already claimed', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    stubFetch(url => url.includes('/signin/claim') ? claimAnswer(2) : undefined)
+    const { action } = await mount(dir)
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(true)
+    expect(claimed.outcome).toBe('already')
+  })
+
+  it('does not name a grant the cycle still shows as claimable', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    stubFetch(url => url.includes('/signin/claim')
+      ? claimAnswer(1, { scene: 3, days: [{ day_no: 3, points: 400, bonus_points: 0, status: SIGNIN_DAY_STATUS.claimable, is_today: true }] })
+      : undefined)
+    const { action } = await mount(dir)
+    const claimed = await action('claim')
+    // The request itself went through; what it says is what is in doubt.
+    expect(claimed.ok).toBe(true)
+    expect(claimed.outcome).toBe('unconfirmed')
   })
 })

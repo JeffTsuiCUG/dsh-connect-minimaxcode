@@ -133,7 +133,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.1.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.18.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -581,6 +581,22 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.18.0 (2026-12-28)
+
+> The version is **minor**: no capability is added, but **the shape of the check-in message changes** — a day that was not claimed used to be reported as "claimed", and is now reported as what it is (the reason it failed, that today was already claimed, or that the upstream cycle does not confirm the claim). The `claim` answer of the `action` route carries a new `outcome` field and every refusal body carries `ok: false`; the `status` route and the existing configuration keys are unchanged.
+>
+> **Deliberately not done**: "already claimed today" is not treated as a failure (nothing was granted, and saying so is enough); a claim the cycle contradicts is neither retried nor re-sent on the person's behalf; the automatic check-in still only looks once per status read.
+
+#### Fixed: the card said a check-in had succeeded when nothing had been claimed (issue #17)
+
+- **Root cause**: the route and the upstream were right — `claim` returned the failure, or "already claimed today", as it happened. What was wrong was the card's reading of the answer: anything that was not an explicit `ok: false` was reported as a success, including no answer at all, a plain-text 401/403 from the host, a body that could not be parsed, and `claim_result: 2` (already claimed today, nothing granted). The two check-in buttons on the plugin page were worse: they never looked at the answer.
+- **Fix**:
+  - `act()` can no longer return "no answer": a request that never left, an HTTP refusal and a body that is not JSON all come back as a failure carrying a reason (`network` / `http` with the status / `unreadable`).
+  - Only `ok: true` is a success. The `claim` answer carries `outcome` (`credited` / `already` / `unconfirmed`), and the card says it in its own words: "Check-in claimed, N credits granted", "Already claimed today; nothing was granted", "The claim was submitted, but the upstream cycle still shows today as unclaimed".
+  - `claimConfirmed()` uses the cycle the claim came back with as evidence: when `claim_result` says the grant was credited while the cycle still shows today as claimable, nothing is reported as a success.
+  - The check-in block and the account pool's claim button on the plugin page now show the result under the button.
+- **Verified**: new `tests/claim-feedback.spec.ts` (13 cases driving the built client the way the host loads it, reading the Chinese copy a person actually sees), plus server-side cases for `claimConfirmed` and `outcome`; 47 spec files / 561 tests pass.
 
 ### 0.17.1 (2026-12-28)
 

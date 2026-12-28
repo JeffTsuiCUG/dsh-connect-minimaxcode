@@ -80,7 +80,9 @@ import {
 } from './credentials.ts'
 import { pollDeviceLogin, refreshPluginCredential, startDeviceLogin } from './login.ts'
 import {
+  SIGNIN_CLAIM_RESULT,
   SIGNIN_DAY_STATUS,
+  claimConfirmed,
   claimSignin,
   fetchSigninPanel,
   localDay,
@@ -156,6 +158,7 @@ export {
   SIGNIN_CYCLE_DAYS,
   SIGNIN_DAY_STATUS,
   SIGNIN_PANEL_PATH,
+  claimConfirmed,
   claimSignin,
   fetchSigninPanel,
   localDay,
@@ -1089,6 +1092,11 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       entry.claim = claim
       entry.error = undefined
       if (claim.panel !== undefined) entry.panel = claim.panel
+      // The cycle the claim came back with is the evidence that the day is
+      // claimed. A claim that says the grant was credited, next to a cycle
+      // that still shows today as claimable, is not a success the card may
+      // report as one (issue #17).
+      if (!claimConfirmed(claim)) entry.error = '签到已提交，但上游的签到周期仍显示今日未签到'
       // The claim happened, whatever the day was; the day is what stops a
       // second claim from being made. It is recorded per account, so each
       // account's day is its own; the primary account also keeps the old
@@ -1787,7 +1795,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         const entry = signinStates.get(accountId)
         return claim === undefined
           ? { ok: false, accountId, error: entry?.error ?? '签到失败' }
-          : { ok: true, accountId, claim, panel: entry?.panel }
+          : {
+            ok: true,
+            accountId,
+            claim,
+            panel: entry?.panel,
+            // What happened, named by the host so the card can say it in its
+            // own words: a grant, a day already claimed, or a claim the
+            // cycle does not confirm.
+            outcome: claim.result === SIGNIN_CLAIM_RESULT.alreadyClaimed
+              ? 'already'
+              : claimConfirmed(claim) ? 'credited' : 'unconfirmed',
+          }
       }
       case 'login-start': {
         const session = await startDeviceLogin(region)
@@ -2212,12 +2231,12 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       handler: async (req, res) => {
         if (!isLoopback(req.headers.host)) {
           res.writeHead(403, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: 'loopback only' }))
+          res.end(JSON.stringify({ ok: false, error: 'loopback only' }))
           return
         }
         if (req.method !== 'POST') {
           res.writeHead(405, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: 'POST only' }))
+          res.end(JSON.stringify({ ok: false, error: 'POST only' }))
           return
         }
         let action = ''
@@ -2241,7 +2260,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           res.end(JSON.stringify(result))
         } catch (error) {
           res.writeHead(500, { 'Content-Type': 'application/json' })
-          res.end(JSON.stringify({ error: error instanceof Error ? error.message : String(error) }))
+          res.end(JSON.stringify({ ok: false, error: error instanceof Error ? error.message : String(error) }))
         }
       },
     }))
