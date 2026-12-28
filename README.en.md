@@ -133,7 +133,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.1.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -581,6 +581,17 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.17.1 (2026-12-28)
+
+> The version is a **patch**: one defect is fixed, with no new features, configuration keys or API changes.
+>
+> **Deliberately not done**: M4 request content is neither rewritten nor fitted to the context window; an over-long conversation is still refused upstream with `context window exceeds limit (2013)`. This release fixes the client-side crash `Cannot read properties of undefined (reading 'length')` (`PI_AI_ERROR`) that happened before the request left the machine.
+
+#### Fixed: an old host-resolved `pi-ai` made M4 conversations fail immediately with `PI_AI_ERROR`
+
+- **Root cause**: the plugin left `@earendil-works/pi-ai` as an external dependency, so the installed copy resolved to an old `0.82.1` hoisted into the profile root by another plugin. That version happens to export the same entry points, so loading succeeded, but encoding an Anthropic Messages stream for M4 (with `reasoning` / `thinkingLevelMap`) threw a TypeError before anything was sent; DSH surfaced only `PI_AI_ERROR`. It reproduces reliably with a request reconstructed from the real session, and the same code sends normally with a compatible `1.11+`.
+- **Fix**: `tsdown.config.ts` uses `alwaysBundle` to ship `@earendil-works/pi-ai@1.12.0` inside the plugin output (`lib/index.js` and its local chunks), so no `pi-ai` path is imported from the host at runtime. The dev dependency is pinned to `1.12.0` and removed from `peerDependencies`; users do not install it themselves. Verified by static inspection of every emitted chunk (no external `pi-ai` import) and by running the final bundled output from an isolated directory: the reconstructed M4 request no longer throws a TypeError and instead receives upstream's normal HTTP 400 parameter error (that reconstructed session carries 6,540 messages and exceeds the context window, as expected).
 
 ### 0.17.0 (2026-12-28)
 

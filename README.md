@@ -130,7 +130,7 @@ dsh plugin --profile desktop add dsh-connect-minimaxcode
 > **想立刻用上积分余额与到期提示**，请锁版本安装 —— pnpm 11 默认 `minimumReleaseAge` 为 1440 分钟，新版本发布后 24 小时内不带版本号的安装会解析到**较早的版本**（当前会落到 0.2.x，而积分功能是 0.3.0 才有的）：
 >
 > ```bash
-> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.17.0
+> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.17.1
 > ```
 
 Web profile 把 `--profile desktop` 换成 `--profile web`。
@@ -139,7 +139,7 @@ Web profile 把 `--profile desktop` 换成 `--profile web`。
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.1.tgz
 ```
 > 桌面版的 profile 由 Electron 应用独占，若 `dsh` 命令不在 PATH 中，请使用 DSH 应用自带的载体 CLI（路径随安装位置而变，例如 `<DSH安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 
@@ -533,6 +533,17 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.17.1（2026-12-28）
+
+> 版本号是 **patch**：只修复一处缺陷，无新功能、无配置项或接口变化。
+>
+> **刻意没做**：不改写 M4 请求内容，也不放宽上下文窗口；历史过长的请求仍由上游报 `context window exceeds limit (2013)`，这次修的是请求还没发出去就在客户端崩溃的 `Cannot read properties of undefined (reading 'length')`（`PI_AI_ERROR`）。
+
+#### 修复：宿主环境里旧版 `pi-ai` 导致 M4 对话直接报 `PI_AI_ERROR`
+
+- **根因**：插件把 `@earendil-works/pi-ai` 留作外部依赖，安装到 profile 后解析到的是根目录被其它插件提升的旧版 `0.82.1`。它恰好也导出同名入口，所以插件能加载，但用 M4 的 `reasoning` / `thinkingLevelMap` 组装 Anthropic Messages 请求时在流式编码前就抛 TypeError，DSH 只显示 `PI_AI_ERROR`。用从真实会话还原的请求可稳定复现；同一份代码改用兼容的 `1.11+` 就正常发出请求。
+- **修复**：`tsdown.config.ts` 用 `alwaysBundle` 把 `@earendil-works/pi-ai@1.12.0` 打进插件产物（`lib/index.js` 及随行 chunk），不再在运行时从插件外部导入任何 `pi-ai` 路径；开发依赖同步锁定 `1.12.0`，并从 `peerDependencies` 移除，用户无需自行安装它。验证：静态检查确认所有产物块都没有外部 `pi-ai` 导入；把最终产物复制到隔离目录跑还原的 M4 请求，不再出现 TypeError，而是收到上游的正常 HTTP 400 参数错误（该还原会话有 6540 条历史，超出上下文窗口，属预期）。
 
 ### 0.17.0（2026-12-28）
 

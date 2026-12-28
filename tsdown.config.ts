@@ -38,7 +38,15 @@ export default defineConfig({
       '@deepseek-ai/dsh-atomic-write',
       '@deepseek-ai/dsh-host-webserver',
       '@deepseek-ai/schemastery',
-      '@earendil-works/pi-ai',
+      // @earendil-works/pi-ai is DELIBERATELY bundled, not external.
+      //
+      // DSH loads plugins from the profile's node_modules, where an unrelated
+      // plugin can hoist an ancient pi-ai (observed: 0.82.1). That version
+      // exposes the same entry points, so imports succeed, but its Messages
+      // stream crashes on MiniMax M4 with "Cannot read properties of undefined
+      // (reading 'length')" (surfaced as PI_AI_ERROR). Shipping our own copy
+      // makes the adapter independent of the profile's dependency tree.
     ],
+    alwaysBundle: [/^@earendil-works\/pi-ai(\/|$)/],
   },
 })

@@ -32,6 +32,7 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const PACKAGE = JSON.parse(readFileSync(join(ROOT, 'package.json'), 'utf8')) as {
   engines?: { dsh?: string }
   peerDependencies?: Record<string, string>
+  devDependencies?: Record<string, string>
 }
 
 /** The oldest host release where every advertised feature exists. */
@@ -111,11 +112,13 @@ describe('the supported host range', () => {
     }
   })
 
-  it('leaves the pi-ai contract at the version the host package asks for', () => {
-    // `dsh-llm-pi-ai` 0.2.2-rc.5 depends on pi-ai ^1.3.0, and the plugin builds
-    // its provider and streams through that same copy. A range that still
-    // admitted the 0.x line would resolve two copies, and the provider the
-    // plugin constructs would not be the one the adapter is typed against.
-    expect(PACKAGE.peerDependencies?.['@earendil-works/pi-ai']).toBe('>=1.3.0 <2.0.0')
+  it('pins the pi-ai used to build, and ships it with the plugin instead of asking the host', () => {
+    // 0.17.0 left pi-ai as a peer. A DSH profile hoisted an unrelated plugin's
+    // 0.82.1 at its root; that copy exports the same names but crashed M4
+    // streams with PI_AI_ERROR before sending. The runtime copy now lives in
+    // the emitted chunks (see bundle-deps.spec.ts), so the host must not be
+    // asked to supply one.
+    expect(PACKAGE.peerDependencies?.['@earendil-works/pi-ai']).toBeUndefined()
+    expect(PACKAGE.devDependencies?.['@earendil-works/pi-ai']).toBe('1.12.0')
   })
 })
