@@ -14,8 +14,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { generateImages, queryVideoTask, startVideoTask } from '../src/generation.ts'
 import { GenerationError } from '../src/generation.ts'
 
-const KEY = 'sk-cp-test'
-const BASE = { apiKey: KEY, region: 'cn' as const }
+const TOKEN = 'mmoat-test'
+const BASE = { token: TOKEN, region: 'cn' as const }
 
 /** A fake upstream that answers with one prepared response. */
 function upstream(status: number, body: unknown): typeof fetch {
@@ -39,7 +39,7 @@ describe('a refused image call', () => {
   })
 
   it('keeps the upstream code and status beside the message', async () => {
-    const fetchImpl = upstream(401, { error: { message: 'login fail', http_code: 1004 } })
+    const fetchImpl = upstream(401, { code: 1004, message: 'login fail' })
     const error = await generateImages({ ...BASE, prompt: 'x', fetchImpl }).catch((e: unknown) => e)
     const failure = (error as GenerationError).verdict
     expect(failure.kind).toBe('credentials')

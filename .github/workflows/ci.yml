@@ -15,10 +15,12 @@ permissions:
 
 jobs:
   check:
-    # Two host lines, one matrix. This plugin supports DSH 0.2.2-rc.5 (the
-    # floor) and DSH 0.3.0-rc.3, and the code has to hold on both: 0.3.0
-    # renamed a field on the resolved route profile and added a required
-    # divisor, so a build against one line alone would not prove the other.
+    # Three host lines, one matrix. This plugin supports DSH 0.2.2-rc.5 (the
+    # floor), DSH 0.3.0-rc.3 and DSH 0.4.0-rc.1, and the code has to hold on
+    # all of them: 0.3.0 renamed a field on the resolved route profile and
+    # added a required divisor, so a build against one line alone would not
+    # prove the others. 0.4.0 moved cordis and schemastery again, so its own
+    # pair is named with it.
     #
     # The host packages are PEERS, and a peer range cannot pin an exact
     # version, so the line under test is selected by the overrides in
@@ -39,6 +41,10 @@ jobs:
             cordis: 4.2.1
             schemastery: 3.20.1
             label: 0.3.0-rc.3
+          - version: 0.4.0-rc.1
+            cordis: 4.3.0
+            schemastery: 3.21.0
+            label: 0.4.0-rc.1
     steps:
       - uses: actions/checkout@v7
 

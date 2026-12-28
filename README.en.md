@@ -133,7 +133,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.16.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -473,33 +473,45 @@ This data **needs no M Plan subscription**: the endpoint is an account one, read
 The plugin page gained a **Generate** panel, which drives MiniMax's **H3 image
 model** and **H3 video generation** directly:
 
-- Images: `MiniMax-H3-Image` (and `MiniMax-H3-Image-Highspeed`), with an
-  aspect ratio and a 1K / 2K / 4K area
-- Video: `MiniMax-H3-Max` (the default) or `MiniMax-H3`, where the length,
-  the resolution and the aspect ratio are listed **for the model that was
-  chosen** (H3 takes 4–15 seconds and 2K, H3-Max takes 5–15 seconds and at
-  most 768P; both take 480P / 720P / 768P, but 720P allows only the 16:9 and
-  9:16 aspect ratios)
+- Images: `image_synthesize` (the gateway takes no `model`; the service picks
+  it), with 12 aspect ratios (including `auto`) and 1K / 2K / 4K resolution
+- Video: `MiniMax-H3` (the default: 4–15 seconds, 768P/2K, `adaptive` ratio
+  included, native synchronised audio), `MiniMax-H3-Max` (5–15 seconds,
+  480P/768P) and `MiniMax-Hailuo-2.3` (lower cost, only 6/10 seconds,
+  768P/1080P). Length, resolution and aspect ratio are listed **for the model
+  that was chosen** and posted as the exact enum values the gateway accepts.
 
-Both go through the endpoints the open platform's own documentation gives:
+Since **0.17.0** both go through the **MCP gateway** the MiniMax Code desktop
+app itself uses (verified against app 3.1.30):
 
 ```
-POST https://api.minimax.cn/v1/images/generations          # text to image, synchronous
-POST https://api.minimax.cn/v2/video_generation           # create a video task, asynchronous
-GET  https://api.minimax.cn/v2/query/video_generation/{id}  # poll the task
+POST https://code.minimax.cn/mavis/api/v1/mcp/image_synthesize          # text to image, synchronous
+POST https://code.minimax.cn/mavis/api/v1/mcp/submit_video_generation   # submit a video task
+POST https://code.minimax.cn/mavis/api/v1/mcp/query_video_generation    # poll the task
 ```
 
-**No key has to be configured.** The generation endpoints want the open
-platform's API key (`sk-cp-…`), and that key belongs to the *account*: the
-plugin asks `token_plan_credit` with the OAuth bearer — the endpoint it
-already reads for the credit balance — and the `api_key` in the answer is
-it. Measured on 2026-11-10:
+**No key has to be configured.** Authentication is the desktop sign-in's own
+OAuth bearer (`Authorization: Bearer …`) plus `User-Agent: MiniMaxAgent`. The
+chain used from 0.6.0 to 0.16.0 — ask `token_plan_credit` for an `api_key` with
+the OAuth bearer, then call `api.minimax.cn/v1/images/generations` and
+`/v2/video_generation` with that `sk-cp-` key — was cut off upstream in
+3.1.30: `token_plan_credit` no longer returns `api_key`, and the old generation
+endpoints still answer the same OAuth bearer with `401 / 1004 login fail`.
+Historical measurements of that old chain (2026-11-10):
 
 | Request | Credential | Result |
 |---|---|---|
 | `/v1/images/generations` + `sk-cp-` key | 200, 8.5 s | 1184×880 JPEG, 395 KB, 6401 tokens |
 | `/v1/images/generations` + OAuth bearer | 401 `1004 login fail` | the endpoint takes only the API key |
 | `/v2/video_generation` + `sk-cp-` key | 200, task `succeeded` after 90 s | 5 s 768P clip, 162745 tokens |
+
+The new gateway (2026-12-28) was checked with invalid-parameter probes:
+authentication passes and the gateway answers with business-level validation
+errors (nothing was charged). Business refusals often arrive as `HTTP 200`
+with a top-level `code: 400/404` while `base_resp.status_code` is still 0; the
+plugin treats either as a refusal. The success fields are taken from the
+decompiled app and its tool contract — no full paid generation was run again
+after the rewrite.
 
 The generated picture is **committed to DSH's own attachment store**
 (`ctx.attachments`), so it lives in DSH's storage rather than only in this
@@ -569,6 +581,42 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.17.0 (2026-12-28)
+
+> The version is **minor**: it **adds** per-request account selection (when the selected account is refused, the next usable account takes the **following** requests), two video models (`MiniMax-H3-Max`, `MiniMax-Hailuo-2.3`), and moves generation to the desktop MCP gateway MiniMax Code 3.1.30 actually uses. The `status` route and its old fields stay backward compatible; **no configuration key is new**.
+>
+> **Deliberately not done**: no request is ever replayed (a stream that already produced output may have been billed — automatic selection only affects the **next** request); reference images/videos/audios and the AIGC watermark switch are not in the panel; voice, music and transcription tools are not wired; `context_window_option_badges`, `temperature`, `tool_call` and the membership off-peak multiplier subtitle are recorded upstream only and not shown in the UI yet.
+
+#### Fixed: image and video generation work again after app 3.1.30
+
+- **The old chain is gone**: `token_plan_credit` no longer returns `api_key` in 3.1.30 (15 host/parameter variants were probed; only credits and the two switches came back, no key of any kind), and no `sk-cp-` key is stored elsewhere on disk. The old generation endpoints still answer the same OAuth bearer with `HTTP 401` + `1004 login fail`, so the previous panel and model-picker generation failed every time.
+- **The plugin now uses the same MCP gateway as the desktop app**:
+
+  ```
+  POST https://code.minimax.cn/mavis/api/v1/mcp/image_synthesize          # text to image, synchronous
+  POST https://code.minimax.cn/mavis/api/v1/mcp/submit_video_generation   # submit a video task
+  POST https://code.minimax.cn/mavis/api/v1/mcp/query_video_generation    # poll the task
+  ```
+
+  Authentication is the desktop sign-in's **OAuth bearer** (`Authorization: Bearer …`) plus `User-Agent: MiniMaxAgent`; no open-platform key is needed any more. The URLs and tool names come from the app 3.1.30 asar and were checked with OAuth invalid-parameter probes: authentication passes, the gateway answers with business-level validation errors, and no allowance was consumed.
+- **Refusals are judged the way the gateway actually behaves**: a refusal often arrives as `HTTP 200` with top-level `code: 400/404` while `base_resp.status_code` is still 0; either signal now counts as a refusal. Conversely, `error.code` inside a video task body is only the reason that task failed and no longer marks the query as refused; a failed query about an already-submitted task is reported as possibly charged.
+- **Partial failures are reported honestly**: image slots are read one by one from `success_items` / `failed_items`; whatever succeeded is delivered, failure reasons are kept, and when every slot failed the gateway's own words are shown.
+- **How far this was verified**: gateway authentication, parameter validation and error shapes were measured live; the success fields come from the app's tool contract and decompiled code, and **no full paid generation was run again after the rewrite**. If upstream's success answer differs from that contract, please send the exact text the panel shows.
+
+#### Added: video models and per-model options
+
+- Three video models, each listing its own usable durations, resolutions and ratios: `MiniMax-H3` (default; 4–15 s, 768P/2K, `adaptive` ratio included, native synchronised audio), `MiniMax-H3-Max` (5–15 s, 480P/768P, faster) and `MiniMax-Hailuo-2.3` (lower cost, only 6/10 s, 768P/1080P). Both the panel and the composer pill post the exact enum values the gateway accepts.
+- Images still go through `image_synthesize` (no `model` parameter; the service chooses), 12 aspect ratios (including auto), 1K/2K/4K, up to 10 slots per request, each reported as succeeded or failed on its own.
+
+#### Added: the next usable account takes over after a refusal (#15)
+
+- Before each request the plugin picks the selected account if it is usable, otherwise the next one from the accounts file in order. An account that was rate-limited (about a minute) or out of allowance (about an hour) cools down, showing how long is left and why. **Nothing is replayed** — the choice only decides who sends the next request.
+- A credential refused by upstream (401/403-like) is not cooled down but marked as needing a new sign-in; the primary account is never removed or dropped automatically. Single-account installs behave exactly as before and never create an accounts file. See `docs/ACCOUNTS.md`.
+
+#### Added: DSH 0.4.0-rc.1 support
+
+- `engines.dsh` and every `@deepseek-ai/dsh-*` peer range gained `>=0.4.0-rc.1 <0.5.0-0`, with a matching CI matrix; the `@earendil-works/pi-ai` dev dependency moved to `^1.11.0` (the `reasoningOptional` `thinkingLevelMap` handling relies on it).
 
 ### 0.16.0 (2026-12-17)
 

@@ -435,25 +435,25 @@ describe('the account pool', () => {
     expect(asked.filter(call => call.url.includes('get_membership_info')).at(-1)?.token).toBe('mmoat_primary')
   })
 
-  it('drops the cached open-platform key when the selected account changes', async () => {
+  it('pays for generation with the selected account and switches with it', async () => {
     const dir = await freshDir()
     await writePrimary(dir)
     await seedExtra(dir, 'acct_backup', 'mmoat_backup')
     const asked = stubFetch()
     const { status, action, generate } = await mount(dir)
+    const calls = () => asked.filter(call => call.url.includes('/mavis/api/v1/mcp/image_synthesize'))
 
-    // The first generation attempt fetches the open-platform key with the
-    // active account's credential and keeps it for the session.
+    // Generation goes to the MiniMax Code gateway with the active account's
+    // own OAuth bearer; no open-platform key is minted any more.
     await generate({ kind: 'image', prompt: 'a cat' })
-    expect(asked.filter(call => call.url.includes('/token_plan_credit')).at(-1)?.token).toBe('mmoat_primary')
+    expect(calls().at(-1)?.token).toBe('mmoat_primary')
 
     await action('switchAccount', { accountId: 'acct_backup' })
     await status()
-    const before = asked.filter(call => call.url.includes('/token_plan_credit')).length
+    const before = calls().length
     await generate({ kind: 'image', prompt: 'a cat' })
-    const after = asked.filter(call => call.url.includes('/token_plan_credit'))
-    // A fresh key is fetched — the first account's key must not pay for the
-    // second account's picture — and it is fetched with the new account's token.
+    const after = calls()
+    // The first account's credential must not pay for the second account's picture.
     expect(after.length).toBe(before + 1)
     expect(after.at(-1)?.token).toBe('mmoat_backup')
   })

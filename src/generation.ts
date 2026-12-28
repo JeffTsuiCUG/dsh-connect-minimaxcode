@@ -1,75 +1,82 @@
 /**
- * The MiniMax H3 generation endpoints, as the open platform documents them.
+ * The MiniMax H3 generation tools, as the desktop gateway serves them.
  *
- * Two different credentials and two different domains meet here:
+ * Measured **2026-12-28** against the MiniMax Code desktop app 3.1.30 and the
+ * live gateway: the managed account no longer reaches generation through an
+ * open-platform key. `token_plan_credit` stopped carrying `api_key`, and the
+ * desktop app itself now asks the managed gateway for images and videos with
+ * the same OAuth bearer it uses for the account:
  *
- * - The desktop app's OAuth bearer (`mmoat_`) reaches the account domain. It
- *   is what `token_plan_credit` answers, and that answer carries the
- *   account's own open-platform key (`sk-cp-…`).
- * - The generation endpoints want *that* key. The OAuth bearer is refused
- *   with `1004 login fail: Please carry the API secret key` — measured, not
- *   assumed.
+ *   POST {host}/mavis/api/v1/mcp/image_synthesize
+ *   POST {host}/mavis/api/v1/mcp/submit_video_generation
+ *   POST {host}/mavis/api/v1/mcp/query_video_generation
  *
- * So the chain is: OAuth bearer → `token_plan_credit` → `sk-cp-` key →
- * generation. The key is a property of the account, so the person who
- * installed this plugin configured nothing.
+ * The host is the managed code gateway (`https://code.minimax.cn` for the
+ * mainland region, `https://code.minimax.io` for the others), the same
+ * bearer `mmo…` the desktop app holds. Nothing else has to be configured.
  *
- * The image endpoint answers with a URL that expires in 24 hours, so the
- * bytes are fetched while they are fresh rather than kept as a link.
+ * Two shapes of refusal exist and both are checked: an HTTP error status,
+ * and a business refusal that arrives as HTTP 200 with a non-zero top-level
+ * `code` while `base_resp.status_code` still says `0`. Reading only the HTTP
+ * status (or only `base_resp`) would turn a refusal into an empty answer.
+ *
+ * The gateway returns URLs that expire, so the bytes are fetched while they
+ * are fresh rather than kept as a link.
  *
  * @module dsh-connect-minimaxcode/generation
  */
 
 import type { MinimaxRegion } from './auth.ts'
+import { classifyFailure, type FailureVerdict } from './failure.ts'
 
-/** Open-platform API host per region. */
+/** Managed code-gateway host per region. */
 export const MINIMAX_API_HOSTS: Record<MinimaxRegion, string> = {
-  cn: 'https://api.minimax.cn',
-  io: 'https://api.minimaxi.com',
-  com: 'https://api.minimaxi.com',
+  cn: 'https://code.minimax.cn',
+  io: 'https://code.minimax.io',
+  com: 'https://code.minimax.io',
 }
 
-/** Image generation endpoint: the documented OpenAI-style path. */
-export const IMAGE_GENERATIONS_PATH = '/v1/images/generations'
+/** Prefix of the gateway's agent tools: `<host>/mavis/api/v1/mcp/<tool>`. */
+export const MCP_GATEWAY_PREFIX = '/mavis/api/v1/mcp'
 
-/** The endpoint that hands out the account's open-platform key. */
-export const PLAN_CREDIT_PATH = '/backend/account/token_plan_credit'
+/** The image generation tool. */
+export const IMAGE_SYNTHESIZE_TOOL = 'image_synthesize'
 
-/** The host the plan key comes from, per region. */
-export const PLAN_CREDIT_HOSTS: Record<MinimaxRegion, string> = {
-  cn: 'https://www.minimaxi.com',
-  io: 'https://www.minimaxi.com',
-  com: 'https://www.minimaxi.com',
-}
+/** The video submission tool. */
+export const VIDEO_SUBMIT_TOOL = 'submit_video_generation'
 
-/** Video generation task endpoint. */
-export const VIDEO_GENERATION_PATH = '/v2/video_generation'
+/** The video task query tool. */
+export const VIDEO_QUERY_TOOL = 'query_video_generation'
 
-/** Video task query endpoint; the task id is the path segment. */
-export const VIDEO_QUERY_PATH = '/v2/query/video_generation'
+/** How the desktop app names itself to the gateway. */
+export const GENERATION_USER_AGENT = 'MiniMaxAgent'
 
-/** The image models the endpoint serves. */
+/**
+ * The image models the plugin offers.
+ *
+ * The gateway's `image_synthesize` takes no model: the server picks the
+ * model. These identifiers are kept because the image-model bridge and saved
+ * preferences name them; both route to the same server-chosen model (the
+ * desktop app's own UI list now names only `MiniMax-H3-Image`).
+ */
 export const IMAGE_MODELS = ['MiniMax-H3-Image', 'MiniMax-H3-Image-Highspeed'] as const
 
 /**
- * The video models the endpoint serves.
+ * The video models the gateway accepts.
  *
- * Which of them a given account may use is the plan's decision, not the
- * plugin's: measured on **2026-11-25**, a `Go` account was refused
- * `MiniMax-H3` with `2068 当前 Token Plan 套餐等级不支持该模型` while
- * `MiniMax-H3-Max` went through. So the list is offered whole and the
- * default is the one that a merely-subscribed account can actually use —
- * picking the other one by default would make the panel fail for every
- * reader who never touched the control.
+ * The desktop app's UI offers `MiniMax-H3` (768P/2K, 4–15s) and
+ * `MiniMax-Hailuo-2.3` (768P/1080P, 6/10s). The gateway additionally accepts
+ * `MiniMax-H3-Max` (faster, 480P/768P, 5–15s) — measured by asking the live
+ * tool with an unknown model when its refusal named the three legal ids.
  */
-export const VIDEO_MODELS = ['MiniMax-H3-Max', 'MiniMax-H3'] as const
+export const VIDEO_MODELS = ['MiniMax-H3', 'MiniMax-H3-Max', 'MiniMax-Hailuo-2.3'] as const
 
 /** The video model a task is started with when the caller does not choose. */
 export const VIDEO_MODEL = VIDEO_MODELS[0]
 
-/** What the account may spend on a model is not known before the call. */
+/** What one video model accepts. */
 export interface VideoModelOption {
-  /** The model's identifier, as the endpoint spells it. */
+  /** The model's identifier, as the gateway spells it. */
   id: string
   /** The lengths this model accepts, in seconds. */
   durations: number[]
@@ -84,61 +91,47 @@ export const IMAGE_ASPECT_RATIOS = [
   'auto', '16:9', '3:2', '4:3', '5:4', '1:1', '4:5', '3:4', '2:3', '9:16', '3:1', '1:3',
 ] as const
 
-/** Output areas the endpoint serves. */
+/** Output resolutions the image tool accepts ("1K", "2K", "4K"). */
 export const IMAGE_AREAS = ['1K', '2K', '4K'] as const
 
 /**
- * Aspect ratios the endpoint serves for video.
+ * Aspect ratios the gateway serves for video.
  *
- * `adaptive` is in the list because the endpoint accepts it, but it is only
- * meaningful for an image-to-video call: a text-only call is refused with
- * `t2va(纯文本)场景必须显式指定 ratio 且不能为 adaptive`. The panel keeps it
- * out of the text case rather than letting the reader pick a value that is
- * guaranteed to be refused.
+ * `adaptive` is only accepted in key-frame mode (first/last frame). A
+ * text-only call must name a concrete ratio and is refused `adaptive`;
+ * {@link videoRatiosFor} keeps it out of the text case.
  */
 export const VIDEO_RATIOS = ['adaptive', '21:9', '16:9', '4:3', '1:1', '3:4', '9:16'] as const
 
-/** Output resolutions the endpoint serves for video. */
-export const VIDEO_RESOLUTIONS = ['480P', '720P', '768P', '2K'] as const
+/** Output resolutions above all models. */
+export const VIDEO_RESOLUTIONS = ['480P', '768P', '1080P', '2K'] as const
 
-/** Durations the endpoint serves for video, in seconds. */
+/** Durations the gateway serves for video, in seconds. */
 export const VIDEO_DURATIONS = [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15] as const
 
 /**
- * What each video model accepts, as measured against the live endpoint.
- *
- * The two models do not accept the same choices, and the endpoint names the
- * difference itself when asked for something wrong. Measured **2026-11-25**,
- * by sending a legal body with one deliberately wrong field so that the
- * answer names the legal values without creating a task:
- *
- *  - `MiniMax-H3` answers `supported durations: 4s … 15s`;
- *  - `MiniMax-H3-Max` answers `supported durations: 5s … 15s` — no 4 seconds;
- *  - `MiniMax-H3` names `480P, 768P, 2K`; `MiniMax-H3-Max` names `480P, 768P`.
- *
- * `720P` is accepted by both even though that message does not name it, and
- * was watched to finish: a `MiniMax-H3-Max` task at 720P came back
- * `succeeded`. The message is a subset, not a contract, so the tables below
- * follow what actually ran rather than the sentence in the error.
- *
- * `2K` is offered for `MiniMax-H3` (named by the endpoint) and withheld from
- * `MiniMax-H3-Max` (not named by it, and the one probe that could have
- * settled it is the one this account may not run — see `VIDEO_MODELS`).
- * Offering something that might be refused costs an attempt; leaving a
- * higher-tier choice out costs only the choice.
+ * What each video model accepts, as the desktop app's own tool contract
+ * states it (app 3.1.30, read from its packaged sources) and the gateway's
+ * refusal for an unknown model confirms.
  */
 export const VIDEO_MODEL_OPTIONS: readonly VideoModelOption[] = [
   {
-    id: 'MiniMax-H3-Max',
-    durations: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    resolutions: ['480P', '720P', '768P'],
+    id: 'MiniMax-H3',
+    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    resolutions: ['768P', '2K'],
     ratios: [...VIDEO_RATIOS],
   },
   {
-    id: 'MiniMax-H3',
-    durations: [4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
-    resolutions: ['480P', '720P', '768P', '2K'],
-    ratios: [...VIDEO_RATIOS],
+    id: 'MiniMax-H3-Max',
+    durations: [5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    resolutions: ['480P', '768P'],
+    ratios: [...VIDEO_RATIOS].filter(ratio => ratio !== 'adaptive'),
+  },
+  {
+    id: 'MiniMax-Hailuo-2.3',
+    durations: [6, 10],
+    resolutions: ['768P', '1080P'],
+    ratios: [...VIDEO_RATIOS].filter(ratio => ratio !== 'adaptive'),
   },
 ]
 
@@ -148,44 +141,40 @@ export function videoModelOptions(model: string | undefined): VideoModelOption {
   return VIDEO_MODEL_OPTIONS.find(option => option.id === wanted) ?? VIDEO_MODEL_OPTIONS[0]!
 }
 
-/**
- * The ratios that make sense at a given resolution.
- *
- * `720P` is a special case the endpoint states outright: measured
- * **2026-11-25**, `MiniMax-H3 720P` answered `resolution 720P only supports
- * ratio 16:9 or 9:16`. Narrowing the list here keeps a reader from picking a
- * combination that is certain to be refused.
- */
-export function videoRatiosFor(resolution: string | undefined): string[] {
-  if (resolution === '720P') return [`16:9`, `9:16`]
-  // `adaptive` follows the picture it is given, so it has no meaning for the
+/** The ratios that make sense for a text-only call at a given resolution. */
+export function videoRatiosFor(_resolution: string | undefined): string[] {
+  // `adaptive` follows a picture it is given, so it has no meaning for the
   // text-only call this panel makes.
   return VIDEO_RATIOS.filter(ratio => ratio !== 'adaptive')
 }
 
-/** One generated image, as the endpoint reports it. */
+/** One generated image, as the gateway reports it. */
 export interface GeneratedImage {
-  /** Where the image is, valid for 24 hours. */
+  /** Where the image is, on a link that expires. */
   url?: string
-  /** The image's bytes, when the endpoint was asked for them inline. */
+  /** The image's bytes, when they were supplied inline. */
   bytes?: Uint8Array
   /** The media type of the bytes. */
   mediaType?: string
-  /** The size the endpoint actually produced, "宽x高". */
+  /** The slot file the gateway wrote the picture to. */
+  outputFile?: string
+  /** The size the image was produced at, when known ("宽x高"). */
   size?: string
-  /** The prompt actually used, after the server's own enhancement. */
+  /** The served prompt, when a server-side enhancement reported one. */
   revisedPrompt?: string
 }
 
 /** What one image request produced. */
 export interface ImageGenerationResult {
-  /** The images, in the order the endpoint returned them. */
+  /** The images that succeeded, in the order the gateway returned them. */
   images: GeneratedImage[]
-  /** How many were generated, as the endpoint counted them. */
+  /** How many succeeded, as the gateway counted them. */
   generatedImages?: number
-  /** Total tokens the generation used, when the endpoint reported them. */
+  /** Slots that failed, with the gateway's own words. */
+  failures?: { outputFile?: string; code?: string; message?: string }[]
+  /** Total tokens the generation used, when the gateway reports them. */
   totalTokens?: number
-  /** The endpoint's own request id, useful when something went wrong. */
+  /** The gateway's own request id, when it reports one. */
   requestId?: string
 }
 
@@ -195,7 +184,7 @@ export interface VideoGenerationResult {
   taskId: string
   /** Where the finished video is. */
   url?: string
-  /** The task's state; `succeeded` and `failed` are the two that end it. */
+  /** The task's state; `succeeded`, `failed` and `cancelled` end it. */
   status?: string
   /** The output resolution the task was made with. */
   resolution?: string
@@ -208,17 +197,13 @@ export interface VideoGenerationResult {
   /** Total tokens the generation used. */
   totalTokens?: number
   /**
-   * Why the task failed, in the upstream's own words.
+   * Why the task failed, in the gateway's own words.
    *
-   * A task that ends `failed` still answers with HTTP 200 and a well-formed
-   * shape, so the only place the reason exists is here. Dropping it left the
-   * panel with "generation failed" and nothing to report — measured
-   * **2026-11-25**, where the reason was `2068 当前 Token Plan 套餐等级不支持该模型`.
+   * A task that ends `failed` still answers as a well-formed document, so
+   * the only place the reason exists is here.
    */
   error?: { code?: number; message?: string }
 }
-
-import { classifyFailure, type FailureVerdict } from './failure.ts'
 
 /** A generation call that the upstream refused, with the reason it gave. */
 export class GenerationError extends Error {
@@ -245,38 +230,16 @@ export class GenerationError extends Error {
   }
 }
 
-/**
- * Read the account's open-platform key.
- *
- * The credit endpoint answers the desktop app's OAuth bearer, and its
- * answer carries the key. It is not a secret the person had to configure: it
- * belongs to the account, the same way the balance does.
- */
-export async function fetchPlanApiKey(
-  credential: { token: string },
-  region: MinimaxRegion,
-  fetchImpl: typeof fetch = fetch,
-): Promise<string | undefined> {
-  const url = `${PLAN_CREDIT_HOSTS[region]}${PLAN_CREDIT_PATH}?business=Agent&device_platform=desktop`
-  const response = await fetchImpl(url, {
-    headers: { accept: 'application/json', authorization: `Bearer ${credential.token}` },
-  })
-  if (!response.ok) {
-    throw new GenerationError(`token plan credit request failed: HTTP ${response.status}`, response.status)
-  }
-  const document = (await response.json()) as Record<string, unknown>
-  const key = document.api_key
-  return typeof key === 'string' && key.length > 0 ? key : undefined
-}
-
-/** The upstream's error message, when the body carries one. */
+/** The gateway's error message, when the body carries one. */
 function readErrorMessage(body: unknown): string | undefined {
   if (typeof body !== 'object' || body === null) return undefined
   const record = body as Record<string, unknown>
+  if (typeof record.message === 'string' && record.message.length > 0) return record.message
+  if (typeof record.error_msg === 'string' && record.error_msg.length > 0) return record.error_msg
   const error = record.error
   if (typeof error === 'object' && error !== null) {
     const message = (error as Record<string, unknown>).message
-    if (typeof message === 'string') return message
+    if (typeof message === 'string' && message.length > 0) return message
   }
   const base = record.base_resp
   if (typeof base === 'object' && base !== null) {
@@ -287,59 +250,66 @@ function readErrorMessage(body: unknown): string | undefined {
 }
 
 /**
- * The upstream's own refusal, when it answers with one.
+ * The gateway's own code, when the body carries one.
  *
- * The generation endpoints do not always use the HTTP status to say no: a
- * task that does not exist comes back as `200` with
- * `base_resp.status_code: 2013`. Reading only the HTTP status would turn
- * that into an empty answer and leave the caller polling a task that will
- * never arrive, so the body's own code is checked too.
+ * Only the document's own `code` and `base_resp.status_code` count: on a
+ * video task answer, `error.code` describes why the task failed, not a
+ * refusal of the query.
  */
-function readBodyRefusal(body: unknown): { message: string; code: number } | undefined {
-  const code = readErrorCode(body)
-  if (code === undefined || code === 0) return undefined
-  return { message: readErrorMessage(body) ?? `the upstream refused the request (${code})`, code }
-}
-
-/** The upstream's own code, when the body carries one. */
 function readErrorCode(body: unknown): number | undefined {
   if (typeof body !== 'object' || body === null) return undefined
   const record = body as Record<string, unknown>
-  const error = record.error
-  if (typeof error === 'object' && error !== null) {
-    const code = (error as Record<string, unknown>).http_code
-    const parsed = typeof code === 'string' ? Number(code) : code
-    if (typeof parsed === 'number' && Number.isFinite(parsed)) return parsed
-  }
+  if (typeof record.code === 'number' && Number.isFinite(record.code) && record.code !== 0) return record.code
   const base = record.base_resp
   if (typeof base === 'object' && base !== null) {
     const code = (base as Record<string, unknown>).status_code
-    if (typeof code === 'number' && Number.isFinite(code)) return code
+    if (typeof code === 'number' && Number.isFinite(code) && code !== 0) return code
   }
   return undefined
 }
 
 /**
- * Call a generation endpoint and turn its refusal into a readable error.
+ * The gateway's business refusal, when it answers with one.
  *
- * The upstream reports a bad parameter as HTTP 400 with a code in the
- * message, and a bad credential as HTTP 401; both arrive as an error body
- * whose `error.message` says what was wrong. The message is kept verbatim
- * because it names the offending field.
+ * Measured on the live tools: a refusal such as an unknown task arrives as
+ * HTTP 200 with a top-level `code` (e.g. `404`) and a `message`, while the
+ * nested `base_resp` still says `status_code: 0`. Both that top-level code
+ * and a non-zero `base_resp.status_code` are refusals.
  */
-async function callGeneration(
-  apiKey: string,
-  url: string,
+function readBodyRefusal(body: unknown): { message: string; code: number } | undefined {
+  const code = readErrorCode(body)
+  if (code === undefined) return undefined
+  return { message: readErrorMessage(body) ?? `the upstream refused the request (${code})`, code }
+}
+
+/** Headers the gateway's agent tools expect from the desktop app. */
+function gatewayHeaders(token: string): Record<string, string> {
+  return {
+    accept: 'application/json',
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+    'user-agent': GENERATION_USER_AGENT,
+  }
+}
+
+/**
+ * Call one gateway tool and turn its refusal into a readable error.
+ *
+ * @param chargedOnFailure whether work may already have been accepted (true
+ *   for a query about a task that was already submitted).
+ */
+async function callGatewayTool(
+  token: string,
+  region: MinimaxRegion,
+  tool: string,
   body: unknown,
   fetchImpl: typeof fetch,
+  chargedOnFailure: boolean,
 ): Promise<Record<string, unknown>> {
+  const url = `${MINIMAX_API_HOSTS[region]}${MCP_GATEWAY_PREFIX}/${tool}`
   const response = await fetchImpl(url, {
     method: 'POST',
-    headers: {
-      accept: 'application/json',
-      authorization: `Bearer ${apiKey}`,
-      'content-type': 'application/json',
-    },
+    headers: gatewayHeaders(token),
     body: JSON.stringify(body),
   })
   const text = await response.text()
@@ -349,20 +319,21 @@ async function callGeneration(
   } catch {
     if (!response.ok) {
       throw new GenerationError(`generation request failed: HTTP ${response.status}`, response.status, {
-        charged: false,
+        charged: chargedOnFailure,
         upstream: { status: response.status, message: `generation request failed: HTTP ${response.status}` },
       })
     }
     // The response was not JSON, so nothing was produced and nothing was spent.
-    throw new GenerationError('generation response was not JSON', undefined, { charged: false })
+    throw new GenerationError('generation response was not JSON', undefined, { charged: chargedOnFailure })
   }
   if (!response.ok) {
     const message = readErrorMessage(document) ?? `generation request failed: HTTP ${response.status}`
     const code = readErrorCode(document)
     throw new GenerationError(message, code ?? response.status, {
       kind: classifyFailure(message, response.status),
-      // The upstream refused, so it produced nothing and spent nothing.
-      charged: false,
+      // A submission that was refused produced nothing and spent nothing; a
+      // query about an already-submitted task may have been charged for.
+      charged: chargedOnFailure,
       upstream: { status: response.status, code, message },
     })
   }
@@ -370,79 +341,111 @@ async function callGeneration(
   if (refusal !== undefined) {
     throw new GenerationError(refusal.message, refusal.code, {
       kind: classifyFailure(refusal.message, response.status),
-      // A refusal is not a production: nothing was produced, nothing spent.
-      charged: false,
+      charged: chargedOnFailure,
       upstream: { status: response.status, code: refusal.code, message: refusal.message },
     })
   }
   return (document ?? {}) as Record<string, unknown>
 }
 
+/** One entry of the image tool's request list. */
+export interface ImageSynthesizeRequest {
+  prompt: string
+  output_file: string
+  input_urls?: string[]
+  aspect_ratio?: string
+  resolution?: string
+}
+
 /**
- * Generate images from a prompt.
+ * Generate images from a prompt through `image_synthesize`.
  *
- * The bytes are fetched while the URL is still fresh: the endpoint's link
- * expires in 24 hours, and a plugin that only kept the link would leave the
- * picture behind.
+ * The gateway asks for a list of requests, each naming the file the picture
+ * should be written to (`output_file`), and answers with `success_items`
+ * (each carrying `output_url`) and `failed_items`. A slot that produced no
+ * picture is reported as a failure with the gateway's own words rather than
+ * counted as a success.
  */
 export async function generateImages(
   options: {
-    apiKey: string
+    token: string
     region: MinimaxRegion
     prompt: string
-    model?: string
     aspectRatio?: string
     area?: string
     count?: number
+    inputUrls?: string[]
     fetchImpl?: typeof fetch
   },
 ): Promise<ImageGenerationResult> {
   const fetchImpl = options.fetchImpl ?? fetch
-  const body: Record<string, unknown> = {
-    model: options.model ?? IMAGE_MODELS[0],
-    prompt: options.prompt,
-    response_format: 'url',
+  const count = Math.max(1, Math.min(10, Math.floor(options.count ?? 1)))
+  const requests: ImageSynthesizeRequest[] = []
+  for (let index = 0; index < count; index += 1) {
+    const request: ImageSynthesizeRequest = { prompt: options.prompt, output_file: `slot_${index}.png` }
+    if (options.inputUrls !== undefined && options.inputUrls.length > 0) request.input_urls = options.inputUrls
+    if (options.aspectRatio !== undefined && options.aspectRatio !== '') request.aspect_ratio = options.aspectRatio
+    if (options.area !== undefined && options.area !== '') request.resolution = options.area
+    requests.push(request)
   }
-  if (options.count !== undefined) body.n = options.count
-  if (options.aspectRatio !== undefined) body.aspect_ratio = options.aspectRatio
-  if (options.area !== undefined) body.area = options.area
 
-  const document = await callGeneration(
-    options.apiKey,
-    `${MINIMAX_API_HOSTS[options.region]}${IMAGE_GENERATIONS_PATH}`,
-    body,
-    fetchImpl,
-  )
+  const document = await callGatewayTool(options.token, options.region, IMAGE_SYNTHESIZE_TOOL, { requests }, fetchImpl, false)
+  // The tool's own answer; tolerate a gateway that wraps it under `response`.
+  const answer = (typeof document.response === 'object' && document.response !== null
+    ? document.response
+    : typeof document.data === 'object' && document.data !== null && Array.isArray((document.data as Record<string, unknown>).success_items)
+      ? document.data
+      : document) as Record<string, unknown>
 
   const images: GeneratedImage[] = []
-  for (const entry of (document.data as unknown[] | undefined) ?? []) {
+  for (const entry of (Array.isArray(answer.success_items) ? answer.success_items : [])) {
     if (typeof entry !== 'object' || entry === null) continue
     const record = entry as Record<string, unknown>
-    const image: GeneratedImage = {}
-    if (typeof record.url === 'string') image.url = record.url
-    if (typeof record.size === 'string') image.size = record.size
-    if (typeof record.revised_prompt === 'string') image.revisedPrompt = record.revised_prompt
-    if (typeof record.b64_json === 'string') {
-      image.bytes = Buffer.from(record.b64_json, 'base64')
-      image.mediaType = 'image/jpeg'
-    }
+    const url = typeof record.output_url === 'string' && record.output_url.length > 0 ? record.output_url : undefined
+    const hasImage = record.has_image_output !== false
+    if (url === undefined || !hasImage) continue
+    const image: GeneratedImage = { url }
+    if (typeof record.output_file === 'string') image.outputFile = record.output_file
     images.push(image)
   }
-
-  const usage = document.usage as Record<string, unknown> | undefined
+  const failures: { outputFile?: string; code?: string; message?: string }[] = []
+  for (const entry of (Array.isArray(answer.failed_items) ? answer.failed_items : [])) {
+    if (typeof entry !== 'object' || entry === null) continue
+    const record = entry as Record<string, unknown>
+    failures.push({
+      ...typeof record.output_file === 'string' ? { outputFile: record.output_file } : {},
+      ...typeof record.err_code === 'string' || typeof record.err_code === 'number' ? { code: String(record.err_code) } : {},
+      ...typeof record.error_msg === 'string' && record.error_msg.length > 0 ? { message: record.error_msg } : {},
+    })
+  }
+  if (images.length === 0 && failures.length > 0) {
+    const first = failures[0]!
+    const numeric = first.code !== undefined && Number.isFinite(Number(first.code)) ? Number(first.code) : undefined
+    throw new GenerationError(first.message ?? `image generation failed (${first.code ?? 'no detail'})`, numeric, { charged: false })
+  }
   return {
     images,
-    generatedImages: typeof usage?.generated_images === 'number' ? usage.generated_images : undefined,
-    totalTokens: typeof usage?.total_tokens === 'number' ? usage.total_tokens : undefined,
-    requestId: typeof document.request_id === 'string' ? document.request_id : undefined,
+    generatedImages: typeof answer.total_success === 'number' ? answer.total_success : images.length,
+    ...failures.length > 0 ? { failures } : {},
+    ...typeof answer.total_tokens === 'number' ? { totalTokens: answer.total_tokens } : {},
+    ...typeof answer.request_id === 'string' ? { requestId: answer.request_id } : {},
   }
+}
+
+/** Guess an image media type from its first bytes. */
+function sniffImageType(bytes: Uint8Array): string | undefined {
+  if (bytes.length >= 4 && bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png'
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) return 'image/jpeg'
+  if (bytes.length >= 12 && bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50) return 'image/webp'
+  if (bytes.length >= 6 && bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46) return 'image/gif'
+  return undefined
 }
 
 /**
  * Download a generated image's bytes.
  *
- * The link the endpoint hands out is good for a day; the picture is fetched
- * now so that nothing the plugin shows depends on that clock.
+ * The link the gateway hands out expires; the picture is fetched now so that
+ * nothing the plugin shows depends on that clock.
  */
 export async function downloadImage(
   url: string,
@@ -451,19 +454,28 @@ export async function downloadImage(
   const response = await fetchImpl(url)
   if (!response.ok) throw new GenerationError(`image download failed: HTTP ${response.status}`, response.status)
   const bytes = new Uint8Array(await response.arrayBuffer())
-  const header = response.headers.get('content-type') ?? 'image/jpeg'
-  return { bytes, mediaType: header.split(';')[0] ?? 'image/jpeg' }
+  const header = (response.headers.get('content-type') ?? '').split(';')[0]?.trim() ?? ''
+  const mediaType = /^image\/(png|jpeg|webp|gif)$/i.test(header) ? header : sniffImageType(bytes) ?? (header || 'image/png')
+  return { bytes, mediaType }
+}
+
+/** The model name the query tool has to be reminded of. */
+function resolveVideoModel(model: string | undefined): string {
+  return (VIDEO_MODELS as readonly string[]).includes(model ?? '') ? model! : VIDEO_MODEL
 }
 
 /**
- * Start a video generation task.
+ * Start a video generation task through `submit_video_generation`.
  *
- * The task is asynchronous: the endpoint answers with an identifier and the
- * video appears later, so the caller polls {@link queryVideoTask}.
+ * The task is asynchronous: the gateway answers with an identifier and the
+ * video appears later, so the caller polls {@link queryVideoTask}. The body
+ * mirrors what the desktop app sends: H3 defaults to 16:9 and 2K in
+ * text-only mode, and switches to `adaptive` when a first or last frame is
+ * pinned.
  */
 export async function startVideoTask(
   options: {
-    apiKey: string
+    token: string
     region: MinimaxRegion
     prompt: string
     model?: string
@@ -472,110 +484,108 @@ export async function startVideoTask(
     ratio?: string
     firstFrameUrl?: string
     lastFrameUrl?: string
+    aigcWatermark?: boolean
     fetchImpl?: typeof fetch
   },
 ): Promise<string> {
   const fetchImpl = options.fetchImpl ?? fetch
-  const content: Record<string, unknown>[] = [{ type: 'text', text: options.prompt }]
+  const model = resolveVideoModel(options.model)
+  const body: Record<string, unknown> = { model, prompt: options.prompt }
+  const hasKeyframes = options.firstFrameUrl !== undefined || options.lastFrameUrl !== undefined
   if (options.firstFrameUrl !== undefined) {
-    content.push({ type: 'image_url', image_url: { url: options.firstFrameUrl }, role: 'first_frame' })
+    body.input_image = { url: options.firstFrameUrl }
+    body.reference_type = 'first_frame'
   }
-  if (options.lastFrameUrl !== undefined) {
-    content.push({ type: 'image_url', image_url: { url: options.lastFrameUrl }, role: 'last_frame' })
-  }
-  const body: Record<string, unknown> = {
-    model: options.model ?? VIDEO_MODEL,
-    content,
-  }
+  if (options.lastFrameUrl !== undefined) body.last_frame_image = { url: options.lastFrameUrl }
   if (options.duration !== undefined) body.duration = options.duration
-  if (options.resolution !== undefined) body.resolution = options.resolution
-  if (options.ratio !== undefined) body.ratio = options.ratio
-
-  const document = await callGeneration(
-    options.apiKey,
-    `${MINIMAX_API_HOSTS[options.region]}${VIDEO_GENERATION_PATH}`,
-    body,
-    fetchImpl,
-  )
-  const taskId = document.task_id
-  if (typeof taskId !== 'string' || taskId.length === 0) {
-    throw new GenerationError('the video task carried no task id')
+  if (model === 'MiniMax-H3') {
+    body.ratio = hasKeyframes ? 'adaptive' : options.ratio ?? '16:9'
+    body.resolution = options.resolution ?? '2K'
+  } else {
+    if (options.ratio !== undefined) body.ratio = options.ratio
+    if (options.resolution !== undefined) body.resolution = options.resolution
   }
+  if (options.aigcWatermark !== undefined) body.aigc_watermark = options.aigcWatermark
+
+  const document = await callGatewayTool(options.token, options.region, VIDEO_SUBMIT_TOOL, body, fetchImpl, false)
+  const taskId = readTaskId(document)
+  if (taskId === undefined) throw new GenerationError('the video task carried no task id')
   return taskId
 }
 
+/** Find the task id in the submit answer, whichever shape it arrives in. */
+function readTaskId(document: Record<string, unknown>): string | undefined {
+  const direct = document.task_id
+  if (typeof direct === 'string' && direct.length > 0) return direct
+  for (const key of ['data', 'response', 'task']) {
+    const nested = document[key]
+    if (typeof nested !== 'object' || nested === null) continue
+    const record = nested as Record<string, unknown>
+    for (const field of ['task_id', 'id']) {
+      const value = record[field]
+      if (typeof value === 'string' && value.length > 0) return value
+    }
+  }
+  return undefined
+}
+
 /**
- * Read a video task's state.
+ * Read a video task's state through `query_video_generation`.
  *
- * The finished video's address is in the task's content; the endpoint also
- * reports a plain `status` string for the simpler shape.
+ * The tool is told `{ task_id, model }`; the model is the one the task was
+ * submitted with. The answer carries `status` and, once finished,
+ * `video_url`; failure details arrive as `error` or `error_msg`.
  */
 export async function queryVideoTask(
-  options: { apiKey: string; region: MinimaxRegion; taskId: string; fetchImpl?: typeof fetch },
+  options: {
+    token: string
+    region: MinimaxRegion
+    taskId: string
+    model?: string
+    fetchImpl?: typeof fetch
+  },
 ): Promise<VideoGenerationResult> {
   const fetchImpl = options.fetchImpl ?? fetch
-  const url = `${MINIMAX_API_HOSTS[options.region]}${VIDEO_QUERY_PATH}/${encodeURIComponent(options.taskId)}`
-  const response = await fetchImpl(url, {
-    headers: { accept: 'application/json', authorization: `Bearer ${options.apiKey}` },
-  })
-  const text = await response.text()
-  let document: Record<string, unknown>
-  try {
-    document = (JSON.parse(text) ?? {}) as Record<string, unknown>
-  } catch {
-    throw new GenerationError(`video task query failed: HTTP ${response.status}`, response.status, {
-      // The task was already submitted, so the upstream may have charged for
-      // it before this query failed.
-      charged: true,
-      upstream: { status: response.status, message: `video task query failed: HTTP ${response.status}` },
-    })
-  }
-  if (!response.ok) {
-    const message = readErrorMessage(document) ?? `video task query failed: HTTP ${response.status}`
-    const code = readErrorCode(document)
-    throw new GenerationError(message, code ?? response.status, {
-      kind: classifyFailure(message, response.status),
-      charged: true,
-      upstream: { status: response.status, code, message },
-    })
-  }
-  const refusal = readBodyRefusal(document)
-  if (refusal !== undefined) {
-    throw new GenerationError(refusal.message, refusal.code, {
-      kind: classifyFailure(refusal.message, response.status),
-      // The task was already submitted; a refusal here is about reading it
-      // back, not about whether the work was accepted.
-      charged: true,
-      upstream: { status: response.status, code: refusal.code, message: refusal.message },
-    })
-  }
+  const document = await callGatewayTool(
+    options.token,
+    options.region,
+    VIDEO_QUERY_TOOL,
+    { task_id: options.taskId, model: resolveVideoModel(options.model) },
+    fetchImpl,
+    // The task was already submitted, so the upstream may have charged for
+    // it before this query failed.
+    true,
+  )
+  const answer = (typeof document.response === 'object' && document.response !== null
+    ? document.response
+    : typeof document.data === 'object' && document.data !== null
+      ? document.data
+      : document) as Record<string, unknown>
 
-  // The task's own shape, measured against the live endpoint:
-  // { task: { id, model, status, content: { url }, resolution, duration,
-  //   ratio, error: { code, message }, usage: { total_seconds, total_tokens } } }.
-  const task = (document.task ?? document) as Record<string, unknown>
-  const content = task.content as Record<string, unknown> | undefined
-  const usage = task.usage as Record<string, unknown> | undefined
-  const taskError = task.error as Record<string, unknown> | undefined
-  const errorCode = taskError?.code
-  const parsedErrorCode = typeof errorCode === 'string' ? Number(errorCode) : errorCode
-  const taskErrorMessage = taskError?.message
+  const videoUrl = typeof answer.video_url === 'string' && answer.video_url.length > 0 ? answer.video_url : undefined
+  const usage = answer.usage as Record<string, unknown> | undefined
+  const duration = typeof answer.duration === 'number'
+    ? answer.duration
+    : typeof answer.duration === 'string' && Number.isFinite(Number(answer.duration)) ? Number(answer.duration) : undefined
+  let error: VideoGenerationResult['error']
+  const rawError = answer.error
+  if (typeof rawError === 'object' && rawError !== null) {
+    const record = rawError as Record<string, unknown>
+    const code = typeof record.code === 'number' ? record.code : typeof record.code === 'string' && Number.isFinite(Number(record.code)) ? Number(record.code) : undefined
+    const message = typeof record.message === 'string' ? record.message : undefined
+    if (code !== undefined || message !== undefined) error = { ...code !== undefined ? { code } : {}, ...message !== undefined ? { message } : {} }
+  } else if (typeof answer.error_msg === 'string' && answer.error_msg.length > 0) {
+    error = { message: answer.error_msg }
+  }
   return {
-    taskId: options.taskId,
-    status: typeof task.status === 'string' ? task.status : undefined,
-    url: typeof content?.url === 'string' ? content.url : undefined,
-    resolution: typeof task.resolution === 'string' ? task.resolution : undefined,
-    duration: typeof task.duration === 'number' ? task.duration : undefined,
-    ratio: typeof task.ratio === 'string' ? task.ratio : undefined,
+    taskId: typeof answer.task_id === 'string' && answer.task_id.length > 0 ? answer.task_id : options.taskId,
+    status: typeof answer.status === 'string' ? answer.status : undefined,
+    url: videoUrl,
+    resolution: typeof answer.resolution === 'string' ? answer.resolution : undefined,
+    duration,
+    ratio: typeof answer.ratio === 'string' ? answer.ratio : undefined,
     totalSeconds: typeof usage?.total_seconds === 'number' ? usage.total_seconds : undefined,
     totalTokens: typeof usage?.total_tokens === 'number' ? usage.total_tokens : undefined,
-    ...taskErrorMessage === undefined && (parsedErrorCode === undefined || !Number.isFinite(parsedErrorCode))
-      ? {}
-      : {
-          error: {
-            ...typeof parsedErrorCode === 'number' && Number.isFinite(parsedErrorCode) ? { code: parsedErrorCode } : {},
-            ...typeof taskErrorMessage === 'string' ? { message: taskErrorMessage } : {},
-          },
-        },
+    ...error === undefined ? {} : { error },
   }
 }

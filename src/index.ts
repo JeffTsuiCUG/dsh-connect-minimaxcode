@@ -54,24 +54,24 @@ import {
   VIDEO_RATIOS,
   VIDEO_RESOLUTIONS,
   downloadImage,
-  fetchPlanApiKey,
   generateImages,
   queryVideoTask,
   startVideoTask,
+  VIDEO_MODEL,
 } from './generation.ts'
 import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
 import { MINIMAX_GATEWAYS } from './auth.ts'
 import {
   credentialNeedsRefresh,
   DEFAULT_ACCOUNT_ID,
-  deletePluginCredential,
-  readAccountsDocument,
-  readPluginCredential,
-  readPluginState,
+  deletePluginCredential as deleteStoredPluginCredential,
+  readAccountsDocument as readStoredAccountsDocument,
+  readPluginCredential as readStoredPluginCredential,
+  readPluginState as readStoredPluginState,
   toOAuthCredential,
-  writeAccountsDocument,
-  writePluginCredential,
-  writePluginState,
+  writeAccountsDocument as writeStoredAccountsDocument,
+  writePluginCredential as writeStoredPluginCredential,
+  writePluginState as writeStoredPluginState,
   type AccountClaimRecord,
   type AccountsDocument,
   type PluginCredential,
@@ -314,6 +314,24 @@ export interface MinimaxCodeConfig {
  * @param config - what the profile configured; every field is optional.
  */
 function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
+  /**
+   * The environment this instance was loaded with, snapshotted.
+   *
+   * Work the plugin starts may outlive the caller that began it: a switch
+   * fires a background credential read, a claim re-reads the balance, the
+   * startup prime refreshes the catalog. Every one of those must keep
+   * addressing the data home this instance was loaded for, instead of
+   * whatever the process environment happens to name by the time its next
+   * await resumes.
+   */
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  const deletePluginCredential = (target: NodeJS.ProcessEnv = env): Promise<void> => deleteStoredPluginCredential(target)
+  const readAccountsDocument = (target: NodeJS.ProcessEnv = env): Promise<AccountsDocument> => readStoredAccountsDocument(target)
+  const readPluginCredential = (target: NodeJS.ProcessEnv = env): Promise<PluginCredential | undefined> => readStoredPluginCredential(target)
+  const readPluginState = (target: NodeJS.ProcessEnv = env): Promise<PluginState> => readStoredPluginState(target)
+  const writeAccountsDocument = (document: AccountsDocument, target: NodeJS.ProcessEnv = env): Promise<void> => writeStoredAccountsDocument(document, target)
+  const writePluginCredential = (next: PluginCredential, target: NodeJS.ProcessEnv = env): Promise<void> => writeStoredPluginCredential(next, target)
+  const writePluginState = (state: PluginState, target: NodeJS.ProcessEnv = env): Promise<void> => writeStoredPluginState(state, target)
   const catalog = new MinimaxCatalog()
   const credits = new MinimaxCredits()
   const meter = new UsageMeter()
@@ -380,12 +398,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   /** The plan the account subscribes to, as the last read found it. */
   let plan: PlanStatus | undefined
   /**
-   * The plan's open-platform API key, remembered for the selected account.
+   * The model each submitted video task was started with.
    *
-   * It belongs to the account that fetched it, so it is dropped whenever the
-   * selection changes or that account's credential is refused.
+   * The gateway's query tool has to be told the same model the task was
+   * submitted with; the panel polls with the task id alone, so the model is
+   * remembered here from the submit call.
    */
-  let planApiKey: string | undefined
+  const videoTaskModels = new Map<string, string>()
 
   /**
    * Give up on the plugin's own credential after the server refused it.
@@ -407,7 +426,6 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     loginSource = undefined
     loginPending = false
     creditState = 'signed-out'
-    planApiKey = undefined
     signinStates.delete(DEFAULT_ACCOUNT_ID)
     catalog.invalidate()
     // Throttled rather than immediate: the refusal is already known, and a new
@@ -469,7 +487,6 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     loginPending = false
     revokedByServer = false
     creditState = 'unavailable'
-    planApiKey = undefined
     lastCreditAtMs = 0
     lastSigninAtMs = 0
     lastCatalogAtMs = 0
@@ -579,7 +596,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       }
     }
     if (extra) return undefined
-    const oauth = await ensureOAuthCredential(region, process.env)
+    const oauth = await ensureOAuthCredential(region, env)
     desktopOauth = oauth
     if (oauth.state === 'signed-in') {
       loginSource = 'desktop-app'
@@ -762,7 +779,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       }
       return { state: 'signed-in', credential: toOAuthCredential(own) }
     }
-    return ensureOAuthCredential(region, process.env, now)
+    return ensureOAuthCredential(region, env, now)
   }
 
   /** One named account's credential, whether or not it is the selected account. */
@@ -830,7 +847,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   let advisor: AdvisorHandle | undefined
   let advisorDeps: AdvisorDeps | null | undefined
   let advisorSync: Promise<void> | undefined
-  const advisorWanted = config.advisor === true || process.env.DSH_MINIMAXCODE_ADVISOR === '1'
+  const advisorWanted = config.advisor === true || env.DSH_MINIMAXCODE_ADVISOR === '1'
   const syncAdvisor = (): Promise<void> => {
     advisorSync ??= (async () => {
       try {
@@ -1589,12 +1606,11 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       }),
       execute: async (request) => {
         try {
-          const apiKey = await resolvePlanApiKey()
+          const token = await resolveGatewayToken()
           const result = await generateImages({
-            apiKey,
+            token,
             region,
             prompt: request.prompt,
-            model: request.model,
             aspectRatio: request.aspectRatio,
             area: request.area,
             count: request.count,
@@ -1606,9 +1622,6 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         } catch (error) {
           if (error instanceof GenerationError) {
             lastUpstreamError = error.verdict.upstream?.message ?? error.message
-            if (error.verdict.kind === 'credentials') {
-              planApiKey = undefined
-            }
           }
           throw error
         }
@@ -2024,26 +2037,21 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   }
 
   /**
-   * The plan's own API key, remembered for the session.
+   * The desktop account's OAuth bearer, as the gateway wants it.
    *
-   * The generation endpoints want the open platform's key rather than the
-   * desktop app's OAuth bearer, and the key belongs to the account: the
-   * credit endpoint hands it out to the OAuth credential the plugin already
-   * holds. It is fetched once and kept for as long as the plugin runs.
+   * Generation goes through the managed code gateway with the same bearer
+   * the account reads use. The old route (fetch an open-platform `sk-cp-`
+   * key from the credit endpoint) is gone upstream: since app 3.1.30 the
+   * credit answer no longer carries a key, and the gateway accepts the OAuth
+   * bearer directly.
    */
-  const resolvePlanApiKey = async (): Promise<string> => {
-    if (planApiKey !== undefined) return planApiKey
+  const resolveGatewayToken = async (): Promise<string> => {
     const account = await resolveAccountCredential()
     if (account.state !== 'signed-in') {
       // Refused here, before the request left: nothing was spent.
       throw new GenerationError('尚未登录 MiniMax Code', undefined, { kind: 'credentials', charged: false })
     }
-    const key = await fetchPlanApiKey(account.credential, region)
-    if (key === undefined) {
-      throw new GenerationError('账户没有开放平台密钥，无法调用生成接口', undefined, { kind: 'credentials', charged: false })
-    }
-    planApiKey = key
-    return key
+    return account.credential.token
   }
 
   /**
@@ -2091,26 +2099,28 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     if (prompt.length === 0) {
       return { ok: false, error: '请填写提示词', kind: 'local', charged: false, cooldownMs: 0 }
     }
-    const apiKey = await resolvePlanApiKey()
+    const token = await resolveGatewayToken()
     if (kind === 'video') {
+      const model = typeof body.model === 'string' && body.model.length > 0 ? body.model : VIDEO_MODEL
       const taskId = await startVideoTask({
-        apiKey,
+        token,
         region,
         prompt,
-        model: typeof body.model === 'string' ? body.model : undefined,
+        model,
         duration: typeof body.duration === 'number' ? body.duration : undefined,
         resolution: typeof body.resolution === 'string' ? body.resolution : undefined,
         ratio: typeof body.ratio === 'string' ? body.ratio : undefined,
         firstFrameUrl: typeof body.firstFrameUrl === 'string' ? body.firstFrameUrl : undefined,
         lastFrameUrl: typeof body.lastFrameUrl === 'string' ? body.lastFrameUrl : undefined,
       })
-      return { ok: true, kind: 'video', taskId }
+      // The query tool has to be told the model the task was submitted with.
+      videoTaskModels.set(taskId, model)
+      return { ok: true, kind: 'video', taskId, model }
     }
     const result = await generateImages({
-      apiKey,
+      token,
       region,
       prompt,
-      model: typeof body.model === 'string' ? body.model : undefined,
       aspectRatio: typeof body.aspectRatio === 'string' ? body.aspectRatio : undefined,
       area: typeof body.area === 'string' ? body.area : undefined,
       count: typeof body.count === 'number' ? body.count : undefined,
@@ -2132,10 +2142,6 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     return {
       ok: true,
       kind: 'image',
-      size: first.size,
-      revisedPrompt: first.revisedPrompt,
-      totalTokens: result.totalTokens,
-      requestId: result.requestId,
       mediaType: image.mediaType,
       dataUrl: `data:${image.mediaType};base64,${Buffer.from(image.bytes).toString('base64')}`,
       ...saved === undefined ? {} : { attachment: saved },
@@ -2143,15 +2149,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   }
 
   /** Read a video task's state. */
-  const readVideoTask = async (taskId: string): Promise<Record<string, unknown>> => {
-    const apiKey = await resolvePlanApiKey()
-    const task = await queryVideoTask({ apiKey, region, taskId })
+  const readVideoTask = async (taskId: string, model?: string): Promise<Record<string, unknown>> => {
+    const token = await resolveGatewayToken()
+    const task = await queryVideoTask({ token, region, taskId, model: model ?? videoTaskModels.get(taskId) })
     return {
       ok: true,
       kind: 'video',
       taskId: task.taskId,
       status: task.status,
       url: task.url,
+      ...task.resolution === undefined ? {} : { resolution: task.resolution },
+      ...task.duration === undefined ? {} : { duration: task.duration },
+      ...task.ratio === undefined ? {} : { ratio: task.ratio },
       // A failed task answers 200 with the reason only inside the task, so
       // passing it on is the difference between "it failed" and "it failed
       // because your plan does not include this model".
@@ -2304,7 +2313,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
             // The answer is built before the head is written: a refusal throws,
             // and a head already sent cannot be replaced with the refusal's own
             // status, which would leave the caller with an empty reply.
-            const payload = await readVideoTask(taskId)
+            const payload = await readVideoTask(taskId, url.searchParams.get('model') ?? undefined)
             res.writeHead(200, { 'Content-Type': 'application/json' })
             res.end(JSON.stringify(payload))
 

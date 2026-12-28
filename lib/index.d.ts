@@ -2043,30 +2043,45 @@ interface StatusDeps {
 declare function statusDocument(deps: StatusDeps): StatusDocument;
 //#endregion
 //#region src/generation.d.ts
-/** The image models the endpoint serves. */
+/**
+ * The image models the plugin offers.
+ *
+ * The gateway's `image_synthesize` takes no model: the server picks the
+ * model. These identifiers are kept because the image-model bridge and saved
+ * preferences name them; both route to the same server-chosen model (the
+ * desktop app's own UI list now names only `MiniMax-H3-Image`).
+ */
 declare const IMAGE_MODELS: readonly ["MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed"];
-/** One generated image, as the endpoint reports it. */
+/** One generated image, as the gateway reports it. */
 interface GeneratedImage {
-  /** Where the image is, valid for 24 hours. */
+  /** Where the image is, on a link that expires. */
   url?: string;
-  /** The image's bytes, when the endpoint was asked for them inline. */
+  /** The image's bytes, when they were supplied inline. */
   bytes?: Uint8Array;
   /** The media type of the bytes. */
   mediaType?: string;
-  /** The size the endpoint actually produced, "宽x高". */
+  /** The slot file the gateway wrote the picture to. */
+  outputFile?: string;
+  /** The size the image was produced at, when known ("宽x高"). */
   size?: string;
-  /** The prompt actually used, after the server's own enhancement. */
+  /** The served prompt, when a server-side enhancement reported one. */
   revisedPrompt?: string;
 }
 /** What one image request produced. */
 interface ImageGenerationResult {
-  /** The images, in the order the endpoint returned them. */
+  /** The images that succeeded, in the order the gateway returned them. */
   images: GeneratedImage[];
-  /** How many were generated, as the endpoint counted them. */
+  /** How many succeeded, as the gateway counted them. */
   generatedImages?: number;
-  /** Total tokens the generation used, when the endpoint reported them. */
+  /** Slots that failed, with the gateway's own words. */
+  failures?: {
+    outputFile?: string;
+    code?: string;
+    message?: string;
+  }[];
+  /** Total tokens the generation used, when the gateway reports them. */
   totalTokens?: number;
-  /** The endpoint's own request id, useful when something went wrong. */
+  /** The gateway's own request id, when it reports one. */
   requestId?: string;
 }
 //#endregion

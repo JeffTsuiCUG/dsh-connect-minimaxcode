@@ -130,7 +130,7 @@ dsh plugin --profile desktop add dsh-connect-minimaxcode
 > **想立刻用上积分余额与到期提示**，请锁版本安装 —— pnpm 11 默认 `minimumReleaseAge` 为 1440 分钟，新版本发布后 24 小时内不带版本号的安装会解析到**较早的版本**（当前会落到 0.2.x，而积分功能是 0.3.0 才有的）：
 >
 > ```bash
-> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.16.0
+> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.17.0
 > ```
 
 Web profile 把 `--profile desktop` 换成 `--profile web`。
@@ -139,7 +139,7 @@ Web profile 把 `--profile desktop` 换成 `--profile web`。
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.16.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.17.0.tgz
 ```
 > 桌面版的 profile 由 Electron 应用独占，若 `dsh` 命令不在 PATH 中，请使用 DSH 应用自带的载体 CLI（路径随安装位置而变，例如 `<DSH安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 
@@ -466,24 +466,26 @@ Authorization: Bearer <OAuth 令牌>
 
 插件页多了一个「生成」面板，可以直接用 MiniMax 的 **H3 生图**与 **H3 视频生成**：
 
-- 图片：`MiniMax-H3-Image`（另有 `MiniMax-H3-Image-Highspeed`），可选画幅与 1K / 2K / 4K 清晰度
-- 视频：`MiniMax-H3-Max`（默认）或 `MiniMax-H3`，时长、分辨率与画幅**按所选模型各自可用的范围列出**（H3 支持 4–15 秒与 2K，H3-Max 支持 5–15 秒、最高 768P；两者都支持 480P / 720P / 768P，但 720P 只有 16:9 与 9:16 两种画幅）
+- 图片：`image_synthesize`（网关无 `model` 入参，由服务端选模型），可选画幅（12 种，含 auto）与 1K / 2K / 4K 清晰度
+- 视频：`MiniMax-H3`（默认，4–15 秒，768P/2K，含 `adaptive` 比例，原生同步音频）、`MiniMax-H3-Max`（5–15 秒，480P/768P）、`MiniMax-Hailuo-2.3`（低成本，6/10 秒，768P/1080P）。时长、分辨率与画幅**按所选模型各自可用的范围列出**。
 
-两者走的都是**开放平台官方文档给出的接口**：
+从 **0.17.0** 起走的是 MiniMax Code 桌面 App（3.1.30 实测）自己用的 **MCP 网关**：
 
 ```
-POST https://api.minimax.cn/v1/images/generations          # 文生图，同步返回
-POST https://api.minimax.cn/v2/video_generation           # 创建视频任务，异步
-GET  https://api.minimax.cn/v2/query/video_generation/{id}  # 轮询任务
+POST https://code.minimax.cn/mavis/api/v1/mcp/image_synthesize          # 文生图，同步返回
+POST https://code.minimax.cn/mavis/api/v1/mcp/submit_video_generation   # 提交视频任务
+POST https://code.minimax.cn/mavis/api/v1/mcp/query_video_generation    # 轮询任务
 ```
 
-**不需要用户配置任何密钥。** 生成接口要的是开放平台的 API 密钥（`sk-cp-…`），而这个密钥是**账户自己的**：插件用 OAuth 令牌问 `token_plan_credit`（它本来就在读这个接口拿积分），响应里的 `api_key` 就是它。实测（2026-11-10）：
+**不需要用户配置任何密钥。** 鉴权直接用桌面登录态的 OAuth 令牌（`Authorization: Bearer …`）并带 `User-Agent: MiniMaxAgent`。0.6.0–0.16.0 走的旧链路（用 OAuth 问 `token_plan_credit` 拿 `api_key`，再拿 `sk-cp-` 密钥调 `api.minimax.cn/v1/images/generations` 与 `/v2/video_generation`）已被上游在 3.1.30 断开：`token_plan_credit` 不再返回 `api_key`，同一 OAuth 打旧生成端点也仍是 `401 / 1004 login fail`。旧链路的历史实测（2026-11-10）：
 
 | 请求 | 鉴权 | 结果 |
 |---|---|---|
 | `/v1/images/generations` + `sk-cp-` 密钥 | 200，8.5 秒出图 | 1184×880 JPEG，395 KB，6401 tokens |
-| `/v1/images/generations` + OAuth 令牌 | 401 `1004 login fail` | 生成接口只认 API 密钥 |
+| `/v1/images/generations` + OAuth 令牌 | 401 `1004 login fail` | 开放平台端点只认 API 密钥 |
 | `/v2/video_generation` + `sk-cp-` 密钥 | 200，任务 90 秒后 `succeeded` | 5 秒 768P 成片，162745 tokens |
+
+新网关（2026-12-28）用非法参数探针确认：鉴权通过、返回业务级缺参错误（未扣费）；网关业务拒绝常以 `HTTP 200` + 顶层 `code: 400/404` 返回（此时 `base_resp.status_code` 仍为 0），插件已按此判定。成功的出图/出片字段来自 App 反编译与工具契约，改版后未再花额度跑完整成功生成。
 
 生成的图片会**存进 DSH 的附件库**（`ctx.attachments`），所以它留在 DSH 自己的存储里，而不只是这个浏览器标签页。
 
@@ -531,6 +533,42 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.17.0（2026-12-28）
+
+> 版本号是 **minor**：这一版**新增**了按请求自动选择账号（主账号被拒时下一个可用账号接住**后续**请求）、生视频新模型 `MiniMax-H3-Max` 与 `MiniMax-Hailuo-2.3`，并把生成链路迁到 MiniMax Code 3.1.30 实际使用的桌面 MCP 网关。`status` 路由与旧字段保持向后兼容，**没有新增配置项**，既有配置键含义不变。
+>
+> 这一版**刻意没做**：不做任何请求重放（已产生输出的流可能已经计费，自动切换只影响**下一次**请求）；不把参考图/参考视频/参考音频、AIGC 水印开关带进面板；不接入语音、音乐、转写等其它网关工具；`context_window_option_badges`、`temperature`、`tool_call` 与会员的闲时倍率副标题暂只在上游记录，未在界面展示。
+
+#### 修复：生图与生视频在 App 3.1.30 之后恢复可用
+
+- **旧的「计划额度 → 换开放平台密钥 → 调 `api.minimax.cn`」链路已断**：3.1.30 的 `token_plan_credit` 不再返回 `api_key`（实测 15 种主机/参数变体均只有积分与两个开关，无任何 key 字段），本机也没有别处落盘 `sk-cp-` 密钥；同一 OAuth 令牌打旧生成端点仍是 `HTTP 401` + `1004 login fail`。因此旧版面板/模型选择器在生成时会一直失败。
+- **改走桌面 App 自己用的 MCP 网关**：
+
+  ```
+  POST https://code.minimax.cn/mavis/api/v1/mcp/image_synthesize          # 文生图，同步返回
+  POST https://code.minimax.cn/mavis/api/v1/mcp/submit_video_generation   # 创建/提交视频任务
+  POST https://code.minimax.cn/mavis/api/v1/mcp/query_video_generation    # 轮询任务
+  ```
+
+  鉴权是**桌面登录态的 OAuth 令牌**（`Authorization: Bearer …`）外加 `User-Agent: MiniMaxAgent`，不再需要开放平台密钥。链接与工具名取自 App 3.1.30 的 asar，并用 OAuth 做过非法参数探针：鉴权全部通过、返回业务级校验错误，未消耗额度。
+- **业务错误的判定按网关实际行为收紧**：网关拒绝常是 `HTTP 200` + 顶层 `code: 400/404`，而 `base_resp.status_code` 仍是 `0`；现在顶层非零 `code` 与 `base_resp.status_code` 都算拒绝。反过来，视频任务体里的 `error.code` 只是任务失败原因，不再被误当成查询被拒；对已提交任务的查询失败按「可能已计费」报告。
+- **部分失败如实报告**：生图逐槽检查 `success_items` / `failed_items`，成功几张就交付几张，失败槽的原因保留，全部失败时带上网关原文。
+- **关于验证程度**：网关鉴权、参数校验与错误形状是实测的；成功出图/出片的响应字段来自 App 反编译与官方 Agent 工具契约，本次改版后**没有再花额度跑一次完整成功生成**。若上游成功应答与契约不符，请带上界面显示的原文反馈。
+
+#### 新增：生视频模型与按模型列出的选项
+
+- 视频模型三个，按所选模型列出各自可用的时长/分辨率/画幅：`MiniMax-H3`（默认，4–15 秒，768P/2K，含 `adaptive` 比例，原生同步音频）、`MiniMax-H3-Max`（5–15 秒，480P/768P，更快）、`MiniMax-Hailuo-2.3`（低成本，仅 6/10 秒，768P/1080P）。每个模型在面板与输入框胶囊里都会以网关真正接受的枚举值提交。
+- 图片仍是无 `model` 入参的 `image_synthesize`，画幅 12 种（含 auto）、清晰度 1K/2K/4K；一次请求最多 10 槽，逐槽独立报告成功或失败。
+
+#### 新增：主账号被拒后，下一个可用账号接住后续请求（#15）
+
+- 每次请求发出前按所选账号 → 账号文件顺序挑一个当前可用的账号；被限流（约 1 分钟）或额度用尽（约 1 小时）的账号进入冷却并显示剩余时间与原因。**不重放任何已经开始的流**，只决定下一发由谁发。
+- 被上游拒绝的凭据（401/403 一类）不冷却而是标记需重新登录；主账号不做自动摘除或删除，仍留给你自己处理。单账号安装的行为与之前完全一致，也不会因此生成账号文件。详见 `docs/ACCOUNTS.md`。
+
+#### 新增：兼容 DSH 0.4.0-rc.1
+
+- `engines.dsh` 与各 `@deepseek-ai/dsh-*` peer 范围加入 `>=0.4.0-rc.1 <0.5.0-0`，CI 增加对应矩阵；`@earendil-works/pi-ai` 开发依赖升到 `^1.11.0`（`reasoningOptional` 的 `thinkingLevelMap` 走法依赖该版本）。
 
 ### 0.16.0（2026-12-17）
 

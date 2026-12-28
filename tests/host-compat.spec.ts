@@ -9,16 +9,18 @@
  * the message vocabulary the prompt extraction reads changed there, and the
  * advisor's tool registry and session surface exist there.
  *
- * The range is written as a UNION of two segments rather than one wide
+ * The range is written as a UNION of segments rather than one wide
  * interval, and the reason is npm's own semver: a prerelease is only
  * admitted by a range that names a prerelease of the SAME tuple. The plain
  * interval `>=0.2.2-rc.5 <0.4.0-0` admits `0.3.0` but NOT `0.3.0-rc.1`, so
  * a user on the released 0.3.0 line would be refused. The union's first
- * segment keeps the 0.2.x line, and its second admits the 0.3.0 line from
- * `0.3.0-rc.1` on.
+ * segment keeps the 0.2.x line, its second admits the 0.3.0 line from
+ * `0.3.0-rc.1` on, and its third admits the 0.4.0 line from `0.4.0-rc.1`
+ * on (the first 0.4.0 release this plugin was built and tested against).
  *
  * These cases pin that range, so a later edit cannot quietly raise the
- * floor, drop the 0.3.0 line, or let the peer ranges drift away from it.
+ * floor, drop the 0.3.0 or 0.4.0 line, or let the peer ranges drift away
+ * from it.
  */
 import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
@@ -37,6 +39,9 @@ const FLOOR = '0.2.2-rc.5'
 
 /** The 0.3.0 line, from the first release of it this plugin supports. */
 const NEWER_LINE = '0.3.0-rc.1'
+
+/** The 0.4.0 line, from the first release of it this plugin supports. */
+const LATEST_LINE = '0.4.0-rc.1'
 
 /**
  * Whether a range admits a version, by the host's own rule.
@@ -59,8 +64,9 @@ describe('the supported host range', () => {
   it('admits every host from the floor upwards', () => {
     const range = PACKAGE.engines?.dsh ?? ''
     expect(range).toContain(`>=${FLOOR}`)
-    // The upper bound keeps the plugin off the next major line.
+    // Each older line keeps its own upper bound so the union stays disjoint.
     expect(range).toContain('<0.4.0-0')
+    expect(range).toContain('<0.5.0-0')
   })
 
   it('admits the 0.3.0 line as well as the floor', () => {
@@ -73,8 +79,21 @@ describe('the supported host range', () => {
 
   it('refuses the host line after the one it supports', () => {
     const range = PACKAGE.engines?.dsh ?? ''
-    expect(admits(range, '0.4.0-rc.1')).toBe(false)
-    expect(admits(range, '0.4.0')).toBe(false)
+    expect(admits(range, '0.5.0-rc.1')).toBe(false)
+    expect(admits(range, '0.5.0')).toBe(false)
+  })
+
+  it('admits the 0.4.0 line, prerelease and stable alike', () => {
+    const range = PACKAGE.engines?.dsh ?? ''
+    expect(admits(range, LATEST_LINE)).toBe(true)
+    expect(admits(range, '0.4.0')).toBe(true)
+    expect(admits(range, '0.4.1')).toBe(true)
+  })
+
+  it('does not let the 0.4.0 segment leak into the next minor line', () => {
+    const range = PACKAGE.engines?.dsh ?? ''
+    expect(admits(range, '0.5.0-rc.1')).toBe(false)
+    expect(admits(range, '0.4.0-alpha.1')).toBe(false)
   })
 
   it('asks the host packages for the same range, so either host satisfies them', () => {
@@ -86,6 +105,9 @@ describe('the supported host range', () => {
       // The peer range has to admit the 0.3.0 line for the same reason the
       // engines range does: a plain interval would not admit its prerelease.
       expect(admits(range, NEWER_LINE), `${name} 的区间不接纳 0.3.0`).toBe(true)
+      // The peer range has to admit the 0.4.0 line too, for the same reason.
+      expect(admits(range, LATEST_LINE), `${name} 的区间不接纳 0.4.0`).toBe(true)
+      expect(admits(range, '0.4.0'), `${name} 的区间不接纳正式版 0.4.0`).toBe(true)
     }
   })
 
