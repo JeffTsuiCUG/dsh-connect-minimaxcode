@@ -750,7 +750,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         rotation: { ...(pluginState.rotation ?? {}), cooldowns, strikes },
       }
       await writePluginState(pluginState)
-    })()
+    })().catch(() => {
+      // The rotation state is a cache: losing one write must not escape as an
+      // unhandled rejection and take the host process down with it.
+    })
   }
 
   /**
@@ -1771,7 +1774,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       await refreshCatalog(current)
       invalidate()
     }
-  })()
+  })().catch(() => {
+    // Activation runs outside any caller's promise chain: a failure here would
+    // escape as an unhandled rejection and the host would exit.
+  })
 
   /**
    * The actions the card can ask for.
