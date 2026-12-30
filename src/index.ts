@@ -60,7 +60,10 @@ import {
   VIDEO_MODEL,
 } from './generation.ts'
 import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
+import { GRANT_WINDOW_MS, fetchCreditLots, grantAppeared } from './credits.ts'
 import { MINIMAX_GATEWAYS } from './auth.ts'
+import { createSigninClock } from './signin-clock.ts'
+import { localDayStartMs } from './timezone.ts'
 import {
   credentialNeedsRefresh,
   DEFAULT_ACCOUNT_ID,
@@ -89,6 +92,7 @@ import {
   claimSignin,
   fetchSigninPanel,
   localDay,
+  timezoneId,
   type SigninClaim,
   type SigninPanel,
 } from './signin.ts'
@@ -1184,6 +1188,37 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     }
   }
 
+  /**
+   * Whether the ledger shows the points a claim promised.
+   *
+   * The claim's own answer is not the evidence (issue #18): an unsigned claim
+   * is answered with a claim id and the day's points and grants nothing. The
+   * ledger is a different endpoint that records what was really credited, so
+   * the ledger is what decides.
+   *
+   * The ledger may lag behind the claim by a moment, so the second read waits
+   * before it gives up — a claim that was credited is not a claim that was
+   * lost.
+   */
+  const grantAppearedInLedger = async (
+    credential: OAuthCredential,
+    points: number,
+    sinceMs: number,
+  ): Promise<boolean> => {
+    const untilMs = Date.now() + GRANT_WINDOW_MS
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      if (attempt > 0) await new Promise<void>(resolve => { setTimeout(resolve, 1500) })
+      try {
+        const lots = await fetchCreditLots(credential, region, fetch)
+        if (grantAppeared(lots, sinceMs, untilMs, points)) return true
+      } catch {
+        // A ledger that cannot be read is not a ledger without a grant; the
+        // second attempt decides.
+      }
+    }
+    return false
+  }
+
   /** Claim today's grant for one account and remember that it happened. */
   const performClaim = async (id: string, credential: OAuthCredential): Promise<SigninClaim | undefined> => {
     const entry = signinEntry(id)
@@ -1201,6 +1236,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // that still shows today as claimable, is not a success the card may
       // report as one (issue #17).
       if (!claimConfirmed(claim)) entry.error = '签到已提交，但上游的签到周期仍显示今日未签到'
+      // The claim's own answer is not the evidence that the points arrived:
+      // an unsigned claim is answered with a claim id and the day's points
+      // and grants nothing (issue #18). The ledger records what was really
+      // credited, so the ledger decides whether this is a success — and a
+      // claim without a grant is not recorded as one, so the day is claimed
+      // again later.
+      const dayStartMs = localDayStartMs(Date.now(), timezoneId())
+      const granted = await grantAppearedInLedger(credential, claim.points, dayStartMs - GRANT_WINDOW_MS)
+      if (!granted) {
+        entry.error = '签到接口说已发放，但额度明细里没有今天的入账'
+        return undefined
+      }
       // The claim happened, whatever the day was; the day is what stops a
       // second claim from being made. It is recorded per account, so each
       // account's day is its own; the primary account also keeps the old
@@ -2523,6 +2570,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       },
     }))
   })
+
+  // The check-in is a daily event that happens whether or not the card is
+  // open, so the plugin keeps its own clock: it starts with the plugin, it
+  // stops with it, and it wakes just after the local midnight, when the new
+  // day's claim becomes possible. Without it, a plugin that is loaded and
+  // never opened never claims its day — and the day is gone at midnight.
+  ctx.effect(() => createSigninClock(() => refreshSignin(), { timezone: timezoneId() }))
 }
 
 /** Read a request body, up to a size that no card needs to exceed. */
