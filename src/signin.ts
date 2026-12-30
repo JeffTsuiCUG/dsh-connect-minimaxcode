@@ -19,6 +19,16 @@
  * "today" is. The client sends an IANA name (`Asia/Shanghai`), so this does
  * too.
  *
+ * Both also carry the desktop app's own request signature. A claim without it
+ * is answered with a success-shaped body — a claim id, the day's points, an
+ * expiry — and nothing is credited, which is how a check-in can look like it
+ * worked and not have (issue #18). The signature is what makes the upstream
+ * treat the request as the app's, so it is sent with the same parameter table
+ * the app assembles, down to the order of the keys.
+ *
+ * The requests go to the host the desktop app talks to, with the account
+ * gateway as the fallback for a region whose desktop host cannot be reached.
+ *
  * The claim is the one request here that changes something upstream. It is
  * idempotent per day — claiming again answers "already claimed" and grants
  * nothing — but the caller still guards it, because "cannot double-grant" is
@@ -29,12 +39,21 @@
 
 import { MINIMAX_ACCOUNT_HOSTS, type OAuthCredential } from './credits.ts'
 import type { MinimaxRegion } from './auth.ts'
+import {
+  MINIMAX_DESKTOP_HOSTS,
+  defaultDesktopIdentity,
+  signDesktopRequest,
+  type DesktopIdentity,
+} from './signing.ts'
 
 /** The claim endpoint. */
 export const SIGNIN_CLAIM_PATH = '/minimax-cloud/api/v1/signin/claim'
 
 /** The cycle endpoint, which reports the panel. */
 export const SIGNIN_PANEL_PATH = '/minimax-cloud/api/v1/signin/status'
+
+/** The user agent the desktop build sends; the host reads it like the app's. */
+const DESKTOP_USER_AGENT = 'MiniMaxAgent Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/148.0.0.0 Safari/537.36'
 
 /** Per-day status, as the desktop app enumerates it. */
 export const SIGNIN_DAY_STATUS = {
@@ -243,7 +262,82 @@ export function claimConfirmed(claim: SigninClaim): boolean {
 }
 
 /**
+ * The hosts a signed request is tried against, in order.
+ *
+ * The desktop host comes first because it is the one that credits a claim;
+ * the account gateway answers the same paths and is the fallback for a region
+ * whose desktop host cannot be reached.
+ */
+function signinHosts(region: MinimaxRegion): string[] {
+  return [...new Set([MINIMAX_DESKTOP_HOSTS[region], MINIMAX_ACCOUNT_HOSTS[region]])]
+}
+
+/** One signed request to the check-in endpoints. */
+interface SigninRequest {
+  /** The account the request is made for. */
+  credential: OAuthCredential
+  /** Which region's hosts are used. */
+  region: MinimaxRegion
+  /** The method the request is sent with. */
+  method: 'GET' | 'POST'
+  /** The path, without host and without query. */
+  path: string
+  /** The request's own parameters, after the app's table. */
+  query?: Record<string, string>
+  /** The body, when the request has one. */
+  body?: unknown
+  /** How the request is sent. */
+  fetchImpl: typeof fetch
+  /** Who signs the request. */
+  identity: DesktopIdentity
+}
+
+/**
+ * Send a signed request to the first host that answers.
+ *
+ * A host that refuses is tried once more on the next one: a region whose
+ * desktop host does not serve the path still has an account gateway that
+ * does, and a claim that is answered twice grants once — the upstream is
+ * idempotent per day.
+ */
+async function sendSigned(request: SigninRequest): Promise<Response> {
+  let failure: string | undefined
+  for (const host of signinHosts(request.region)) {
+    const signed = signDesktopRequest({
+      path: request.path,
+      method: request.method,
+      ...request.query === undefined ? {} : { query: request.query },
+      ...request.body === undefined ? {} : { body: request.body },
+      identity: request.identity,
+    })
+    try {
+      const response = await request.fetchImpl(`${host}${signed.pathWithQuery}`, {
+        method: request.method,
+        headers: {
+          ...signed.headers,
+          authorization: `Bearer ${request.credential.token}`,
+          'content-type': 'application/json',
+          origin: host,
+          referer: `${host}/`,
+          'user-agent': DESKTOP_USER_AGENT,
+        },
+        ...request.body === undefined ? {} : { body: JSON.stringify(request.body) },
+      })
+      if (response.ok) return response
+      failure = `HTTP ${response.status}`
+    } catch (error) {
+      failure = error instanceof Error ? error.message : String(error)
+    }
+  }
+  throw new Error(failure ?? '未知错误')
+}
+
+/**
  * Read the cycle.
+ *
+ * The request carries the app's signature, because the cycle is the evidence
+ * a claim is checked against: an unsigned panel can be answered with a cycle
+ * that looks claimed while nothing was granted.
  *
  * @returns The panel, or `undefined` when the account cannot read it.
  */
@@ -252,13 +346,22 @@ export async function fetchSigninPanel(
   region: MinimaxRegion,
   fetchImpl: typeof fetch = fetch,
   timezone: string = timezoneId(),
+  identity: DesktopIdentity = defaultDesktopIdentity(),
 ): Promise<SigninPanel | undefined> {
-  const url = `${MINIMAX_ACCOUNT_HOSTS[region]}${SIGNIN_PANEL_PATH}?timezone_id=${encodeURIComponent(timezone)}`
-  const response = await fetchImpl(url, { headers: { authorization: `Bearer ${credential.token}` } })
-  if (!response.ok) {
-    throw new Error(`签到状态请求失败: HTTP ${response.status}`)
+  try {
+    const response = await sendSigned({
+      credential,
+      region,
+      method: 'GET',
+      path: SIGNIN_PANEL_PATH,
+      query: { timezone_id: timezone },
+      fetchImpl,
+      identity,
+    })
+    return parseSigninPanel(await response.json())
+  } catch (error) {
+    throw new Error(`签到状态请求失败: ${error instanceof Error ? error.message : String(error)}`)
   }
-  return parseSigninPanel(await response.json())
 }
 
 /**
@@ -267,24 +370,38 @@ export async function fetchSigninPanel(
  * This is the only request in the plugin that changes something upstream. It
  * grants the day's points, which expire thirty days later.
  *
+ * The request is sent the way the desktop app sends it: signed, to the
+ * desktop host, with the app's parameter table and an empty body. That shape
+ * is what the upstream credits — the same request without the signature is
+ * answered with a claim id and points, and grants nothing (issue #18).
+ *
+ * The time zone is deliberately not sent: the claim is answered for the
+ * account's own day, and the request that is known to be credited does not
+ * carry one.
+ *
  * @returns What the server answered, or `undefined` when it refused.
  */
 export async function claimSignin(
   credential: OAuthCredential,
   region: MinimaxRegion,
   fetchImpl: typeof fetch = fetch,
-  timezone: string = timezoneId(),
+  _timezone: string = timezoneId(),
+  identity: DesktopIdentity = defaultDesktopIdentity(),
 ): Promise<SigninClaim | undefined> {
-  const url = `${MINIMAX_ACCOUNT_HOSTS[region]}${SIGNIN_CLAIM_PATH}?timezone_id=${encodeURIComponent(timezone)}`
-  const response = await fetchImpl(url, {
-    method: 'POST',
-    headers: { authorization: `Bearer ${credential.token}`, 'content-type': 'application/json' },
-    body: JSON.stringify({}),
-  })
-  if (!response.ok) {
-    throw new Error(`签到请求失败: HTTP ${response.status}`)
+  try {
+    const response = await sendSigned({
+      credential,
+      region,
+      method: 'POST',
+      path: SIGNIN_CLAIM_PATH,
+      body: {},
+      fetchImpl,
+      identity,
+    })
+    return parseSigninClaim(await response.json())
+  } catch (error) {
+    throw new Error(`签到请求失败: ${error instanceof Error ? error.message : String(error)}`)
   }
-  return parseSigninClaim(await response.json())
 }
 
 /** The day's key in the account's own time zone, `YYYY-MM-DD`. */

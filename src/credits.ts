@@ -927,6 +927,44 @@ export async function fetchCreditLots(
 }
 
 /**
+ * How far apart a claim and the grant it produced may be and still be the
+ * same event.
+ *
+ * The two are written by different servers with their own clocks, so the
+ * window is generous on both sides.
+ */
+export const GRANT_WINDOW_MS = 10 * 60 * 1000
+
+/**
+ * Whether a ledger shows the grant a claim promised.
+ *
+ * The claim's own answer is not the evidence: an unsigned claim is answered
+ * with a claim id and the day's points and grants nothing (issue #18). The
+ * ledger is a different endpoint that records what was really credited, so
+ * it is the evidence that decides whether a claim may be reported as a
+ * success.
+ *
+ * The grant has to sit inside the window, or it belongs to another day: the
+ * points are counted together, because one day may be granted in more than
+ * one lot.
+ */
+export function grantAppeared(
+  lots: readonly CreditLot[],
+  sinceMs: number,
+  untilMs: number,
+  points: number,
+): boolean {
+  let granted = 0
+  for (const lot of lots) {
+    if (lot.grantedAtMs < sinceMs || lot.grantedAtMs > untilMs) continue
+    granted += lot.granted
+  }
+  // The floor is the day's points; a claim that says nothing about points
+  // still needs a grant of its own.
+  return granted >= Math.max(points, 1) - 0.001
+}
+
+/**
  * How long the credit-pool document is trusted.
  *
  * Short on purpose: it carries the two spending preferences, which the person

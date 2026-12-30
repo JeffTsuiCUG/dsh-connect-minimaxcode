@@ -131,7 +131,24 @@ function defaultAnswer(url: string, token: string | undefined): Answer {
       },
     }
   }
-  if (url.includes('/credit/details')) return { status: 200, json: { details: [] } }
+  if (url.includes('/credit/details')) {
+    // The ledger is what records that a claim really granted its points
+    // (issue #18), so it carries a grant of this day's own size.
+    return {
+      status: 200,
+      json: {
+        details: [{
+          granted_amount: '400.00',
+          remaining_amount: '400.00',
+          consumed_amount: '0.00',
+          granted_at_ms: Date.now(),
+          expire_at_ms: Date.now() + 30 * 24 * 60 * 1000,
+          credit_type: 1,
+        }],
+        total_count: 1,
+      },
+    }
+  }
   if (url.includes('/reset_card/list')) return { status: 200, json: { cards: [], total: 0 } }
   if (url.includes('/token_plan/usage_summary')) return { status: 200, json: {} }
   if (url.includes('/token_plan_credit')) {
@@ -683,5 +700,25 @@ describe('what a claim says it did', () => {
     // The request itself went through; what it says is what is in doubt.
     expect(claimed.ok).toBe(true)
     expect(claimed.outcome).toBe('unconfirmed')
+  })
+
+  it('does not report a grant the ledger does not show', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    // The claim answers as if it had granted the points, but the ledger —
+    // the record of what was really credited — has nothing: the points never
+    // arrived (issue #18), so the day may not be called claimed.
+    stubFetch(url => url.includes('/signin/claim')
+      ? claimAnswer(1, { scene: 3, days: [{ day_no: 3, points: 400, bonus_points: 0, status: SIGNIN_DAY_STATUS.claimed, is_today: true }] })
+      : url.includes('/credit/details')
+        ? { status: 200, json: { details: [], total_count: 0 } }
+        : undefined)
+    const { action } = await mount(dir)
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(false)
+    expect(String(claimed.error)).toContain('额度明细')
+    // The day is not recorded as claimed, so it is claimed again later.
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]).toBeUndefined()
   })
 })

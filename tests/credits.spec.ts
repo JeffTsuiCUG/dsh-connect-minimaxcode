@@ -16,6 +16,7 @@ import {
   ensureOAuthCredential,
   expiresInMs,
   fetchCreditLots,
+  grantAppeared,
   parseActivityNotice,
   parseCreditLots,
   parseCreditSummary,
@@ -274,6 +275,38 @@ describe('credit lots and expiry', () => {
     expect(asked[0]).toContain('page_number=1')
     expect(asked[0]).toContain('page_size=100')
     expect(asked[0]).not.toMatch(/[?&]page=/)
+  })
+})
+
+describe('the grant a claim promised', () => {
+  const DAY = 86_400_000
+  const NOW = Date.parse('2026-10-19T12:00:00Z')
+
+  const lot = (grantedAtMs: number, granted: number) => ({
+    granted,
+    remaining: granted,
+    consumed: 0,
+    grantedAtMs,
+    expireAtMs: grantedAtMs + DAY,
+  })
+
+  it('finds the grant of this day and not the one of yesterday', () => {
+    const lots = [lot(NOW - DAY, 400), lot(NOW, 400)]
+    expect(grantAppeared(lots, NOW - 60_000, NOW + 60_000, 400)).toBe(true)
+    // A window that opens after the grant does not see it: yesterday's grant
+    // is not today's.
+    expect(grantAppeared(lots, NOW + 60_000, NOW + 120_000, 400)).toBe(false)
+  })
+
+  it('counts a day that was granted in more than one lot', () => {
+    const lots = [lot(NOW, 250), lot(NOW + 1000, 150)]
+    expect(grantAppeared(lots, NOW - 60_000, NOW + 60_000, 400)).toBe(true)
+    expect(grantAppeared(lots, NOW - 60_000, NOW + 60_000, 1000)).toBe(false)
+  })
+
+  it('wants a grant of its own even when the claim says no points', () => {
+    expect(grantAppeared([lot(NOW, 400)], NOW - 60_000, NOW + 60_000, 0)).toBe(true)
+    expect(grantAppeared([], NOW - 60_000, NOW + 60_000, 0)).toBe(false)
   })
 })
 
