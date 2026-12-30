@@ -47,6 +47,10 @@ function reactHarness() {
       return [states[index], (next: unknown) => { states[index] = next }]
     },
     useEffect: (effect: () => unknown) => { void effect() },
+    // The gate reads the host's model directory through this hook. This
+    // synchronous stand-in only reads the snapshot; subscription behaviour
+    // is covered by pill-provider-gate.spec.ts.
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
     useRef: (initial: unknown) => ({ current: initial }),
   }
   return {
@@ -203,13 +207,16 @@ describe('what the card draws', () => {
     const hidden = loadClient({ status: { ...STATUS, showPill: false } })
     const harnessHidden = reactHarness()
     hidden.registrations[0]!.factory(() => harnessHidden.react).apply(host(hidden))
-    const gateHidden = await settled(harnessHidden, pillOf(hidden).component, { t: (key: string) => key })
+    // Name the provider explicitly: hiding for the switch is only proven when
+    // the gate would otherwise show the pill on this older-host projection.
+    const minimax = { t: (key: string) => key, useProjection: () => ({ next: { provider: 'minimaxcode' } }) }
+    const gateHidden = await settled(harnessHidden, pillOf(hidden).component, minimax)
     expect(JSON.stringify(gateHidden), '关掉开关后胶囊仍被画出').toBe('null')
 
     const shown = loadClient({ status: STATUS })
     const harnessShown = reactHarness()
     shown.registrations[0]!.factory(() => harnessShown.react).apply(host(shown))
-    const gateShown = await settled(harnessShown, pillOf(shown).component, { t: (key: string) => key })
+    const gateShown = await settled(harnessShown, pillOf(shown).component, minimax)
     expect(JSON.stringify(gateShown), '开着开关时胶囊没有被画出').not.toBe('null')
   })
 

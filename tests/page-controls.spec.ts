@@ -57,6 +57,7 @@ function reactHarness() {
       return [states[index], (next: unknown) => { states[index] = next }]
     },
     useEffect: (effect: () => unknown) => { void effect() },
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => { hooksThisDraw++; return getSnapshot() },
     useRef: (initial: unknown) => { hooksThisDraw++; return { current: initial } },
   }
   return {

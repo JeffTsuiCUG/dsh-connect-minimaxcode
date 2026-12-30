@@ -39,6 +39,10 @@ function reactHarness() {
       return [states[index], (next: unknown) => { states[index] = next }]
     },
     useEffect: (effect: () => unknown) => { void effect() },
+    // The gate reads the host's model directory through this hook. This
+    // synchronous stand-in only reads the snapshot; subscription behaviour
+    // is covered by pill-provider-gate.spec.ts.
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
     useRef: (initial: unknown) => ({ current: initial }),
   }
 }

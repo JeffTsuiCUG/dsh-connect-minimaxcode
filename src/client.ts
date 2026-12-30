@@ -26,6 +26,23 @@ interface ModelSelection {
   lastUsed?: { provider?: string; model?: string }
 }
 
+/** The part of a session's model-directory snapshot the pill gate reads. */
+interface ModelDirectoryState {
+  /** The effective selection: saved choice, or the catalog default on a new session. */
+  current?: { provider?: string; model?: string } | null
+}
+
+/** The host's per-session model-directory store, as far as this half uses it. */
+interface ModelDirectoryStore {
+  subscribe(listener: () => void): () => void
+  getSnapshot(): ModelDirectoryState | undefined
+}
+
+/** The host's `modelDirectories` service, when it offers one. */
+interface ModelDirectoriesFace {
+  directoryFor(sessionId: string): { store?: ModelDirectoryStore } | undefined
+}
+
 /** The props the host's slots hand to a registered component. */
 interface SlotProps {
   t?: (key: string, params?: Record<string, unknown>) => string
@@ -44,10 +61,12 @@ interface SlotProps {
     addAttachments?: (ids: string[]) => unknown
   }
   /**
-   * The host's projection reader, handed to tool-row entries.
+   * The host's raw projection reader, handed to tool-row entries.
    *
-   * Absent on hosts that do not offer it; the pill is then kept rather than
-   * hidden, so an older host still shows its balance.
+   * This only records selections already written to the session. A new
+   * session has none, so the pill gate uses the effective directory
+   * selection when the host offers `modelDirectories`, and falls back to
+   * this projection on older hosts: only an explicit MiniMax provider shows.
    */
   useProjection?: (name: string) => ModelSelection | undefined
   /** Requested square edge for a sidebar icon. */
@@ -857,6 +876,11 @@ interface GenerationFailure {
         useEffect: (effect: () => (() => void) | void, deps?: unknown[]) => void
         useRef: <T>(initial: T) => { current: T }
         useState: <T>(initial: T) => [T, (next: T) => void]
+        useSyncExternalStore: <T>(
+          subscribe: (onStoreChange: () => void) => () => void,
+          getSnapshot: () => T,
+          getServerSnapshot?: () => T,
+        ) => T
       }
       const h = React.createElement
 
@@ -922,6 +946,10 @@ interface GenerationFailure {
 
       function subscribe(listener: (status: StatusDocument | undefined) => void): () => void {
         listeners.add(listener)
+        // A surface that mounts after the first read (for example the pill
+        // when the user switches to MiniMax) gets the latest status at once,
+        // rather than showing its empty placeholder until the next poll.
+        if (snapshot !== undefined) listener(snapshot)
         if (listeners.size === 1) {
           void load()
           timer = setInterval(() => { void load() }, POLL_INTERVAL_MS)
@@ -1671,19 +1699,79 @@ interface GenerationFailure {
         )
       }
 
+      /** Stable fallbacks while no directory store is available to subscribe to. */
+      const subscribeNoModelDirectory = () => () => {}
+      const getNoModelDirectory = (): ModelDirectoryState | undefined => undefined
+
       /**
-       * The pill, only while this plugin's own provider is selected.
+       * The session's effective model-directory view, when the host offers it.
        *
-       * The balance belongs to the provider the next request will actually
-       * use, so another connector's model means this balance is the wrong
-       * number to show: the gate hides the readout and — because the pill is
-       * the only subscriber — the polling stops with it. The projection comes
-       * from the host's own `modelSelection`, which is what the model picker
-       * writes, so the readout cannot disagree with the model in effect.
+       * `undefined` means the host has no `modelDirectories` service (an older
+       * host, where the gate falls back to the raw projection). `null` means
+       * the service exists but this session's store cannot be read: that is a
+       * real "I do not know", and the gate hides rather than guesses.
+       */
+      function modelDirectoryView(sessionId: string | undefined) {
+        if (clientContext === undefined) return undefined
+        const models = readService<ModelDirectoriesFace>(clientContext, 'modelDirectories')
+        if (models === undefined) return undefined
+        if (typeof models.directoryFor !== 'function') return null
+        try {
+          if (typeof sessionId !== 'string' || sessionId.length === 0) return null
+          const store = models.directoryFor(sessionId)?.store
+          if (store === undefined || typeof store.subscribe !== 'function' || typeof store.getSnapshot !== 'function') return null
+          return {
+            subscribe: (listener: () => void) => store.subscribe(listener),
+            getSnapshot: (): ModelDirectoryState | undefined => store.getSnapshot(),
+          }
+        } catch {
+          // Unknown session, disposed scope, or a host without this store yet.
+          return null
+        }
+      }
+
+      /**
+       * Follow the effective directory selection for one session.
        *
-       * A host without the projection, or a session where the picker has not
-       * chosen yet, keeps the pill: "I do not know" must not hide a balance
-       * that is true either way.
+       * Resolved on every render, not memoized: a lookup that failed before
+       * the service existed must not stay cached for the whole session. The
+       * store's snapshot is stable between changes, so subscribing through
+       * React's external-store hook cannot loop, and a provider switch made
+       * in the host's picker re-renders the gate directly.
+       */
+      function useModelDirectorySelection(sessionId: string | undefined) {
+        const view = modelDirectoryView(sessionId)
+        const selection = React.useSyncExternalStore(
+          view?.subscribe ?? subscribeNoModelDirectory,
+          view?.getSnapshot ?? getNoModelDirectory,
+          view?.getSnapshot ?? getNoModelDirectory,
+        )
+        return { available: view !== undefined, selection }
+      }
+
+      /**
+       * The pill, only while MiniMax Code is the provider the next request
+       * will actually use.
+       *
+       * The raw `modelSelection` projection only records selections already
+       * written to the session. A new session has none even though the host
+       * has already resolved a default provider, so that projection cannot
+       * gate the pill. The host's model directory holds the effective choice
+       * in `current` (the saved selection, or the catalog default) and is
+       * what the model picker itself reads. Following its store keeps the
+       * readout in step with the picker, including the initial default and
+       * every switch. Another provider hides the pill: its balance is not
+       * drawn there. (The shared status subscription remains owned by the
+       * gate; only the readout is provider-specific.)
+       *
+       * When the directory exists but has no usable selection (loading,
+       * missing session, lookup failure), hide rather than guess.
+       *
+       * An older host without `modelDirectories` falls back to the raw
+       * projection, but only an explicit MiniMax provider shows the pill.
+       * Unknown, absent or not-yet-loaded selection stays hidden. Treating
+       * "not known yet" as MiniMax is what put this balance on another
+       * provider's new session in the first place.
        */
       function CreditPillGate(props: SlotProps) {
         // Every hook runs on every render, before any conditional return:
@@ -1693,8 +1781,13 @@ interface GenerationFailure {
         // connector's model was selected and then re-selected.
         const [status] = useStatus()
         const projection = props.useProjection?.('modelSelection')
-        const provider = (projection?.next ?? projection?.lastUsed)?.provider
-        if (provider !== undefined && provider !== MINIMAX_PROVIDER_ID) return null
+        const directory = useModelDirectorySelection(props.sessionId)
+        if (directory.available) {
+          if (directory.selection?.current?.provider !== MINIMAX_PROVIDER_ID) return null
+        } else {
+          const provider = (projection?.next ?? projection?.lastUsed)?.provider
+          if (provider !== MINIMAX_PROVIDER_ID) return null
+        }
         // The balance may be hidden: a display choice, applied at once.
         if (status?.showPill === false) return null
         return h(CreditPill, props)
@@ -3517,7 +3610,9 @@ interface GenerationFailure {
             id: 'minimax-credits',
             order: 4,
             locale: NAMESPACE,
-            inject: () => ({ t }),
+            // The slot is session-scoped; the gate needs that session to read
+            // the effective provider from the host's model directory.
+            inject: (sessionId?: string) => ({ t, sessionId }),
           }, CreditPillGate))
           // The image dock sits beside the balance: it is the same provider's
           // capability, and it needs the session the composer belongs to. It

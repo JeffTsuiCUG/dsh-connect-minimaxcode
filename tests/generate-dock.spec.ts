@@ -62,6 +62,10 @@ function reactHarness(): Harness {
       return [states[index], (next: unknown) => { states[index] = next }]
     },
     useEffect: (effect: () => unknown) => { void effect() },
+    // The credit pill gate reads its effective provider through this hook.
+    // This synchronous stand-in only reads the snapshot; subscription behaviour
+    // is covered by pill-provider-gate.spec.ts.
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
   }
   return {
     react,
