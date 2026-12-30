@@ -1994,6 +1994,15 @@ interface PluginState {
    * changes, and it takes effect on the next status read.
    */
   showGenerateDock?: boolean;
+  /**
+   * Whether the console is registered in the sidebar.
+   *
+   * Shown unless it is switched off. Turning it off removes both the
+   * sidebar entry and the main-panel occupant, so no empty console entry is
+   * left behind. Like `showPill` this is a display choice: nothing upstream
+   * changes, and it takes effect on the next status read.
+   */
+  showPanel?: boolean;
   /** Preferred default aspect ratio for direct image-model calls. */
   imageAspectRatio?: string;
   /** Preferred default output area (`1K`/`2K`/`4K`) for direct image-model calls. */
@@ -2839,6 +2848,8 @@ interface StatusDocument {
   showPill?: boolean;
   /** Whether the composer shows the "generate a picture" entry. */
   showGenerateDock?: boolean;
+  /** Whether the console is registered in the sidebar. */
+  showPanel?: boolean;
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: {
     aspectRatio: string;
@@ -2901,6 +2912,8 @@ interface StatusDeps {
   showPill?: boolean;
   /** Whether the composer shows the "generate a picture" entry. */
   showGenerateDock?: boolean;
+  /** Whether the console is registered in the sidebar. */
+  showPanel?: boolean;
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: {
     aspectRatio: string;
