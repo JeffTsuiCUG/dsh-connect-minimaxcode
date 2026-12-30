@@ -68,6 +68,14 @@ export interface SigninStatus {
   lastClaimPoints?: number
   /** Whether the last claim was credited, or the day was already claimed. */
   lastClaimResult?: number
+  /**
+   * Whether the credit ledger showed the grant the last claim promised.
+   *
+   * Only a confirmed claim is a claim that can be reported as one: the
+   * upstream's own answer may say the points were granted when they were not
+   * (issue #18).
+   */
+  lastClaimConfirmed?: boolean
   /** Why the cycle or the claim could not be read. */
   error?: string
 }
@@ -126,6 +134,8 @@ export interface AccountStatus {
     lastClaimPoints?: number
     /** Whether the last claim was credited, or the day was already claimed. */
     lastClaimResult?: number
+    /** Whether the credit ledger showed the grant the last claim promised. */
+    lastClaimConfirmed?: boolean
     /** Why this account's check-in could not be read or claimed. */
     error?: string
   }

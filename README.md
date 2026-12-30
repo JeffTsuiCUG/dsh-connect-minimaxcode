@@ -130,7 +130,7 @@ dsh plugin --profile desktop add dsh-connect-minimaxcode
 > **想立刻用上积分余额与到期提示**，请锁版本安装 —— pnpm 11 默认 `minimumReleaseAge` 为 1440 分钟，新版本发布后 24 小时内不带版本号的安装会解析到**较早的版本**（当前会落到 0.2.x，而积分功能是 0.3.0 才有的）：
 >
 > ```bash
-> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.20.0
+> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.21.0
 > ```
 
 Web profile 把 `--profile desktop` 换成 `--profile web`。
@@ -139,7 +139,7 @@ Web profile 把 `--profile desktop` 换成 `--profile web`。
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.20.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.21.0.tgz
 ```
 > 桌面版的 profile 由 Electron 应用独占，若 `dsh` 命令不在 PATH 中，请使用 DSH 应用自带的载体 CLI（路径随安装位置而变，例如 `<DSH安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 
@@ -538,6 +538,19 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.21.0（2026-12-30）
+
+> 版本号是 **minor**：签到记录现在分得清「签到接口说签过了」和「额度明细确认入账了」—— 只有后者才算当天签到，0.19.0 及更早版本留下的「假成功」记录不再挡住当天的签到。`status` 文档新增两个**只读**字段（`signin.lastClaimConfirmed`、`accounts[].signin.lastClaimConfirmed`），既有字段的含义不变；配置键与路由没有变化。
+>
+> **刻意没做**：没有去改写旧状态文件里的历史记录（那里的字段一律按「未确认」读，旧记录原样留着）；没有把「未确认」说成错误（读不到账本时仍按原样报「读不到额度明细」）；没有改签到的触发时机、签名方式与后台时钟的节奏。
+
+#### 只有账本确认过的签到，才算当天签到
+
+- **根因**：0.20.0 让签到「没入账就不算成功」，但**旧版本**（0.19.0 及更早）已经把「签到接口说签过了」写成了当天的记录。后台时钟看到这条记录就以为今天签过了，当天不再签 —— 于是对升级上来的用户来说，后台签到等于没修好。
+- 现在签到记录里多一个「账本确认过」的标记：**只有带这个标记的记录才结束当天**；没有标记的旧记录一律按「未确认」处理，那一天还会再签一次。
+- 卡片上的「上次签到」同理：只有账本确认过的那一次才显示（旧记录不再显示成「已签到 + 积分」）。
+- **验证**：新增 `tests/accounts.spec.ts` 的「a day a claim only said it had taken」两例（未确认的旧记录当天会再签一次；确认过的不再签）、`tests/signin.spec.ts` 的 `claimRecordEndsDay` 三例，以及 `tests/card-behaviour.spec.ts` 的「names the last check-in only when the ledger confirmed it」一例；全套 51 个 spec / 599 例通过。
 
 ### 0.20.0（2026-12-30）
 

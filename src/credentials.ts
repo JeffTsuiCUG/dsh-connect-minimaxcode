@@ -158,6 +158,15 @@ export interface AccountClaimRecord {
   lastClaimPoints?: number
   /** Whether the last claim was credited, or the day was already claimed. */
   lastClaimResult?: number
+  /**
+   * Whether the credit ledger showed the grant this claim promised.
+   *
+   * A record written before the ledger check existed carries no value here,
+   * and a missing value means *not confirmed*: those records were written by
+   * a claim that answered as if it had been credited, which is the very
+   * answer that may lie (issue #18). Such a day is still a day to claim.
+   */
+  confirmed?: boolean
 }
 
 /** One account held beside the primary one, signed in with its own credential. */
@@ -608,6 +617,7 @@ function parseAccountClaims(value: unknown): Record<string, AccountClaimRecord> 
       ...(typeof record.lastClaimAtMs === 'number' ? { lastClaimAtMs: record.lastClaimAtMs } : {}),
       ...(typeof record.lastClaimPoints === 'number' ? { lastClaimPoints: record.lastClaimPoints } : {}),
       ...(typeof record.lastClaimResult === 'number' ? { lastClaimResult: record.lastClaimResult } : {}),
+      ...(typeof record.confirmed === 'boolean' ? { confirmed: record.confirmed } : {}),
     }
   }
   return Object.keys(claims).length === 0 ? undefined : claims

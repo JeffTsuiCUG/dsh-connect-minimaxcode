@@ -133,7 +133,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.20.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.21.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -586,6 +586,19 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.21.0 (2026-12-30)
+
+> The version is **minor**: a check-in record now tells "the check-in endpoint said it was taken" apart from "the credit ledger confirms the grant" — only the latter ends the day, so the false successes left behind by 0.19.0 and older no longer block that day's check-in. The `status` document gains two **read-only** fields (`signin.lastClaimConfirmed`, `accounts[].signin.lastClaimConfirmed`); the meaning of the existing fields is unchanged, and no configuration key or route changed.
+>
+> **Deliberately not done**: old records in an existing state file are not rewritten (their fields are read as "not confirmed" and the records are kept as they are); "not confirmed" is not turned into an error (when the ledger cannot be read the plugin still says it cannot read the ledger); the check-in's trigger, its signing and the background clock's cadence are unchanged.
+
+#### Only a check-in the ledger confirmed ends the day
+
+- **Root cause**: 0.20.0 made a check-in that was not credited count as a failure, but **older versions** (0.19.0 and before) had already written "the check-in endpoint said it was taken" down as that day's record. The background clock read that record as "today is taken" and did not claim again that day — so for anyone upgrading, the background check-in was still not fixed.
+- A check-in record now carries a "the ledger confirmed it" marker: **only a record with that marker ends the day**; an old record without it is read as "not confirmed", and the day is claimed again.
+- The card's "last check-in" line follows the same rule: only the one the ledger confirmed is shown (an old record is no longer drawn as "checked in + points").
+- **Verification**: new cases in `tests/accounts.spec.ts` ("a day a claim only said it had taken": an unconfirmed old record is claimed again that day, a confirmed one is not), three cases for `claimRecordEndsDay` in `tests/signin.spec.ts`, and one in `tests/card-behaviour.spec.ts` ("names the last check-in only when the ledger confirmed it"); all 51 spec files / 599 cases pass.
 
 ### 0.20.0 (2026-12-30)
 

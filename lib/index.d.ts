@@ -2054,6 +2054,15 @@ interface AccountClaimRecord {
   lastClaimPoints?: number;
   /** Whether the last claim was credited, or the day was already claimed. */
   lastClaimResult?: number;
+  /**
+   * Whether the credit ledger showed the grant this claim promised.
+   *
+   * A record written before the ledger check existed carries no value here,
+   * and a missing value means *not confirmed*: those records were written by
+   * a claim that answered as if it had been credited, which is the very
+   * answer that may lie (issue #18). Such a day is still a day to claim.
+   */
+  confirmed?: boolean;
 }
 /** One account held beside the primary one, signed in with its own credential. */
 interface StoredAccount {
@@ -2412,6 +2421,14 @@ interface SigninStatus {
   lastClaimPoints?: number;
   /** Whether the last claim was credited, or the day was already claimed. */
   lastClaimResult?: number;
+  /**
+   * Whether the credit ledger showed the grant the last claim promised.
+   *
+   * Only a confirmed claim is a claim that can be reported as one: the
+   * upstream's own answer may say the points were granted when they were not
+   * (issue #18).
+   */
+  lastClaimConfirmed?: boolean;
   /** Why the cycle or the claim could not be read. */
   error?: string;
 }
@@ -2468,6 +2485,8 @@ interface AccountStatus {
     lastClaimPoints?: number;
     /** Whether the last claim was credited, or the day was already claimed. */
     lastClaimResult?: number;
+    /** Whether the credit ledger showed the grant the last claim promised. */
+    lastClaimConfirmed?: boolean;
     /** Why this account's check-in could not be read or claimed. */
     error?: string;
   };

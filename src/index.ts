@@ -89,6 +89,7 @@ import {
   SIGNIN_CLAIM_RESULT,
   SIGNIN_DAY_STATUS,
   claimConfirmed,
+  claimRecordEndsDay,
   claimSignin,
   fetchSigninPanel,
   localDay,
@@ -1168,7 +1169,9 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     if (!pluginState.autoCheckin || panel === undefined) return
     const today = panel.days.find(day => day.isToday)
     if (today === undefined || today.status !== SIGNIN_DAY_STATUS.claimable) return
-    if (claimRecordFor(id)?.lastClaimDay === localDay()) return
+    // A record ends the day only when the ledger confirmed the grant; a day
+    // an older version merely claimed is still a day to claim (issue #18).
+    if (claimRecordEndsDay(claimRecordFor(id), localDay())) return
     await performClaim(id, state.credential)
   }
 
@@ -1258,7 +1261,14 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         ...pluginState,
         claims: {
           ...(pluginState.claims ?? {}),
-          [id]: { lastClaimDay: day, lastClaimAtMs: atMs, lastClaimPoints: claim.points, lastClaimResult: claim.result },
+          [id]: {
+            lastClaimDay: day,
+            lastClaimAtMs: atMs,
+            lastClaimPoints: claim.points,
+            lastClaimResult: claim.result,
+            // The ledger showed the grant, so this record may end the day.
+            confirmed: true,
+          },
         },
         ...(id === DEFAULT_ACCOUNT_ID
           ? { lastClaimDay: day, lastClaimAtMs: atMs, lastClaimPoints: claim.points }
@@ -1579,6 +1589,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       ...record?.lastClaimDay === undefined ? {} : { lastClaimDay: record.lastClaimDay },
       ...record?.lastClaimAtMs === undefined ? {} : { lastClaimAtMs: record.lastClaimAtMs },
       ...record?.lastClaimPoints === undefined ? {} : { lastClaimPoints: record.lastClaimPoints },
+      ...record?.confirmed === undefined ? {} : { lastClaimConfirmed: record.confirmed },
       ...entry?.claim === undefined
         ? {}
         : { lastClaimResult: entry.claim.result, lastClaimPoints: entry.claim.points },
@@ -1648,6 +1659,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       ...record?.lastClaimAtMs === undefined ? {} : { lastClaimAtMs: record.lastClaimAtMs },
       ...record?.lastClaimPoints === undefined ? {} : { lastClaimPoints: record.lastClaimPoints },
       ...record?.lastClaimResult === undefined ? {} : { lastClaimResult: record.lastClaimResult },
+      ...record?.confirmed === undefined ? {} : { lastClaimConfirmed: record.confirmed },
       ...entry?.error === undefined ? {} : { error: entry.error },
     }
   }

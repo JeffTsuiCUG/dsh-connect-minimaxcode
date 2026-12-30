@@ -341,6 +341,7 @@ interface StatusDocument {
     lastClaimAtMs?: number
     lastClaimPoints?: number
     lastClaimResult?: number
+    lastClaimConfirmed?: boolean
     error?: string
   }
   login?: {
@@ -370,6 +371,7 @@ interface StatusDocument {
       lastClaimAtMs?: number
       lastClaimPoints?: number
       lastClaimResult?: number
+      lastClaimConfirmed?: boolean
       error?: string
     }
     error?: string
@@ -2640,7 +2642,7 @@ interface GenerationFailure {
           signin.cyclePoints !== undefined
             ? h('div', { style: mutedStyle }, t('signinCycle', { points: signin.cyclePoints }))
             : null,
-          signin.lastClaimDay !== undefined
+          signin.lastClaimDay !== undefined && signin.lastClaimConfirmed === true
             ? h('div', { style: mutedStyle }, t('signinLast', { day: signin.lastClaimDay, points: signin.lastClaimPoints ?? 0 }))
             : null,
           h('div', { style: rowStyle },
@@ -2741,7 +2743,7 @@ interface GenerationFailure {
                 ? t('accountClaimedToday')
                 : signin.claimableToday === true
                   ? t('accountClaimable')
-                  : signin.lastClaimDay !== undefined
+                  : signin.lastClaimDay !== undefined && signin.lastClaimConfirmed === true
                     ? t('accountLastClaim', { day: signin.lastClaimDay, points: signin.lastClaimPoints ?? 0 })
                     : null
             return h('div', {

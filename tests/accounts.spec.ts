@@ -722,3 +722,57 @@ describe('what a claim says it did', () => {
     expect(state.claims?.[DEFAULT_ACCOUNT_ID]).toBeUndefined()
   })
 })
+
+describe('a day a claim only said it had taken', () => {
+  /** A state file that remembers a claim for today, as an older version wrote it. */
+  async function seedRememberedClaim(dir: string, record: Record<string, unknown>): Promise<void> {
+    await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      autoCheckin: true,
+      claims: { [DEFAULT_ACCOUNT_ID]: record },
+    }), 'utf8')
+  }
+
+  it('claims the day again when the remembered claim was never confirmed', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    // The record an older version wrote: the claim answered as if it had been
+    // credited and the day was written down — but no ledger confirmed it
+    // (issue #18), so the points may never have arrived.
+    await seedRememberedClaim(dir, {
+      lastClaimDay: localDay(),
+      lastClaimAtMs: Date.now(),
+      lastClaimPoints: 400,
+      lastClaimResult: 1,
+    })
+    const asked = stubFetch(url => url.includes('/signin/status')
+      ? { status: 200, json: signinPanel(SIGNIN_DAY_STATUS.claimable) }
+      : undefined)
+    const { status } = await mount(dir)
+
+    await status()
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(1)
+    // And the record it leaves behind is one the ledger confirmed.
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.confirmed).toBe(true)
+  })
+
+  it('does not claim again when the ledger confirmed the claim', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await seedRememberedClaim(dir, {
+      lastClaimDay: localDay(),
+      lastClaimAtMs: Date.now(),
+      lastClaimPoints: 400,
+      lastClaimResult: 1,
+      confirmed: true,
+    })
+    const asked = stubFetch(url => url.includes('/signin/status')
+      ? { status: 200, json: signinPanel(SIGNIN_DAY_STATUS.claimable) }
+      : undefined)
+    const { status } = await mount(dir)
+
+    await status()
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
+  })
+})

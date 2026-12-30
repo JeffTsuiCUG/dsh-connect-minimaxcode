@@ -262,6 +262,22 @@ export function claimConfirmed(claim: SigninClaim): boolean {
 }
 
 /**
+ * Whether the remembered claim ends the day, so that no second claim is made.
+ *
+ * A record ends the day only when the credit ledger confirmed the grant.
+ * The records the older versions wrote were written by a claim that answered
+ * as if it had been credited, and that answer may lie (issue #18): a day such
+ * a record names is still a day to claim. A record with no confirmation is
+ * therefore *not* a confirmation — the two are different things.
+ */
+export function claimRecordEndsDay(
+  record: { lastClaimDay?: string; confirmed?: boolean } | undefined,
+  day: string,
+): boolean {
+  return record?.lastClaimDay === day && record.confirmed === true
+}
+
+/**
  * The hosts a signed request is tried against, in order.
  *
  * The desktop host comes first because it is the one that credits a claim;

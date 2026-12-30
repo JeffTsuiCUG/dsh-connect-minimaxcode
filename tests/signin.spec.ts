@@ -12,6 +12,7 @@ import {
   SIGNIN_CLAIM_RESULT,
   SIGNIN_DAY_STATUS,
   claimConfirmed,
+  claimRecordEndsDay,
   claimSignin,
   fetchSigninPanel,
   localDay,
@@ -208,5 +209,23 @@ describe('claimConfirmed', () => {
 
   it('confirms an already-claimed day without a cycle', () => {
     expect(claimConfirmed(claimWith(SIGNIN_CLAIM_RESULT.alreadyClaimed))).toBe(true)
+  })
+})
+
+describe('claimRecordEndsDay', () => {
+  it('ends the day for a claim the ledger confirmed', () => {
+    expect(claimRecordEndsDay({ lastClaimDay: '2026-10-21', confirmed: true }, '2026-10-21')).toBe(true)
+  })
+
+  it('does not end the day for a record that was never confirmed', () => {
+    // The record an older version wrote: the claim said it was credited and
+    // the day was remembered, but nothing confirmed it (issue #18).
+    expect(claimRecordEndsDay({ lastClaimDay: '2026-10-21' }, '2026-10-21')).toBe(false)
+    expect(claimRecordEndsDay({ lastClaimDay: '2026-10-21', confirmed: false }, '2026-10-21')).toBe(false)
+  })
+
+  it('does not end another day', () => {
+    expect(claimRecordEndsDay({ lastClaimDay: '2026-10-20', confirmed: true }, '2026-10-21')).toBe(false)
+    expect(claimRecordEndsDay(undefined, '2026-10-21')).toBe(false)
   })
 })

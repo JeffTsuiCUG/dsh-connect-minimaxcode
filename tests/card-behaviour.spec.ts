@@ -330,6 +330,34 @@ describe('what the card draws', () => {
     expect(calls[0]!.body).toContain('"showGenerateDock":true')
   })
 
+  it('names the last check-in only when the ledger confirmed it', async () => {
+    const signin = (confirmed?: boolean) => ({
+      ...STATUS,
+      signin: {
+        state: 'ok',
+        autoCheckin: true,
+        today: { dayNo: 3, points: 400, status: 2, claimable: true, claimed: false },
+        lastClaimDay: '2026-10-21',
+        lastClaimPoints: 400,
+        ...(confirmed === undefined ? {} : { lastClaimConfirmed: confirmed }),
+      },
+    })
+
+    const confirmed = loadClient({ status: signin(true) })
+    const confirmedHarness = reactHarness()
+    confirmed.registrations[0]!.factory(() => confirmedHarness.react).apply(host(confirmed))
+    const confirmedText = textOf(await settled(confirmedHarness, pageOf(confirmed).component, { t: (key: string) => key }))
+    expect(confirmedText).toContain('signinLast')
+
+    // A record an older version wrote was never confirmed, so the card may
+    // not say the day was taken: the points may never have arrived (issue #18).
+    const unconfirmed = loadClient({ status: signin(undefined) })
+    const unconfirmedHarness = reactHarness()
+    unconfirmed.registrations[0]!.factory(() => unconfirmedHarness.react).apply(host(unconfirmed))
+    const unconfirmedText = textOf(await settled(unconfirmedHarness, pageOf(unconfirmed).component, { t: (key: string) => key }))
+    expect(unconfirmedText).not.toContain('signinLast')
+  })
+
   it('shows the remedy, the charged warning and the upstream words when a call fails', async () => {
     const loaded = loadClient({
       status: STATUS,
