@@ -49,6 +49,12 @@ const STATUS = {
 }
 
 /**
+ * An explicit MiniMax projection for Pill tests on hosts without
+ * `modelDirectories`. The gate treats unknown or absent providers as hidden.
+ */
+const MINIMAX_SELECTED = { useProjection: () => ({ next: { provider: 'minimaxcode' } }) }
+
+/**
  * A React stand-in that keeps state between renders.
  *
  * The pill reads its data in an effect, so a single call would always render
@@ -84,6 +90,10 @@ function reactHarness() {
     useEffect: (effect: () => unknown) => {
       void effect()
     },
+    // The pill gate follows the host's model directory through this hook.
+    // This harness renders synchronously: reading the snapshot is enough
+    // here; tests that need store notifications use their own harness.
+    useSyncExternalStore: (_subscribe: unknown, getSnapshot: () => unknown) => getSnapshot(),
   }
   return {
     react,
@@ -286,7 +296,7 @@ describe('client bundle', () => {
       effect: (effect: () => unknown) => effect(),
     })
     const slot = loaded.slots.find(entry => entry.options.id === 'minimax-credits')!
-    const tree = JSON.stringify(renderDeep(harness, slot.component, { ...slot.options.inject!() }))
+    const tree = JSON.stringify(renderDeep(harness, slot.component, { ...slot.options.inject!(), ...MINIMAX_SELECTED }))
     // The host's translator wins; the Chinese fallback stays out of it.
     expect(tree).toContain('T:unavailable')
     expect(tree).not.toContain('积分不可用')
@@ -489,7 +499,7 @@ describe('client bundle', () => {
       locale: { register: () => {}, bind: () => (key: string) => key },
       effect: (effect: () => unknown) => effect(),
     })
-    const props = { t: (key: string, params?: Record<string, unknown>) => `${key}:${JSON.stringify(params ?? {})}` }
+    const props = { t: (key: string, params?: Record<string, unknown>) => `${key}:${JSON.stringify(params ?? {})}`, ...MINIMAX_SELECTED }
 
     // The first render has no data yet: the pill says so rather than lying.
     const first = JSON.stringify(renderDeep(harness, component!, props))
@@ -523,7 +533,7 @@ describe('client bundle', () => {
       locale: { register: () => {}, bind: () => (key: string) => key },
       effect: (effect: () => unknown) => effect(),
     })
-    const props = { t: (key: string, params?: Record<string, unknown>) => `${key}:${JSON.stringify(params ?? {})}` }
+    const props = { t: (key: string, params?: Record<string, unknown>) => `${key}:${JSON.stringify(params ?? {})}`, ...MINIMAX_SELECTED }
     // The first render starts the fetch; the second one sees the answer.
     renderDeep(harness, component!, props)
     await new Promise(resolve => setTimeout(resolve, 10))
@@ -620,12 +630,13 @@ describe('client bundle', () => {
     const loaded = loadClient(status)
     const harness = reactHarness()
     const component = registeredComponent(loaded, harness)
-    renderDeep(harness, component, {})
+    const props = { ...MINIMAX_SELECTED }
+    renderDeep(harness, component, props)
     await new Promise(resolve => setTimeout(resolve, 10))
-    const closed = renderDeep(harness, component, {}) as { children?: unknown[] }
+    const closed = renderDeep(harness, component, props) as { children?: unknown[] }
     const button = (closed.children?.[0] ?? {}) as { props?: { onMouseEnter?: () => void } }
     button.props?.onMouseEnter?.()
-    return JSON.stringify(renderDeep(harness, component, {}))
+    return JSON.stringify(renderDeep(harness, component, props))
   }
 
   it('says in the pill detail which window an M4 request draws on', async () => {
@@ -669,12 +680,12 @@ describe('client bundle', () => {
     const component = registeredComponent(loaded, harness)
     const props = { t: (key: string, params?: Record<string, unknown>) => `${key}:${JSON.stringify(params ?? {})}` }
 
-    // `next` is what the picker wrote for the next request; `lastUsed` is
-    // what the previous request used. Either naming MiniMax counts.
+    // On an older host without model directories, `next` is what the picker
+    // wrote for the next request and `lastUsed` is what the previous request
+    // used. Either explicitly naming MiniMax counts; unknown is not enough.
     for (const projection of [
       { next: { provider: 'minimaxcode' }, lastUsed: { provider: 'workbuddy' } },
       { lastUsed: { provider: 'minimaxcode' } },
-      {},
     ]) {
       const withProjection = { ...props, useProjection: () => projection }
       const first = renderDeep(harness, component, withProjection)
@@ -686,13 +697,16 @@ describe('client bundle', () => {
     expect(loaded.fetchCount).toBeGreaterThan(0)
   })
 
-  it('keeps the readout when the host offers no projection at all', () => {
+  it('hides the readout when an older host cannot name the provider', () => {
     const loaded = loadClient()
     const harness = reactHarness()
     const component = registeredComponent(loaded, harness)
-    // An older host, or a slot the host forgot to hand the hook to: the
-    // balance is still true, so it is still shown.
-    expect(harness.render(component, {})).not.toBeNull()
+    // No model-directory service and no raw projection: the host may be an
+    // older one, or the picker has not written a selection yet. Either way
+    // this is unknown, and unknown must not light up MiniMax's balance.
+    expect(harness.render(component, {})).toBeNull()
+    expect(harness.render(component, { useProjection: () => ({}) })).toBeNull()
+    expect(harness.render(component, { useProjection: () => ({ next: { provider: 'workbuddy' } }) })).toBeNull()
   })
 
   it('shows the account usage profile the upstream summarized', async () => {
