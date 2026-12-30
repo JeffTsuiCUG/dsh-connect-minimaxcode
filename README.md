@@ -629,6 +629,9 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 - **Windows 上文件被占用时不再崩**：原子写撞上被别的程序锁住的目标文件会失败，现在按可恢复的方式处理（#19）。
 - **续期排队，迟到的 401 不再误伤新凭据**：两个实例同时续期会互相覆盖；用旧令牌发出的请求**晚一步**返回 401 时，会把已经续期好的凭据吊销掉 —— 这正是「额度一直不更新、模型调用全部失败」的根因。现在续期串行执行，旧令牌的迟到失败不再吊销新凭据（#21）。**0.19.0 里没有这两处**（它发布于 [#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)、[#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21) 合并之前），装上 0.20.0 即恢复。
 
+<details>
+<summary>更早的更新记录（0.19.0 - 0.10.0）</summary>
+
 ### 0.19.0（2026-12-28）
 
 > 版本号是 **minor**：新增三处界面能力 —— 周额度显示**剩余百分比**、「生成图片」入口可以关掉、参考社区插件重做的视觉。`status` 文档新增 `showGenerateDock` 字段，`action` 路由新增 `dockVisible` 动作；其余字段与配置键保持不变。
@@ -932,6 +935,11 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 - **没有把 `options.reasoningSummary` 发到线上**：pi-ai 用每次请求的 `thinkingDisplay` 携带它，而插件的 provider profile 够不到那个选项。**读了、在 `status.models` 里报出来了，但既不发也不显示在界面上** —— 猜一个值发出去不如不发。
 - **没有改动 M3 的推理开关**：它仍是 `switchable`，行为与 0.9.0 相同。
 
+</details>
+
+<details>
+<summary>最初的更新记录（0.9.0 - 0.2.3）</summary>
+
 ### 0.9.0（2026-12-03）
 
 > 版本号是 **minor**：上游在本月更新了两次，插件因此**新增**了模型与推理档位等用户可见的能力，并**改变**了模型列表的排序与插件页上的一块内容。**无接口变化** —— `status` 的 `models` 与 `plan` 只**新增**字段，既有键的含义不变；新增的 `status.activity` 是一个独立的新键。
@@ -1231,6 +1239,8 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 历史版本见 [GitHub Releases](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/releases) 与 [npm 版本列表](https://www.npmjs.com/package/dsh-connect-minimaxcode?activeTab=versions)。
 
+</details>
+
 ## 市场收录与展示
 
 插件已包含可安装的 `dsh.bundle` manifest，并发布到 npm —— **安装方式以 npm 为准**：
@@ -1288,6 +1298,7 @@ pnpm build && git add lib
 |---|---|---|---|
 | **dsh-connect-trae** | Trae（国内版 + 国际版） | ✅ 国内版 | ✅ Work / 通用积分概览 |
 | **dsh-qoder-connect** | Qoder（国内版 + 国际版，PAT） | ✅ 每日 100 Credits | ✅ 侧栏额度小卡 + 明细 |
+| **dsh-llm-codebuddy** | CodeBuddy（腾讯，浏览器登录） | — | ✅ 侧栏额度条 |
 
 > 各插件的签到规则、额度口径与限制以各自文档为准。下表为同一台机器上的实测读数，仅代表当时状态，非承诺。
 
@@ -1305,6 +1316,14 @@ dsh plugin --profile desktop add dsh-connect-trae
 
 ```bash
 dsh plugin --profile desktop add dsh-qoder-connect
+```
+
+### [dsh-llm-codebuddy](https://github.com/shatyuka/dsh-llm-codebuddy)
+
+把腾讯 CodeBuddy 接入 DSH：浏览器里登录一次即可（无需 API Key），国内站与国际站**分别记账**（账号不互通，登录时选站点，之后的请求都走签发它的那台主机）。模型列表取自 CodeBuddy 自己，服务器上加模型、下模型都会自动跟上；另带侧栏额度条与自带的网页搜索 / 网页读取 provider。
+
+```bash
+dsh plugin --profile web add @shatyuka/dsh-llm-codebuddy
 ```
 
 ## 反馈与参与
@@ -1330,20 +1349,29 @@ dsh plugin --profile desktop add dsh-qoder-connect
 
 ## 贡献者
 
-- **[eghrhegpe](https://github.com/eghrhegpe)** —— 提出了插件页图标与中英文文案的建议（[#1](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/1)）。这条建议促成了 0.5.2：插件页有了自己的 SVG 图标，标题与简介有了中英两版，界面文案也开始跟随宿主语言。
-- **[qzz19970504](https://github.com/qzz19970504)** —— 定位并修复了「发图必然失败」的接线缺口（[#3](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/3)）：模型目录声明了 `image` 模态，但适配器没有把宿主的持久化附件服务接上，导致带图请求被 pi-ai 在发出前拒掉。该修复成为 0.5.3。
-- **[lulunick](https://github.com/lulunick)** —— 找到了「生成图片**必然**失败」的真正原因：插件把 `session.prompt` 从会话对象上摘下来后以独立函数调用，`this` 因此指向了包装对象而不是会话，宿主自己的 `Session.prompt` 正是通过 `this.remote` 走到网关的，于是抛 `undefined is not an object`。方法被绑回会话后图片才真正发得出去；顺带补上了宿主要求的 `beginSubmission()` 本地回执（此前插件自己编 `requestId`，模型收到了图片但对话里不显示），以及被拒绝时（返回 `{ ok: false }` 而非抛异常）的如实提示。他同时把测试里的 mock 改成像宿主一样读 `this.remote`，让这三点钉得住（[#7](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/7)）。该修复成为 0.6.8。
-- **[azsora](https://github.com/azsora)** —— 一个人带来了三处改动（[#4](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/4)、[#5](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/5)、[#6](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/6)）：先从桌面 App 的实际调用里找出套餐的**限额窗口接口**，把 5 小时与每周两个窗口接进积分胶囊与插件页卡片，窗口时长从响应自身的起止字段推导而非写死（0.5.5）；随后发现官方额度接口改名并把语义反转（「已用百分比」→「剩余百分比」），补上「200 但形状读不懂时也要回落旧路径」的缺口，再把积分胶囊与插件页卡片重排为圆角分栏、让「为什么没有窗口」逐项有说法（0.6.7）；最后把套餐档位移进 Plan 框当标题行，字号与余额框的大数字一致，并让网格不再留洞（0.6.8）。
-- **[raj601822-debug](https://github.com/raj601822-debug)** —— 一个人带来两处改动（[#8](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/8)、[#9](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/9)）：先让 H3 的生图模型真正出现在宿主的模型选择器里 —— 用一个只走生图分支的 `LlmAdapter` 把 `MiniMax-H3-Image` 与 `MiniMax-H3-Image-Highspeed` 桥接成可选模型，让「聊到一半切模型出图」成为可能；提示词只取 `source.kind === 'user'` 的消息并剥掉宿主注入块，同时对 `purpose: 'session-title' | 'compaction'` 的调用直接返回而不去打上游，避免改名与压缩白扣生成次数。声明 1,000,000 的上下文窗口看起来离谱，其实是被 `compaction-basic` 逼的：它的触发阈值是 `min(W × 0.8, W − O − 65536)`，小窗口会算出负数、让宿主一开局就要压缩。此外加了输入框里的画幅与清晰度胶囊（`--ar 16:9`、`--1k|--2k|--4k`、`--n 2` 这类内联指令也认），设置存在 `~/.dsh/.minimaxcode-state.json`。该功能成为 0.8.0。随后修掉插件页整页卸载的崩溃，并带来左侧栏控制台：他把带 state 的子块从「函数调用」改成「组件」、把 hook 全部提到渲染分支之前，页面在数据到达后不再被卸载（签到卡片因此回来）；同时加了侧栏轨道图标与控制台面板，面板复用同一份状态与动作通道。该修复与功能成为 0.12.0。
-- **[zhaov2012](https://github.com/zhaov2012)** —— 报告了「更新之后签到功能没有了」（[#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)）：0.11.0 之后插件页在数据到达的那次渲染里整页被 React 卸载，签到卡片随之消失，看起来像功能被删掉了。这条报告把一个「以为功能没了」的问题还原成 hook 顺序的崩溃，修复成为 0.12.0。
-- **[suizhuchen](https://github.com/suizhuchen)** —— 让插件自己的状态文件在被 Windows 锁住时也能写下去（[#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)）：状态落盘用「写临时文件 → rename」，而临时文件名是固定的 —— 两个写者共用同一个文件时，一个把临时文件 rename 走，另一个的 rename 就以 `ENOENT` 失败；目标文件正被别的程序占用时也会失败。这类失败此前会让一次写盘变成一次崩溃，现在按可恢复的方式处理。该修复成为 0.20.0。
-- **[SpaceRelay](https://github.com/SpaceRelay)** —— 带来四处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)）—— 旧令牌迟到的 401 曾把刚续期好的凭据吊销掉，这正是「额度不更新、模型调用全失败」的根因；让积分胶囊跟着**实际生效的** provider 显示（[#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)）；让侧栏控制台**可以彻底关掉**（[#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)）—— 此前插件页上的开关只管面板内容，侧栏轨道里的图标仍然关不掉，现在图标与面板一起收起，不留空位；并在 #19 下留言，独立验证过被锁文件的重试路径。#21 与 #25 成为 0.20.0，#28 成为 0.22.0。
+下面每一条都指向具体的 issue 或 PR：**谁**提的、提的是什么、在哪一版**尝试**修的，都写在条目里。修好的标了版本号；还没修好的标着「**仍在进行**」——对应的 issue 也还开着，欢迎继续提意见，或者直接提 PR 帮我们改。
+
+- **[eghrhegpe](https://github.com/eghrhegpe)** —— 插件页图标与中英文文案（[#1](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/1)，0.5.2 起）；以及「插件忘了给 MiniMax 全系模型设置识图功能」（[#2](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/2)）：现在模型目录里声明 `image` 输入模态的模型（M4 / M3 / M3.1-Flash）都能直接发图。
+- **[qzz19970504](https://github.com/qzz19970504)** —— 定位并修复了「发图必然失败」的接线缺口（[#3](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/3)）：模型目录声明了 `image` 模态，但适配器没有接上宿主的持久化附件服务，带图请求被 pi-ai 在发出前拒掉。0.5.3。
+- **[lulunick](https://github.com/lulunick)** —— 找到了「生成图片**必然**失败」的真正原因：插件把 `session.prompt` 摘下来当独立函数调用，`this` 指向了包装对象而不是会话，宿主的 `Session.prompt` 正是通过 `this.remote` 走到网关的，于是抛 `undefined is not an object`；方法绑回会话后才真正发得出去，顺带补上宿主要求的 `beginSubmission()` 本地回执（[#7](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/7)）。0.6.8。
+- **[azsora](https://github.com/azsora)** —— 三处改动：把套餐的 5 小时与每周限额窗口接进积分胶囊与插件页卡片，窗口时长从响应自身的起止字段推导而非写死（[#4](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/4)，0.5.5）；官方额度接口改名并把语义反转（「已用百分比」→「剩余百分比」），补上回落旧路径的缺口（[#5](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/5)，0.6.7）；套餐档位移进 Plan 框当标题行，网格不再留洞（[#6](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/6)）。0.6.8。
+- **[brokenstring777](https://github.com/brokenstring777)** —— 两处改动：让 H3 的生图模型真正出现在宿主的模型选择器里，并给输入框加了画幅与清晰度胶囊（[#8](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/8)，0.8.0）；修掉插件页整页卸载的崩溃，并带来左侧栏控制台（[#9](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/9)，0.12.0）。
+- **[zhaov2012](https://github.com/zhaov2012)** —— 报告「更新之后签到功能没有了」（[#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)）：0.11.0 之后插件页在数据到达的那次渲染里整页被 React 卸载，签到卡片随之消失 —— 看着像功能被删了，其实是 hook 顺序的崩溃。0.12.0。
+- **[coldwinter2](https://github.com/coldwinter2)** —— 报出 `cannot get property "layout" without inject`（[#11](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/11)）：界面那半边没挂上，积分胶囊、生图入口与签到卡片一起消失，宿主那半边却一直是好的。可选服务改用服务读取器读之后修好。0.12.1。
+- **[xiangyu0](https://github.com/xiangyu0)** —— 提出多账号、账号池轮换与逐账号签到的需求（[#13](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/13)）：成了可选的账号池 —— 手动切换、逐账号签到，切换跟着所有入口。0.16.0。
+- **[gabrielzumbi789-wq](https://github.com/gabrielzumbi789-wq)** —— 追问「复用桌面端登录态」的账号与条款风险措辞（[#16](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/16)）：README 的「重要声明」与插件页的风险提示按这条口径写清了。
+- **[lqyiwwx](https://github.com/lqyiwwx)** —— 报「minimax 签到功能失效」（[#17](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/17)）。0.18.0 起签到按应答的形状说话：失败、今天已签过、上游周期不认这次签到，各说各的，不再一律报成功。**仍在进行**：issue 还开着。
+- **[ThomasOscar](https://github.com/ThomasOscar)** —— 指出未签名的 claim 不发积分、以及缺少后台定时触发（[#18](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/18)）。0.19.0 把「接口说签过了」与「额度明细确认入账了」分开记，旧记录不再挡住当天的签到；0.20.0 按桌面 App 的规则签名、以额度明细为准，并给签到挂上插件自己的后台时钟。**仍在进行**：issue 还开着。
+- **[suizhuchen](https://github.com/suizhuchen)** —— 让状态文件在被 Windows 锁住时也能写下去（[#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)）：固定名的临时文件 + rename 的写法遇到并发写者或被占用的目标会失败，如今按可恢复的方式处理。0.20.0。
+- **[henrya2](https://github.com/henrya2)** —— 报「无法使用 MiniMax M Plan 的 web_search」（[#22](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/22)）：0.22.0 接入 MiniMax 自带的网页搜索与网页读取，宿主里可以直接选这两个 provider。
+- **[SpaceRelay](https://github.com/SpaceRelay)** —— 五处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#20](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/20) / [#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)，0.20.0 —— 这正是「额度不更新、模型调用全失败」的根因）；让积分胶囊跟着**实际生效的** provider 显示（[#23](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/23) / [#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)，0.20.0）；侧栏控制台**可以彻底关掉**，图标与面板一起收起、不留空位（[#26](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/26) / [#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)，0.22.0）；输入框的生成入口支持图片与视频两种模式（[#27](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/27)，0.22.0）；显示偏好本地缓存、输入框入口按会话实际生效的渠道判定（[#29](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/29)，0.23.0 吸收了其中两点）。
 - 插件作者：**[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## 致谢
 
 - **[dingminhua/dsh-connect-workbuddy](https://github.com/dingminhua/dsh-connect-workbuddy)** — 同方向的另一实现，本插件的**插件结构与 provider 注册组织方式**参考了它。
 - [dingminhua/dsh-connect-trae](https://github.com/dingminhua/dsh-connect-trae) — 同作者的 DSH 插件，可作为 DSH 插件结构的参照。
+- **[shatyuka/dsh-llm-codebuddy](https://github.com/shatyuka/dsh-llm-codebuddy)** — 同方向的另一实现（腾讯 CodeBuddy 接入 DSH）。本插件的**签到与请求签名是照着 MiniMax 桌面 App 的实际调用逆向出来的**，与它无关；但它在**模型排序与隐藏**、**额度条与危险阈值**、**按站点分别记录凭据**、**插件自带网页搜索 / 读取 provider** 上的做法，是本插件接下来可以借鉴的方向。
 
 > 上方「同类插件」中的项目均为独立开发者的作品，与本项目无隶属或背书关系，各自遵循其自身的许可与免责声明。
 

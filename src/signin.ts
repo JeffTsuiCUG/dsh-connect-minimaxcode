@@ -264,17 +264,39 @@ export function claimConfirmed(claim: SigninClaim): boolean {
 /**
  * Whether the remembered claim ends the day, so that no second claim is made.
  *
- * A record ends the day only when the credit ledger confirmed the grant.
- * The records the older versions wrote were written by a claim that answered
- * as if it had been credited, and that answer may lie (issue #18): a day such
- * a record names is still a day to claim. A record with no confirmation is
- * therefore *not* a confirmation — the two are different things.
+ * Two things are remembered about a day, and either of them ends it:
+ * `claimed` says the upstream's own cycle took the day, and `confirmed` says
+ * the credit ledger showed the points land. The cycle is the authority on
+ * whether the day is taken — it is what the person's own card shows — so a
+ * claim the cycle confirms ends the day even when the ledger has not caught
+ * up yet.
+ *
+ * The records the older versions wrote carry neither flag. They were written
+ * by a claim that answered as if it had been credited, and that answer may
+ * lie (issue #18): a day such a record names is still a day to claim.
  */
 export function claimRecordEndsDay(
-  record: { lastClaimDay?: string; confirmed?: boolean } | undefined,
+  record: { lastClaimDay?: string; confirmed?: boolean; claimed?: boolean } | undefined,
   day: string,
 ): boolean {
-  return record?.lastClaimDay === day && record.confirmed === true
+  if (record?.lastClaimDay !== day) return false
+  return record.claimed === true || record.confirmed === true
+}
+
+/**
+ * Whether a claim was recorded but its grant has not been seen in the ledger.
+ *
+ * The upstream may post the points a while after the claim it answered, so a
+ * claim the cycle confirms may still be waiting for the ledger to show it.
+ * Such a day is done — no second claim is made — but it is not confirmed, and
+ * the ledger is asked again later.
+ */
+export function claimRecordAwaitsLedger(
+  record: { lastClaimDay?: string; confirmed?: boolean; claimed?: boolean } | undefined,
+  day: string,
+): boolean {
+  if (record?.lastClaimDay !== day) return false
+  return record.claimed === true && record.confirmed !== true
 }
 
 /**

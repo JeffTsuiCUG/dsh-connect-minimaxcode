@@ -677,6 +677,7 @@ interface GenerationFailure {
     actionUnreadable: '插件的应答无法解析',
     actionNetwork: '请求没有到达插件接口',
     requestFail: '操作失败：{error}',
+    displaySaveFailed: '这个选择没有生效：{error}',
   }
   const en: Record<string, string> = {
     title: 'MiniMax Code',
@@ -885,6 +886,7 @@ interface GenerationFailure {
     actionUnreadable: 'The plugin answered something unreadable',
     actionNetwork: 'The request never reached the plugin route',
     requestFail: 'Action failed: {error}',
+    displaySaveFailed: 'The change did not take: {error}',
   }
 
   const loader = (globalThis as { __ModuleLoader__?: ModuleLoader }).__ModuleLoader__
@@ -960,6 +962,9 @@ interface GenerationFailure {
           if (!response.ok) return
           const document = await response.json() as StatusDocument
           snapshot = document
+          // The display choices come from the host too, but a local choice
+          // that is newer than the read keeps its place.
+          adoptDisplayValues(document)
           for (const listener of listeners) listener(snapshot)
         } catch {
           // Keep the last value: a failed poll is not worth a blank pill.
@@ -990,6 +995,326 @@ interface GenerationFailure {
         const [status, setStatus] = React.useState<StatusDocument | undefined>(undefined)
         React.useEffect(() => subscribe(setStatus), [])
         return [status, () => { void load() }]
+      }
+
+      /**
+       * The display choices, and the one place they live.
+       *
+       * Four values decide what the plugin draws: the balance pill, the
+       * composer entry, the sidebar console, and the kind of generation that
+       * entry starts with. The host keeps them in its own state, but the
+       * browser knows a choice before the host has answered it, and a
+       * refresh that shows the defaults first is a refresh that contradicts
+       * the setting. So the choices are cached in this browser, applied at
+       * once, and the host's answer only wins when it is not older than a
+       * local choice.
+       */
+      type DisplayKey = 'showPill' | 'showGenerateDock' | 'showPanel' | 'dockMode'
+      type DisplayValue = boolean | 'image' | 'video'
+
+      interface DisplayValues {
+        showPill?: boolean
+        showGenerateDock?: boolean
+        showPanel?: boolean
+        dockMode?: 'image' | 'video'
+      }
+
+      /** Why the last choice did not take, when it did not. */
+      interface DisplayNote {
+        /** The locale key of the hint. */
+        key: string
+        /** The answer that refused the choice, so the reason is the host's own. */
+        answer: Record<string, unknown>
+      }
+
+      /** The choices as they are drawn now. */
+      interface DisplaySnapshot {
+        values: DisplayValues
+        note: DisplayNote | undefined
+      }
+
+      /** What a surface gets: the choices, the hint, and the way to change them. */
+      interface DisplayPreferences {
+        values: DisplayValues
+        note: DisplayNote | undefined
+        save: (key: DisplayKey, value: boolean | 'image' | 'video') => void
+      }
+
+      /** Where the cached choices live. */
+      const DISPLAY_CACHE_KEY = `${NAMESPACE}.display`
+
+      /** The action each choice is saved through. */
+      const DISPLAY_ACTIONS: Record<DisplayKey, string> = {
+        showPill: 'pillVisible',
+        showGenerateDock: 'dockVisible',
+        showPanel: 'panelVisible',
+        dockMode: 'dockMode',
+      }
+
+      /** The storage this browser offers, when it offers one at all. */
+      function displayStorage(): Storage | undefined {
+        try {
+          // Reading the property itself can throw: a browser that refuses
+          // storage (a blocked frame, private mode) throws on the access
+          // rather than handing back nothing.
+          const scope = globalThis as { localStorage?: Storage }
+          const storage = scope.localStorage
+          return storage === undefined || storage === null ? undefined : storage
+        } catch {
+          return undefined
+        }
+      }
+
+      /**
+       * The cached choices, when there are any that can be trusted.
+       *
+       * A cache is a convenience, not a fact: a storage that is missing,
+       * disabled or full, a value that is not JSON, and a value of the wrong
+       * type all mean the same thing — there is no cache. Nothing here
+       * throws into the page.
+       */
+      function readDisplayCache(): DisplayValues {
+        const storage = displayStorage()
+        if (storage === undefined) return {}
+        try {
+          const raw = storage.getItem(DISPLAY_CACHE_KEY)
+          if (typeof raw !== 'string' || raw.length === 0) return {}
+          const parsed = JSON.parse(raw) as unknown
+          if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return {}
+          const record = parsed as Record<string, unknown>
+          const values: DisplayValues = {}
+          if (typeof record.showPill === 'boolean') values.showPill = record.showPill
+          if (typeof record.showGenerateDock === 'boolean') values.showGenerateDock = record.showGenerateDock
+          if (typeof record.showPanel === 'boolean') values.showPanel = record.showPanel
+          if (record.dockMode === 'image' || record.dockMode === 'video') values.dockMode = record.dockMode
+          return values
+        } catch {
+          return {}
+        }
+      }
+
+      /** Write the choices back, when the browser lets us. */
+      function writeDisplayCache(values: DisplayValues): void {
+        const storage = displayStorage()
+        if (storage === undefined) return
+        try {
+          const record: Record<string, unknown> = {}
+          if (typeof values.showPill === 'boolean') record.showPill = values.showPill
+          if (typeof values.showGenerateDock === 'boolean') record.showGenerateDock = values.showGenerateDock
+          if (typeof values.showPanel === 'boolean') record.showPanel = values.showPanel
+          if (values.dockMode === 'image' || values.dockMode === 'video') record.dockMode = values.dockMode
+          storage.setItem(DISPLAY_CACHE_KEY, JSON.stringify(record))
+        } catch {
+          // A storage that refuses the write (private mode, a full quota)
+          // costs the cache, not the setting.
+        }
+      }
+
+      /** The choices as they are drawn now, seeded from the cache. */
+      const displayValues: DisplayValues = readDisplayCache()
+      /** The choices the host last confirmed; a refusal puts these back. */
+      const displayConfirmed: DisplayValues = { ...displayValues }
+      /**
+       * The choices this browser has made.
+       *
+       * A choice made here is newer than anything the host has said: the
+       * host only learns of it through the request that carries it, and a
+       * read that is already on its way describes a state the person has
+       * moved on from. So once a choice has been made here, the host's word
+       * about that choice no longer replaces it.
+       */
+      const displayTouched = new Set<DisplayKey>()
+      /** The choices still waiting to be sent. */
+      const displayPending = new Map<DisplayKey, DisplayValue>()
+      /** The choices whose request is on its way. */
+      const displayInFlight = new Set<DisplayKey>()
+      /** Why the last choice did not take, when it did not. */
+      let displayNote: DisplayNote | undefined
+      /** The surfaces that draw the choices. */
+      const displayListeners = new Set<(snapshot: DisplaySnapshot) => void>()
+      /** The surfaces that only need to know that something changed. */
+      const displayWatchers = new Set<() => void>()
+
+      /** The snapshot as it is now, and the one a surface reads. */
+      let displaySnapshotCache: DisplaySnapshot | undefined
+
+      function displaySnapshot(): DisplaySnapshot {
+        // The same object until something changes: a snapshot that changed
+        // identity on every read would ask React to draw again for ever.
+        if (displaySnapshotCache === undefined) {
+          displaySnapshotCache = { values: { ...displayValues }, note: displayNote }
+        }
+        return displaySnapshotCache
+      }
+
+      function notifyDisplay(): void {
+        displaySnapshotCache = undefined
+        const snapshot = displaySnapshot()
+        for (const listener of [...displayListeners]) listener(snapshot)
+        for (const watcher of [...displayWatchers]) watcher()
+      }
+
+      function subscribeDisplay(listener: (snapshot: DisplaySnapshot) => void): () => void {
+        displayListeners.add(listener)
+        return () => { displayListeners.delete(listener) }
+      }
+
+      /** Watch the choices without drawing them. */
+      function subscribeDisplayWatcher(watcher: () => void): () => void {
+        displayWatchers.add(watcher)
+        return () => { displayWatchers.delete(watcher) }
+      }
+
+      /**
+       * Take the host's choices, unless a local choice is newer.
+       *
+       * The host is the source of truth for a choice nobody has made here:
+       * a fresh browser takes the host's word as it stands. A choice made
+       * in this browser is newer than the host's word, whether that word
+       * arrived before the choice or after it — a late read must not put
+       * back a setting the person has just moved.
+       */
+      function adoptDisplayValues(status: StatusDocument): void {
+        let changed = false
+        if (status.showPill !== undefined && !displayTouched.has('showPill') && displayValues.showPill !== status.showPill) {
+          displayValues.showPill = status.showPill
+          displayConfirmed.showPill = status.showPill
+          changed = true
+        }
+        if (status.showGenerateDock !== undefined && !displayTouched.has('showGenerateDock') && displayValues.showGenerateDock !== status.showGenerateDock) {
+          displayValues.showGenerateDock = status.showGenerateDock
+          displayConfirmed.showGenerateDock = status.showGenerateDock
+          changed = true
+        }
+        if (status.showPanel !== undefined && !displayTouched.has('showPanel') && displayValues.showPanel !== status.showPanel) {
+          displayValues.showPanel = status.showPanel
+          displayConfirmed.showPanel = status.showPanel
+          changed = true
+        }
+        if (status.dockMode !== undefined && !displayTouched.has('dockMode') && displayValues.dockMode !== status.dockMode) {
+          displayValues.dockMode = status.dockMode
+          displayConfirmed.dockMode = status.dockMode
+          changed = true
+        }
+        if (!changed) return
+        writeDisplayCache(displayValues)
+        notifyDisplay()
+      }
+
+      /** The body each choice is sent in. */
+      function displayBody(key: DisplayKey, value: DisplayValue): Record<string, unknown> {
+        // The mode is the one choice the route names differently.
+        return key === 'dockMode' ? { mode: value } : { [key]: value }
+      }
+
+      /**
+       * Change a choice: it takes effect at once, and the host is asked to
+       * keep it.
+       */
+      function saveDisplayPreference(key: DisplayKey, value: boolean | 'image' | 'video'): void {
+        if (key === 'dockMode') {
+          if (value !== 'image' && value !== 'video') return
+          displayValues.dockMode = value
+        } else {
+          if (typeof value !== 'boolean') return
+          if (key === 'showPill') displayValues.showPill = value
+          else if (key === 'showGenerateDock') displayValues.showGenerateDock = value
+          else displayValues.showPanel = value
+        }
+        // The choice is this browser's now: the person who pressed the
+        // switch must not wait for a round trip to see it.
+        displayTouched.add(key)
+        displayPending.set(key, value)
+        displayNote = undefined
+        writeDisplayCache(displayValues)
+        notifyDisplay()
+        scheduleDisplaySaves()
+      }
+
+      /**
+       * Send the choices that are waiting, and only the latest of them.
+       *
+       * Two presses in a row are one intent, not two: the first one is
+       * already on its way out when the second arrives, and only the last
+       * choice is worth persisting. Deferring the send to the end of the
+       * current turn lets the second press replace the first before it
+       * leaves.
+       */
+      let displaySaveScheduled = false
+      function scheduleDisplaySaves(): void {
+        if (displaySaveScheduled) return
+        displaySaveScheduled = true
+        void Promise.resolve().then(() => {
+          displaySaveScheduled = false
+          void sendDisplaySaves()
+        })
+      }
+
+      async function sendDisplaySaves(): Promise<void> {
+        for (const [key, value] of [...displayPending]) {
+          // A choice whose request is still on its way waits: its own
+          // answer decides whether it took.
+          if (displayInFlight.has(key)) continue
+          displayPending.delete(key)
+          displayInFlight.add(key)
+          void sendDisplayChoice(key, value)
+        }
+      }
+
+      async function sendDisplayChoice(key: DisplayKey, value: DisplayValue): Promise<void> {
+        const answer = await act(DISPLAY_ACTIONS[key], displayBody(key, value))
+        displayInFlight.delete(key)
+        const waiting = displayPending.has(key)
+        if (answer.ok === true) {
+          // The host has it now.
+          setDisplayConfirmed(key, value)
+        } else if (!waiting) {
+          // Nothing newer is waiting, so this choice did not take: the last
+          // one the host confirmed comes back, and the page says why.
+          restoreDisplayValue(key)
+          displayNote = { key: 'displaySaveFailed', answer }
+        }
+        writeDisplayCache(displayValues)
+        notifyDisplay()
+        if (displayPending.size > 0) void sendDisplaySaves()
+      }
+
+      function setDisplayConfirmed(key: DisplayKey, value: DisplayValue): void {
+        if (key === 'dockMode') {
+          if (value === 'image' || value === 'video') displayConfirmed.dockMode = value
+          return
+        }
+        if (typeof value !== 'boolean') return
+        if (key === 'showPill') displayConfirmed.showPill = value
+        else if (key === 'showGenerateDock') displayConfirmed.showGenerateDock = value
+        else displayConfirmed.showPanel = value
+      }
+
+      /** Put back the last value the host confirmed. */
+      function restoreDisplayValue(key: DisplayKey): void {
+        if (key === 'showPill') displayValues.showPill = displayConfirmed.showPill
+        else if (key === 'showGenerateDock') displayValues.showGenerateDock = displayConfirmed.showGenerateDock
+        else if (key === 'showPanel') displayValues.showPanel = displayConfirmed.showPanel
+        else displayValues.dockMode = displayConfirmed.dockMode
+        // The rollback is a choice of its own, and the key is already
+        // marked as touched: a read that went out before it must not undo
+        // it either.
+      }
+
+      /**
+       * The display choices, as they are now, and the way to change them.
+       *
+       * The store lives outside React on purpose: the page, the gates and
+       * the dock all read the same choices, and a change made in one of
+       * them has to show in the others.
+       */
+      function useDisplayPreferences(): DisplayPreferences {
+        // A store rather than a piece of state: the page, the gates and the
+        // dock all read the same choices, and a hook of the component's own
+        // would take a slot of its own, which moves the hooks that follow it
+        // out of place.
+        const snapshot = React.useSyncExternalStore(subscribeDisplay, displaySnapshot)
+        return { values: snapshot.values, note: snapshot.note, save: saveDisplayPreference }
       }
 
       /** A row of label and value. */
@@ -1802,6 +2127,7 @@ interface GenerationFailure {
         // That was a real bug: the balance vanished whenever another
         // connector's model was selected and then re-selected.
         const [status] = useStatus()
+        const display = useDisplayPreferences()
         const projection = props.useProjection?.('modelSelection')
         const directory = useModelDirectorySelection(props.sessionId)
         if (directory.available) {
@@ -1811,7 +2137,8 @@ interface GenerationFailure {
           if (provider !== MINIMAX_PROVIDER_ID) return null
         }
         // The balance may be hidden: a display choice, applied at once.
-        if (status?.showPill === false) return null
+        const showPill = display.values.showPill ?? status?.showPill
+        if (showPill === false) return null
         return h(CreditPill, props)
       }
 
@@ -2050,15 +2377,17 @@ interface GenerationFailure {
         const [prompt, setPrompt] = React.useState('')
         const [busy, setBusy] = React.useState(false)
         const [note, setNote] = React.useState<Note | undefined>(undefined)
+        const display = useDisplayPreferences()
         /**
          * Which kind of generation the entry starts with.
          *
          * The picture is what the entry did before it could make videos, so
-         * it is the default. The choice is remembered, and it arrives with
-         * the status document.
+         * it is the default. The choice is remembered in this browser and
+         * kept by the host, so it is read from the shared display store
+         * rather than from a copy of it here: the page and the dock must
+         * never disagree about which kind of generation is next.
          */
-        const [mode, setMode] = React.useState<'image' | 'video'>('image')
-        const [modeChosen, setModeChosen] = React.useState(false)
+        const mode = display.values.dockMode ?? 'image'
         const [videoModel, setVideoModel] = React.useState('')
         const [duration, setDuration] = React.useState(5)
         const [resolution, setResolution] = React.useState('2K')
@@ -2067,14 +2396,6 @@ interface GenerationFailure {
 
         const options = status?.generation
         const choice = videoChoice(options, { model: videoModel, duration, resolution, ratio })
-
-        // The remembered choice arrives with the status. A choice made here
-        // wins over it, so a poll that is a moment behind cannot undo what
-        // the person just did.
-        React.useEffect(() => {
-          if (modeChosen) return
-          if (status?.dockMode !== undefined) setMode(status.dockMode)
-        }, [status?.dockMode, modeChosen])
 
         /** The key a run of this entry is filed under. */
         const runKey = (): string => sessionId() ?? 'no-session'
@@ -2087,11 +2408,11 @@ interface GenerationFailure {
 
         /** Switch between the two kinds of generation, and remember it. */
         const switchMode = (next: 'image' | 'video'): void => {
-          setMode(next)
-          setModeChosen(true)
           setNote(undefined)
           setVideo(undefined)
-          void act('dockMode', { mode: next })
+          // The store applies the choice at once and asks the host to keep
+          // it, so the tabs move without waiting for the round trip.
+          display.save('dockMode', next)
         }
 
         /** One of the small drop-downs the video mode offers. */
@@ -2444,10 +2765,22 @@ interface GenerationFailure {
        */
       function GenerateDockGate(props: SlotProps) {
         const [status] = useStatus()
+        const display = useDisplayPreferences()
         const projection = props.useProjection?.('modelSelection')
-        const provider = (projection?.next ?? projection?.lastUsed)?.provider
-        if (provider !== undefined && provider !== MINIMAX_PROVIDER_ID) return null
-        if (status?.showGenerateDock !== true) return null
+        const directory = useModelDirectorySelection(props.sessionId)
+        // The entry belongs to the provider the next request will actually
+        // use, so it follows the same rule as the balance: with the model
+        // directory present the directory decides, and a selection that
+        // cannot be read hides the entry rather than guessing. A host
+        // without the directory falls back to the raw projection.
+        if (directory.available) {
+          if (directory.selection?.current?.provider !== MINIMAX_PROVIDER_ID) return null
+        } else {
+          const provider = (projection?.next ?? projection?.lastUsed)?.provider
+          if (provider !== undefined && provider !== MINIMAX_PROVIDER_ID) return null
+        }
+        const showDock = display.values.showGenerateDock ?? status?.showGenerateDock
+        if (showDock !== true) return null
         return h(GenerateDock, props)
       }
 
@@ -3289,6 +3622,9 @@ interface GenerationFailure {
 
       function PluginPage(props: SlotProps) {
         const [status, refresh] = useStatus()
+        // The display choices, read from the shared store: the page draws
+        // the switches, and the gate and the dock read the same values.
+        const display = useDisplayPreferences()
         const t = props.t ?? ((key: string, params?: Record<string, unknown>) => {
           const template = zh[key] ?? key
           return template.replace(/\{(\w+)\}/g, (_match, name: string) => String(params?.[name] ?? ''))
@@ -3450,9 +3786,11 @@ interface GenerationFailure {
                 h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
                   h('input', {
                     type: 'checkbox',
-                    checked: status?.showPill !== false,
+                    checked: (display.values.showPill ?? status?.showPill) !== false,
                     onChange: (event: { target: { checked: boolean } }) => {
-                      void act('pillVisible', { showPill: event.target.checked })
+                      // The switch moves at once and the host is asked to
+                      // keep it; a refusal puts it back and says so.
+                      display.save('showPill', event.target.checked)
                     },
                   }),
                   h('span', null, t('showPill')),
@@ -3466,9 +3804,9 @@ interface GenerationFailure {
                 h('label', { style: checkboxStyle },
                   h('input', {
                     type: 'checkbox',
-                    checked: status?.showGenerateDock === true,
+                    checked: (display.values.showGenerateDock ?? status?.showGenerateDock) === true,
                     onChange: (event: { target: { checked: boolean } }) => {
-                      void act('dockVisible', { showGenerateDock: event.target.checked })
+                      display.save('showGenerateDock', event.target.checked)
                     },
                   }),
                   h('span', null, t('showGenerateDock')),
@@ -3483,14 +3821,20 @@ interface GenerationFailure {
                   h('input', {
                     type: 'checkbox',
                     'data-minimax-panel-toggle': true,
-                    checked: status?.showPanel !== false,
+                    checked: (display.values.showPanel ?? status?.showPanel) !== false,
                     onChange: (event: { target: { checked: boolean } }) => {
-                      void act('panelVisible', { showPanel: event.target.checked })
+                      display.save('showPanel', event.target.checked)
                     },
                   }),
                   h('span', null, t('showPanel')),
                 ),
               ),
+              // A choice the host refused is said here, in the same place the
+              // choice was made, and says why in the host's own words.
+              display.note === undefined
+                ? null
+                : h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-display-note': true },
+                  h('div', { style: mutedStyle }, t(display.note.key, { error: answerError(display.note.answer, t) }))),
             ),
           ),
           // The generation panel does not need the balance: it spends the
@@ -3942,24 +4286,31 @@ interface GenerationFailure {
               disposers = undefined
               dispose()
             }
-            const syncConsole = (status: StatusDocument | undefined): void => {
+            const syncConsole = (): void => {
               if (!active) return
-              if (status?.showPanel === false) unmountConsole()
+              // The shared display store knows the choice, and knows it
+              // before the host has answered: the console follows the
+              // switch at once, and comes back if the host refuses.
+              const showPanel = displayValues.showPanel ?? snapshot?.showPanel
+              if (showPanel === false) unmountConsole()
               else mountConsole()
             }
             const unsubscribe = subscribe(syncConsole)
+            const unsubscribeDisplay = subscribeDisplayWatcher(syncConsole)
             try {
-              syncConsole(snapshot)
+              syncConsole()
             } catch (error) {
               // The effect never produced a cleanup function, so release the
               // subscription here if the initial mount was refused.
               active = false
               unsubscribe()
+              unsubscribeDisplay()
               throw error
             }
             return () => {
               active = false
               unsubscribe()
+              unsubscribeDisplay()
               unmountConsole()
             }
           }, `${BUNDLE_NAME}: sidebar console`)

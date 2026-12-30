@@ -95,6 +95,7 @@ import {
   SIGNIN_CLAIM_RESULT,
   SIGNIN_DAY_STATUS,
   claimConfirmed,
+  claimRecordAwaitsLedger,
   claimRecordEndsDay,
   claimSignin,
   fetchSigninPanel,
@@ -1172,12 +1173,23 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       entry.atMs = now
       return
     }
+    // A claim the upstream confirmed may still be waiting for the credit
+    // ledger to show the points: the upstream may post them a while after it
+    // answers the claim. The day is not claimed again — the upstream took it
+    // — but the ledger is asked again here, and the record is confirmed when
+    // the grant shows up.
+    const record = claimRecordFor(id)
+    if (record !== undefined && claimRecordAwaitsLedger(record, localDay())) {
+      await confirmPendingGrant(id, state.credential, record)
+      return
+    }
     if (!pluginState.autoCheckin || panel === undefined) return
     const today = panel.days.find(day => day.isToday)
     if (today === undefined || today.status !== SIGNIN_DAY_STATUS.claimable) return
-    // A record ends the day only when the ledger confirmed the grant; a day
-    // an older version merely claimed is still a day to claim (issue #18).
-    if (claimRecordEndsDay(claimRecordFor(id), localDay())) return
+    // A record ends the day when the upstream confirmed it took the day, or
+    // when the ledger confirmed the grant; a day an older version merely
+    // claimed is still a day to claim (issue #18).
+    if (claimRecordEndsDay(record, localDay())) return
     await performClaim(id, state.credential)
   }
 
@@ -1244,16 +1256,20 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // claimed. A claim that says the grant was credited, next to a cycle
       // that still shows today as claimable, is not a success the card may
       // report as one (issue #17).
-      if (!claimConfirmed(claim)) entry.error = '签到已提交，但上游的签到周期仍显示今日未签到'
+      const cycleConfirmed = claimConfirmed(claim)
+      if (!cycleConfirmed) entry.error = '签到已提交，但上游的签到周期仍显示今日未签到'
       // The claim's own answer is not the evidence that the points arrived:
       // an unsigned claim is answered with a claim id and the day's points
       // and grants nothing (issue #18). The ledger records what was really
-      // credited, so the ledger decides whether this is a success — and a
-      // claim without a grant is not recorded as one, so the day is claimed
-      // again later.
+      // credited, so the ledger decides whether the points landed.
       const dayStartMs = localDayStartMs(Date.now(), timezoneId())
       const granted = await grantAppearedInLedger(credential, claim.points, dayStartMs - GRANT_WINDOW_MS)
-      if (!granted) {
+      // The day is taken when the upstream's cycle says so; the points are
+      // confirmed when the ledger shows them. The upstream may post the grant
+      // a while after it answers the claim, so a claim the cycle confirms is
+      // remembered even when the ledger has not caught up: the day is not
+      // claimed again, and the ledger is asked again on a later tick.
+      if (!granted && !cycleConfirmed) {
         entry.error = '签到接口说已发放，但额度明细里没有今天的入账'
         return undefined
       }
@@ -1272,8 +1288,11 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
             lastClaimAtMs: atMs,
             lastClaimPoints: claim.points,
             lastClaimResult: claim.result,
-            // The ledger showed the grant, so this record may end the day.
-            confirmed: true,
+            // The upstream's cycle says the day is taken, so no second claim
+            // is made for it.
+            claimed: true,
+            // The ledger showed the grant, so the points are confirmed too.
+            ...(granted ? { confirmed: true } : {}),
           },
         },
         ...(id === DEFAULT_ACCOUNT_ID
@@ -1281,6 +1300,14 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           : {}),
       }
       await writePluginState(pluginState)
+      if (!granted) {
+        // The day is taken upstream, so it is not claimed again, but the
+        // points have not been seen in the ledger yet. That is not a success
+        // to report — the card says what is missing and the ledger is asked
+        // again on a later tick, where the grant may show up.
+        entry.error = '签到已完成，额度明细暂未显示今天的入账，插件会继续核对'
+        return undefined
+      }
       // The balance moved, so the balance is worth re-reading — when the
       // account that moved is the one the balance describes.
       if (id === await activeAccountId()) {
@@ -1297,6 +1324,39 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       entry.error = message
       return undefined
     }
+  }
+
+  /**
+   * Confirm a recorded claim whose grant has not been seen in the ledger yet.
+   *
+   * The upstream may post the points a while after it answers the claim, so
+   * the ledger is asked again here and the record is confirmed when the grant
+   * shows up. A grant that is still missing leaves the record as it is: the
+   * day stays claimed — the upstream took it — and the ledger is asked again
+   * on the next tick.
+   */
+  const confirmPendingGrant = async (
+    id: string,
+    credential: OAuthCredential,
+    record: AccountClaimRecord,
+  ): Promise<void> => {
+    const entry = signinEntry(id)
+    const points = record.lastClaimPoints ?? 0
+    const dayStartMs = localDayStartMs(Date.now(), timezoneId())
+    const granted = await grantAppearedInLedger(credential, points, dayStartMs - GRANT_WINDOW_MS)
+    if (!granted) {
+      entry.error = '签到已完成，额度明细暂未显示今天的入账，插件会继续核对'
+      return
+    }
+    entry.error = undefined
+    pluginState = {
+      ...pluginState,
+      claims: {
+        ...(pluginState.claims ?? {}),
+        [id]: { ...record, confirmed: true },
+      },
+    }
+    await writePluginState(pluginState)
   }
 
   /** The credit balance as the card and the browser half read it. */

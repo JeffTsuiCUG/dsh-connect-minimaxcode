@@ -42,14 +42,14 @@ describe('a display choice', () => {
 
   it('is a switch on the page, not a field to be saved', () => {
     expect(CLIENT).toContain("type: 'checkbox'")
-    expect(CLIENT).toMatch(/checked: status\?\.showPill !== false/)
-    expect(CLIENT).toMatch(/act\('pillVisible', \{ showPill: event\.target\.checked \}\)/)
+    expect(CLIENT).toMatch(/checked: \(display\.values\.showPill \?\? status\?\.showPill\) !== false/)
+    expect(CLIENT).toMatch(/display\.save\('showPill', event\.target\.checked\)/)
   })
 
   it('hides the balance the moment the choice says so', () => {
     // The gate reads the choice and draws nothing; the balance itself is
     // untouched, so turning it back on brings it straight back.
-    expect(CLIENT).toMatch(/if \(status\?\.showPill === false\) return null/)
+    expect(CLIENT).toMatch(/if \(showPill === false\) return null/)
   })
 
   it('defaults to shown, so an account that never touched it sees the balance', () => {

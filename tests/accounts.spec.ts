@@ -717,9 +717,68 @@ describe('what a claim says it did', () => {
     const claimed = await action('claim')
     expect(claimed.ok).toBe(false)
     expect(String(claimed.error)).toContain('额度明细')
-    // The day is not recorded as claimed, so it is claimed again later.
+    // The upstream's own cycle says the day is taken, so the day is not
+    // claimed again; but the points were not seen in the ledger, so the
+    // record is not confirmed and the ledger is asked again later.
     const state = await readPluginState({ DSH_HOME: dir })
-    expect(state.claims?.[DEFAULT_ACCOUNT_ID]).toBeUndefined()
+    const record = state.claims?.[DEFAULT_ACCOUNT_ID]
+    expect(record?.lastClaimDay).toBe(localDay())
+    expect(record?.claimed).toBe(true)
+    expect(record?.confirmed).toBeUndefined()
+  })
+
+  it('confirms a claim whose points the ledger showed later', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    // The account API is answered here, not by the real upstream.
+    stubFetch()
+    // A claim the upstream confirmed, whose points had not landed yet when
+    // the ledger was last read. The ledger shows them now.
+    await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      autoCheckin: true,
+      claims: {
+        [DEFAULT_ACCOUNT_ID]: {
+          lastClaimDay: localDay(),
+          lastClaimAtMs: Date.now(),
+          lastClaimPoints: 400,
+          lastClaimResult: 1,
+          claimed: true,
+        },
+      },
+    }), 'utf8')
+    const { status } = await mount(dir)
+    const doc = await status()
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.confirmed).toBe(true)
+  })
+
+  it('does not claim the day again while the ledger has not caught up', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      autoCheckin: true,
+      claims: {
+        [DEFAULT_ACCOUNT_ID]: {
+          lastClaimDay: localDay(),
+          lastClaimAtMs: Date.now(),
+          lastClaimPoints: 400,
+          lastClaimResult: 1,
+          claimed: true,
+        },
+      },
+    }), 'utf8')
+    // The cycle still shows today as claimable, but the upstream took the
+    // day, so no second claim is made (issue #18).
+    const asked = stubFetch(url => url.includes('/signin/status')
+      ? { status: 200, json: signinPanel(SIGNIN_DAY_STATUS.claimable) }
+      : url.includes('/credit/details')
+        ? { status: 200, json: { details: [], total_count: 0 } }
+        : undefined)
+    const { status } = await mount(dir)
+    await status()
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
   })
 })
 
