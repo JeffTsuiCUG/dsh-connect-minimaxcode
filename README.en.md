@@ -133,7 +133,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.19.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.20.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -251,6 +251,7 @@ Measured behaviour:
 - **A cycle runs seven days**: 400 / 400 / 400 / 1000 / 400 / 400 / 1000 = **4000 credits**.
 - **Claimed credits are valid for thirty days** (the response's `expire_at_ms` is exactly thirty days later, at midnight in the account's time zone).
 - **The claim is idempotent per day**: claiming again answers `claim_result: 2` (already claimed) and grants nothing.
+- **The request has to be signed**: the desktop app puts `x-timestamp`, `x-signature` and `yy` in the headers, and a whole set of parameters into the query string. **An unsigned request is not rejected, it just grants nothing** — the upstream still answers with a claim id and the day's points. The plugin now signs the request the way the desktop app does.
 
 The plugin page shows which day of the cycle it is, what that day is worth, and which days are left, and offers two actions:
 
@@ -258,6 +259,10 @@ The plugin page shows which day of the cycle it is, what that day is worth, and 
 - **A "Claim daily on its own" switch** (off by default) — with it on, the plugin claims once a day, and only when the server itself says the day can be claimed.
 
 The automatic claim is deliberately restrained: it only asks when the upstream says the day is claimable, at most once a day, never concurrently, never around any verification, and it shows the reason when something goes wrong rather than retrying quietly. Please check that this is within MiniMax's terms of service yourself.
+
+**"Claimed" is decided by the credit ledger, not by the answer**: the claim's own answer is not the evidence — only the **ledger** (whether a matching grant for the day appears in the credit details) is. The plugin reads the ledger after claiming; when no grant shows up it says "the check-in said it granted the points, but the credit ledger has no entry for today", and it does **not** record the day as claimed — the day can be claimed again.
+
+**The automatic claim does not need you to open the plugin page**: the plugin runs a background clock inside the host — once about twenty seconds after startup, then every thirty minutes, and once more a minute after midnight in the account's time zone. With the switch on, the day's grant is claimed even if you never open the plugin page.
 
 ## Credit balance and usage
 
@@ -581,6 +586,38 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.20.0 (2026-12-30)
+
+> The version is **minor**: the check-in goes from "it looked successful" to "it was successful", and it can happen while you are away; the balance pill now follows the provider that is actually in effect. The `status` document's fields and the configuration keys are **unchanged** — what is new is the signature on the check-in request, a background clock, and one ledger check.
+>
+> **Deliberately not done**: the automatic claim is not switched on by default (you still turn it on yourself on the plugin page); no verification is worked around for the sake of the check-in; when the ledger cannot be read the plugin does not decide the claim's outcome (it reports "the ledger could not be read" rather than "the check-in failed"); no allowance window was reinterpreted.
+
+#### The check-in request is signed the way the desktop app signs it (issue #18)
+
+- **The cause**: the desktop app's check-in endpoints expect a **signed request** (`x-timestamp`, `x-signature` and `yy` in the headers, plus a set of parameters that have to appear in the query string). The plugin used to send a bare **unsigned** request, and the upstream still answered with a claim id and the day's points — it looked claimed, but **not one point was granted**.
+- The plugin now signs the request with the same rules the desktop app uses (timestamp, signature salt, parameter table, request path) and sends it to the same hosts the desktop app uses (`code.minimax.cn` in China, `code.minimax.io` elsewhere); when the cycle cannot be read it falls back to the account hosts.
+
+#### Only a grant that shows up in the ledger counts as a check-in
+
+- The claim's answer is not the evidence, the **credit ledger** is: after claiming, the plugin reads whether a grant for the day's points appears (twice at most, 1.5 seconds apart, to leave the upstream's crediting delay time).
+- **No grant means no success**: the card says "the check-in said it granted the points, but the credit ledger has no entry for today", and it does **not** write "claimed today" — the day can still be claimed, and the plugin's own record does not block it.
+- "Already claimed today" is not a success either: the upstream's `claim_result: 2` grants nothing, and the card says so plainly.
+
+#### The check-in has a clock of its own
+
+- The automatic claim used to be checked only when the **status was read** — if nobody opened the plugin page after startup, that day was never claimed. The plugin now runs a background clock inside the host: once about twenty seconds after startup, then every thirty minutes, and once more a minute after midnight in the account's time zone.
+- The clock only reads the status; it claims only when the switch is on and the upstream says the day is claimable. At most once a day, never concurrently, never a quiet retry — when something goes wrong the reason is shown.
+
+#### The balance pill follows the provider that is actually in effect ([#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25), SpaceRelay)
+
+- The pill used to decide from the **raw model projection**, while the model in effect in the conversation may come from another provider — so the pill could be missing while MiniMax was in use, or hang around when it was not.
+- The pill now reads the host's model directory state (`modelDirectories`) and follows the **effective provider**; when the directory is not available it falls back to the old check and shows the pill only for an explicit `minimaxcode`.
+
+#### Credential renewal no longer trips over itself ([#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21), SpaceRelay; [#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19), suizhuchen)
+
+- **A locked file no longer crashes the plugin**: the atomic write fails when the target file is held by another program, and it now handles that recoverably (#19).
+- **Renewals queue, and a late 401 no longer revokes a fresh credential**: two instances renewing at once overwrote each other, and a request sent with an old token that came back 401 a moment later revoked the credential that had just been renewed — the root cause of "the balance never updates and every model call fails". Renewals now run one after another, and a stale authentication failure no longer revokes the newer grant (#21). **0.19.0 has neither fix** (it was published before #19 and #21 were merged), and installing 0.20.0 restores it.
 
 ### 0.19.0 (2026-12-28)
 
@@ -1478,6 +1515,8 @@ Fixing it yourself is even better — just open the PR. The format does not matt
 - **[azsora](https://github.com/azsora)** — three changes from one person ([#4](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/4), [#5](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/5), [#6](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/6)): first he found the plan's rate-limit endpoint in the desktop app's own traffic and wired the 5-hour and weekly usage windows into the credit pill and the plugin page, deriving the window length from the response's own edges rather than hard-coding it (0.5.5); then he found that the official quota endpoint had renamed its window field and inverted its meaning (the share used became the share remaining), closed the gap where a 200 with an unreadable shape never reached the older path, and reworked the pill detail and the page card into rounded sub-cards that say why there are no windows (0.6.7); finally he moved the plan tier into the Plan box as its headline line, at the balance box's own big-number size, and left no hole in the grid (0.6.8).
 - **[raj601822-debug](https://github.com/raj601822-debug)** — two changes from one person ([#8](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/8), [#9](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/9)): first, made the H3 picture models actually show up in the host's model picker — an `LlmAdapter` that only serves the picture path bridges `MiniMax-H3-Image` and `MiniMax-H3-Image-Highspeed` into the selector, which is what makes "switch models mid-conversation and draw something" possible. The prompt is taken only from messages whose `source.kind === 'user'`, with the host's injected blocks stripped, and calls that arrive with `purpose: 'session-title' | 'compaction'` answer locally instead of reaching the upstream, so titling and compaction do not spend a generation. The declared 1,000,000-token window looks absurd but is forced by `compaction-basic`, whose trigger is `min(W × 0.8, W − O − 65536)` — a small window makes that negative and the host would ask to compact from the very first turn. He also added the aspect-ratio and resolution pill in the composer (inline `--ar 16:9`, `--1k|--2k|--4k` and `--n 2` are recognised too), with the choice stored in `~/.dsh/.minimaxcode-state.json`. It became 0.8.0. Then he fixed the crash that unmounted the plugin page and brought the sidebar console: he turned the stateful sub-blocks from function calls into components and lifted every hook above the render branches, so the page is no longer unmounted once the data arrives (and the check-in card comes back with it); he also added the sidebar rail icon and the console panel, which reuses the same state and the same action path. The fix and the feature became 0.12.0.
 - **[zhaov2012](https://github.com/zhaov2012)** — reported "the check-in feature is gone after the update" ([#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)): from 0.11.0 on, the plugin page was unmounted by React on the render where the data arrives, and the check-in card went with it, which looks exactly like a removed feature. The report turned a "the feature is gone" symptom back into a hook-order crash; the fix became 0.12.0.
+- **[suizhuchen](https://github.com/suizhuchen)** — made the plugin's own state file survive a target that Windows holds ([#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)): the state is written as "write a temporary file → rename", and the temporary file's name was fixed — two writers sharing one file meant that the second rename failed with `ENOENT` after the first renamed it away, and a target file held by another program failed as well. Such a failure used to turn one write into one crash; it is now handled recoverably. The fix became 0.20.0.
+- **[SpaceRelay](https://github.com/SpaceRelay)** — three changes: **serialising** credential renewal and ignoring stale authentication failures ([#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)) — a late 401 from an old token used to revoke the credential that had just been renewed, which is the root cause of "the balance does not update and every model call fails"; making the balance pill follow the provider that is **actually in effect** ([#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)); and, in a comment under #19, independently verifying the retry path for a locked file. #21 and #25 became 0.20.0.
 - Plugin author: **[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## Acknowledgements

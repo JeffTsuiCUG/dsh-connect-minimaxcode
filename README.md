@@ -130,7 +130,7 @@ dsh plugin --profile desktop add dsh-connect-minimaxcode
 > **想立刻用上积分余额与到期提示**，请锁版本安装 —— pnpm 11 默认 `minimumReleaseAge` 为 1440 分钟，新版本发布后 24 小时内不带版本号的安装会解析到**较早的版本**（当前会落到 0.2.x，而积分功能是 0.3.0 才有的）：
 >
 > ```bash
-> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.19.0
+> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.20.0
 > ```
 
 Web profile 把 `--profile desktop` 换成 `--profile web`。
@@ -139,7 +139,7 @@ Web profile 把 `--profile desktop` 换成 `--profile web`。
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.19.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.20.0.tgz
 ```
 > 桌面版的 profile 由 Electron 应用独占，若 `dsh` 命令不在 PATH 中，请使用 DSH 应用自带的载体 CLI（路径随安装位置而变，例如 `<DSH安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 
@@ -257,6 +257,7 @@ POST /minimax-cloud/api/v1/signin/claim?timezone_id=Asia/Shanghai   # 领取当�
 - **一轮七天**：400 / 400 / 400 / 1000 / 400 / 400 / 1000 = **4000 积分**
 - **签到的积分 30 天有效**（响应里的 `expire_at_ms` 正好是领取日 + 30 天的北京时间零点）
 - **按天幂等**：当天重复领返回 `claim_result: 2`（今日已领），不会重复发放
+- **请求要带签名**：桌面 App 在请求头里带上 `x-timestamp`、`x-signature` 与 `yy`，并把一整套参数放进查询串。**不带签名的请求不会被拒绝，但也不会真的发积分** —— 上游照样回一个「签到 id + 当天积分」的应答。插件现在按桌面 App 的同一套规则签名。
 
 插件页面里能看到当天是第几天、值多少积分、一轮还剩哪些天，并提供两个动作：
 
@@ -264,6 +265,10 @@ POST /minimax-cloud/api/v1/signin/claim?timezone_id=Asia/Shanghai   # 领取当�
 - **「每天自动签到」开关**（默认关） —— 打开后，插件在检测到「服务端说今天可领」时自动领一次，每天至多一次
 
 自动签到刻意做得很克制：只在上游明确说当天可领时才发请求、当天至多一次、不并发重试、不绕过任何验证，出错就把原因显示出来而不是静默重试。请自行确认这样做符合 MiniMax 的服务条款。
+
+**「签到成功」以额度明细为准**：签到接口自己的应答不算证据 —— 只有**额度明细**（当天有没有一笔对应的入账）才作数。插件在签到后核对一次明细；读不到入账就说「签到接口说已发放，但额度明细里没有今天的入账」，而且**不把今天记成已签**（这一天还能再签）。
+
+**自动签到不依赖你打开插件页**：插件在宿主里挂了一个后台时钟 —— 启动 20 秒后跑一次，之后每 30 分钟一次，并且每天 **0 点过 1 分钟**额外跑一次（按账号时区算）。开关打开后，即使你没打开过插件页，那一天的额度也会被领走。
 
 ## 积分余额与用量
 
@@ -533,6 +538,38 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.20.0（2026-12-30）
+
+> 版本号是 **minor**：签到从「看起来成功」变成「真的是成功」，并且能在你不在的时候自己发生；另外，积分胶囊跟着**实际生效的** provider 走。`status` 文档的字段与配置键**没有变化**，新增的是签到请求的签名方式、一条后台时钟和一次额度明细核对。
+>
+> **刻意没做**：没有把「每天自动签到」改成默认开启（仍要在插件页自己打开）；没有为了签到绕开上游的验证；读不到额度明细时没有替签到结果下结论（此时如实报「读不到明细」，而不是说签到失败）；没有改动任何额度窗口的口径。
+
+#### 签到请求按桌面 App 的规则签名（issue #18）
+
+- **根因**：桌面 App 的签到接口要**带签名**（`x-timestamp`、`x-signature`、`yy` 三个头，和一整套必须出现在查询串里的参数）。插件此前发的是**没签名的裸请求**，上游照样回一个「签到 id + 当天积分」的应答 —— 看起来签成了，实际**一分钱都没发**。
+- 现在插件按桌面 App 的同一套规则签名（时间戳、签名盐、参数表、请求路径），并把请求发到桌面 App 用的同一批主机（国内 `code.minimax.cn`，海外 `code.minimax.io`）；拿不到签到周期时再退到账户主机。
+
+#### 只有额度明细里真的入账了，才算签到成功
+
+- 签到应答不再是证据，**额度明细**才是：插件在签到后去读当天有没有一笔对应积分的入账（最多两次，间隔 1.5 秒，给上游的入账延迟留时间）。
+- **没入账就不算成功**：卡片会说「签到接口说已发放，但额度明细里没有今天的入账」，而且**不写「今天已签」** —— 这一天还能再签，不会被自己的记录挡住。
+- 「今天已经签过」也不算成功：上游的 `claim_result: 2` 什么都没发放，卡片如实说「今天已经签过到，本次没有发放积分」。
+
+#### 签到有了自己的后台时钟
+
+- 此前「每天自动签到」只在**读状态的时候**检查一次 —— 插件启动后没人打开插件页，那一天就永远签不上。现在插件在宿主里挂了一个后台时钟：启动 20 秒后跑一次，之后每 30 分钟一次，并且每天 **0 点过 1 分钟**额外跑一次（按账号时区算）。
+- 时钟只读状态；只有在开关打开、且上游明确说当天可领时才去领。一天至多一次、不并发、不静默重试，出错就把原因显示出来。
+
+#### 积分胶囊跟着实际生效的 provider 走（[#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)，SpaceRelay）
+
+- 胶囊此前按**原始模型目录**判断要不要显示，而对话里真正生效的模型可能来自另一个 provider，于是会出现「明明在用 MiniMax，胶囊不显示」或「不在用 MiniMax，胶囊还挂着」。
+- 现在胶囊读宿主的模型目录状态（`modelDirectories`），按**实际生效的 provider** 显示；拿不到目录时回退到旧判断，并要求明确是 `minimaxcode` 才显示。
+
+#### 凭据续期不再互相踩（[#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)，SpaceRelay；[#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)，suizhuchen）
+
+- **Windows 上文件被占用时不再崩**：原子写撞上被别的程序锁住的目标文件会失败，现在按可恢复的方式处理（#19）。
+- **续期排队，迟到的 401 不再误伤新凭据**：两个实例同时续期会互相覆盖；用旧令牌发出的请求**晚一步**返回 401 时，会把已经续期好的凭据吊销掉 —— 这正是「额度一直不更新、模型调用全部失败」的根因。现在续期串行执行，旧令牌的迟到失败不再吊销新凭据（#21）。**0.19.0 里没有这两处**（它发布于 [#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)、[#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21) 合并之前），装上 0.20.0 即恢复。
 
 ### 0.19.0（2026-12-28）
 
@@ -1241,6 +1278,8 @@ dsh plugin --profile desktop add dsh-qoder-connect
 - **[azsora](https://github.com/azsora)** —— 一个人带来了三处改动（[#4](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/4)、[#5](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/5)、[#6](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/6)）：先从桌面 App 的实际调用里找出套餐的**限额窗口接口**，把 5 小时与每周两个窗口接进积分胶囊与插件页卡片，窗口时长从响应自身的起止字段推导而非写死（0.5.5）；随后发现官方额度接口改名并把语义反转（「已用百分比」→「剩余百分比」），补上「200 但形状读不懂时也要回落旧路径」的缺口，再把积分胶囊与插件页卡片重排为圆角分栏、让「为什么没有窗口」逐项有说法（0.6.7）；最后把套餐档位移进 Plan 框当标题行，字号与余额框的大数字一致，并让网格不再留洞（0.6.8）。
 - **[raj601822-debug](https://github.com/raj601822-debug)** —— 一个人带来两处改动（[#8](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/8)、[#9](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/9)）：先让 H3 的生图模型真正出现在宿主的模型选择器里 —— 用一个只走生图分支的 `LlmAdapter` 把 `MiniMax-H3-Image` 与 `MiniMax-H3-Image-Highspeed` 桥接成可选模型，让「聊到一半切模型出图」成为可能；提示词只取 `source.kind === 'user'` 的消息并剥掉宿主注入块，同时对 `purpose: 'session-title' | 'compaction'` 的调用直接返回而不去打上游，避免改名与压缩白扣生成次数。声明 1,000,000 的上下文窗口看起来离谱，其实是被 `compaction-basic` 逼的：它的触发阈值是 `min(W × 0.8, W − O − 65536)`，小窗口会算出负数、让宿主一开局就要压缩。此外加了输入框里的画幅与清晰度胶囊（`--ar 16:9`、`--1k|--2k|--4k`、`--n 2` 这类内联指令也认），设置存在 `~/.dsh/.minimaxcode-state.json`。该功能成为 0.8.0。随后修掉插件页整页卸载的崩溃，并带来左侧栏控制台：他把带 state 的子块从「函数调用」改成「组件」、把 hook 全部提到渲染分支之前，页面在数据到达后不再被卸载（签到卡片因此回来）；同时加了侧栏轨道图标与控制台面板，面板复用同一份状态与动作通道。该修复与功能成为 0.12.0。
 - **[zhaov2012](https://github.com/zhaov2012)** —— 报告了「更新之后签到功能没有了」（[#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)）：0.11.0 之后插件页在数据到达的那次渲染里整页被 React 卸载，签到卡片随之消失，看起来像功能被删掉了。这条报告把一个「以为功能没了」的问题还原成 hook 顺序的崩溃，修复成为 0.12.0。
+- **[suizhuchen](https://github.com/suizhuchen)** —— 让插件自己的状态文件在被 Windows 锁住时也能写下去（[#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)）：状态落盘用「写临时文件 → rename」，而临时文件名是固定的 —— 两个写者共用同一个文件时，一个把临时文件 rename 走，另一个的 rename 就以 `ENOENT` 失败；目标文件正被别的程序占用时也会失败。这类失败此前会让一次写盘变成一次崩溃，现在按可恢复的方式处理。该修复成为 0.20.0。
+- **[SpaceRelay](https://github.com/SpaceRelay)** —— 带来三处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)）—— 旧令牌迟到的 401 曾把刚续期好的凭据吊销掉，这正是「额度不更新、模型调用全失败」的根因；让积分胶囊跟着**实际生效的** provider 显示（[#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)）；并在 #19 下留言，独立验证过被锁文件的重试路径。#21 与 #25 成为 0.20.0。
 - 插件作者：**[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## 致谢

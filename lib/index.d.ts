@@ -2094,11 +2094,23 @@ declare function pluginStatePath(env?: NodeJS.ProcessEnv): string;
 declare function pluginAccountsPath(env?: NodeJS.ProcessEnv): string;
 /** Parse a single credential document, refusing anything that is not one. */
 declare function parsePluginCredential(document: unknown): PluginCredential | undefined;
-/** Read the plugin's own credential. */
+/**
+ * Read the plugin's own credential.
+ *
+ * A renewal whose rename kept failing leaves the rotated grant in a unique
+ * temporary file beside the credential. The old refresh token has already
+ * been consumed upstream, so replaying the old document would lose the
+ * whole session. Adopt the newer temporary document and finish the rename
+ * when the destination becomes writable again.
+ */
 declare function readPluginCredential(env?: NodeJS.ProcessEnv): Promise<PluginCredential | undefined>;
 /** Write the plugin's own credential. */
 declare function writePluginCredential(credential: PluginCredential, env?: NodeJS.ProcessEnv): Promise<void>;
-/** Remove the plugin's own credential, which is what signing out means. */
+/**
+ * Remove the plugin's own credential, which is what signing out means.
+ * A rotated grant stranded in a temporary file is still a credential and
+ * must leave with it.
+ */
 declare function deletePluginCredential(env?: NodeJS.ProcessEnv): Promise<void>;
 /** Read the extra accounts, refusing any entry that is not a whole account. */
 declare function readAccountsDocument(env?: NodeJS.ProcessEnv): Promise<AccountsDocument>;
@@ -2170,7 +2182,67 @@ declare function pollDeviceLogin(session: DeviceLoginSession, region: MinimaxReg
  * The authorization server rotates the refresh token, so the new pair
  * replaces the old one wherever it is kept.
  */
-declare function refreshPluginCredential(credential: PluginCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, now?: number): Promise<PluginCredential>;
+interface RefreshCredentialTarget {
+  /** Read the account's current stored credential (not the snapshot passed in). */
+  readCurrent?: () => Promise<PluginCredential | undefined>;
+  /** Persist the rotated credential while the renewal lock is still held. */
+  writeNext?: (credential: PluginCredential) => Promise<void>;
+  /** The lock shared by every process renewing this account. */
+  lockPath?: string;
+}
+declare function refreshPluginCredential(credential: PluginCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, now?: number, target?: RefreshCredentialTarget): Promise<PluginCredential>;
+//#endregion
+//#region src/signing.d.ts
+/** Who the request says it comes from: the parts the app reads from its own runtime. */
+interface DesktopIdentity {
+  /** The install's identifier; the app keeps one per install. */
+  uuid: string;
+  /** The session's device id: eight digits, new per session. */
+  deviceId: string;
+  /** The app version, `3.1.30` and up. */
+  desktopVersion: string;
+  /** The interface language the app resolved. */
+  lang: 'zh' | 'en';
+  /** `Windows`, `macOS`, `Linux` or `unknown`. */
+  osName: string;
+  /** The app's embedded browser. */
+  browserName: string;
+  /** The device's memory in gigabytes, as the app's browser reports it. */
+  deviceMemory: number;
+  /** How many logical cores the machine has. */
+  cpuCoreNum: number;
+  /** The browser's language tag. */
+  browserLanguage: string;
+  /** The browser's platform tag. */
+  browserPlatform: string;
+  /** The screen's width in pixels. */
+  screenWidth: number;
+  /** The screen's height in pixels. */
+  screenHeight: number;
+  /**
+   * The account's user id.
+   *
+   * The app sends the id it resolved for the signed-in account; the upstream
+   * does not require it to match anything — a request that carries `0` is
+   * answered for the account the bearer token belongs to — so the plugin has
+   * no need to know it and does not ask.
+   */
+  userId?: string;
+  /**
+   * The one-time ticket the app carries when it has one.
+   *
+   * The app sends the literal `undefined` when it has none, and the digest is
+   * taken over that literal, so it is spelled out here rather than left out.
+   */
+  opTicket?: string;
+  /**
+   * The token the app carries on the wire.
+   *
+   * The app drops it from the URL it sends, but signs the table that still
+   * holds it; the literal `null` is the app's "no token" spelling.
+   */
+  token?: string;
+}
 //#endregion
 //#region src/signin.d.ts
 /** The claim endpoint. */
@@ -2271,18 +2343,31 @@ declare function claimConfirmed(claim: SigninClaim): boolean;
 /**
  * Read the cycle.
  *
+ * The request carries the app's signature, because the cycle is the evidence
+ * a claim is checked against: an unsigned panel can be answered with a cycle
+ * that looks claimed while nothing was granted.
+ *
  * @returns The panel, or `undefined` when the account cannot read it.
  */
-declare function fetchSigninPanel(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, timezone?: string): Promise<SigninPanel | undefined>;
+declare function fetchSigninPanel(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, timezone?: string, identity?: DesktopIdentity): Promise<SigninPanel | undefined>;
 /**
  * Claim today's grant.
  *
  * This is the only request in the plugin that changes something upstream. It
  * grants the day's points, which expire thirty days later.
  *
+ * The request is sent the way the desktop app sends it: signed, to the
+ * desktop host, with the app's parameter table and an empty body. That shape
+ * is what the upstream credits — the same request without the signature is
+ * answered with a claim id and points, and grants nothing (issue #18).
+ *
+ * The time zone is deliberately not sent: the claim is answered for the
+ * account's own day, and the request that is known to be credited does not
+ * carry one.
+ *
  * @returns What the server answered, or `undefined` when it refused.
  */
-declare function claimSignin(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, timezone?: string): Promise<SigninClaim | undefined>;
+declare function claimSignin(credential: OAuthCredential, region: MinimaxRegion, fetchImpl?: typeof fetch, _timezone?: string, identity?: DesktopIdentity): Promise<SigninClaim | undefined>;
 /** The day's key in the account's own time zone, `YYYY-MM-DD`. */
 declare function localDay(now?: number, timezone?: string): string;
 //#endregion
