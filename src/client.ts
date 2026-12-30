@@ -307,6 +307,8 @@ interface StatusDocument {
   showPill?: boolean
   /** Whether the composer shows the "generate a picture" entry. */
   showGenerateDock?: boolean
+  /** Whether the console is registered in the sidebar. */
+  showPanel?: boolean
   /** Active default aspect ratio and output area for direct image-model calls. */
   imageDefaults?: { aspectRatio: string; area: string }
   usageProfile?: {
@@ -549,6 +551,7 @@ interface GenerationFailure {
     displayTitle: '显示',
     showPill: '在对话输入框显示积分余额',
     showGenerateDock: '在对话输入框显示「生成图片」入口',
+    showPanel: '在侧栏显示控制台',
     remaining: '剩 {percent}%',
     pageSubtitle: '积分、计划额度、签到与图像生成',
     starCta: '点个 Star',
@@ -750,6 +753,7 @@ interface GenerationFailure {
     displayTitle: 'Display',
     showPill: 'Show the credit balance in the composer',
     showGenerateDock: 'Show the "generate a picture" entry in the composer',
+    showPanel: 'Show the console in the sidebar',
     remaining: '{percent}% left',
     pageSubtitle: 'Credits, plan allowance, check-in and image generation',
     starCta: 'Give it a Star',
@@ -3254,6 +3258,23 @@ interface GenerationFailure {
                   h('span', null, t('showGenerateDock')),
                 ),
               ),
+              // The sidebar console is on by default. Turning this off removes
+              // both its rail entry and its main-panel registration, so no
+              // empty console entry is left in the sidebar.
+              h('div', { style: { ...boxStyle, ...span2Style } },
+                h('div', { style: boxTitleStyle }, t('displayTitle')),
+                h('label', { style: checkboxStyle },
+                  h('input', {
+                    type: 'checkbox',
+                    'data-minimax-panel-toggle': true,
+                    checked: status?.showPanel !== false,
+                    onChange: (event: { target: { checked: boolean } }) => {
+                      void act('panelVisible', { showPanel: event.target.checked })
+                    },
+                  }),
+                  h('span', null, t('showPanel')),
+                ),
+              ),
             ),
           ),
           // The generation panel does not need the balance: it spends the
@@ -3663,14 +3684,69 @@ interface GenerationFailure {
             if (active !== undefined && active !== null && active !== PANEL_ID) return
             layout.selectPanel?.(null)
           }
-          context.slots.inject('main', () => context.slots.register({
-            name: 'main', key: PANEL_ID, locale: NAMESPACE,
-            inject: () => ({ t, onClose: closePanel }),
-          }, ConsolePanel))
-          context.slots.inject('sidebar.panellist', () => context.slots.register({
-            name: 'sidebar.panellist', id: PANEL_ID, order: 20,
-            locale: NAMESPACE, label: () => t('panel'),
-          }, PanelIcon))
+          // Visibility is part of the shared status contract. The console is
+          // mounted by default; when the stored choice is off, both slot
+          // registrations are disposed, not merely hidden with CSS. Disposing
+          // the registrations removes the rail entry itself. If this plugin's
+          // console was the active panel, hand the layout back to the host
+          // first so it does not point at a panel that is no longer mounted.
+          // Keep the status subscription alive while hidden so switching the
+          // console back on restores it without reloading the host.
+          context.effect(() => {
+            let disposers: (() => void) | undefined
+            let active = true
+            const mountConsole = (): void => {
+              if (!active || disposers !== undefined) return
+              const released: (() => void)[] = []
+              try {
+                const disposeMain = context.slots.inject('main', () => context.slots.register({
+                  name: 'main', key: PANEL_ID, locale: NAMESPACE,
+                  inject: () => ({ t, onClose: closePanel }),
+                }, ConsolePanel))
+                if (typeof disposeMain === 'function') released.push(disposeMain as () => void)
+                const disposeEntry = context.slots.inject('sidebar.panellist', () => context.slots.register({
+                  name: 'sidebar.panellist', id: PANEL_ID, order: 20,
+                  locale: NAMESPACE, label: () => t('panel'),
+                }, PanelIcon))
+                if (typeof disposeEntry === 'function') released.push(disposeEntry as () => void)
+              } catch (error) {
+                // Do not leave half a console behind if a host refuses one
+                // of the two registrations.
+                for (const dispose of released.reverse()) dispose()
+                throw error
+              }
+              disposers = () => {
+                for (const dispose of released.reverse()) dispose()
+              }
+            }
+            const unmountConsole = (): void => {
+              if (disposers === undefined) return
+              closePanel()
+              const dispose = disposers
+              disposers = undefined
+              dispose()
+            }
+            const syncConsole = (status: StatusDocument | undefined): void => {
+              if (!active) return
+              if (status?.showPanel === false) unmountConsole()
+              else mountConsole()
+            }
+            const unsubscribe = subscribe(syncConsole)
+            try {
+              syncConsole(snapshot)
+            } catch (error) {
+              // The effect never produced a cleanup function, so release the
+              // subscription here if the initial mount was refused.
+              active = false
+              unsubscribe()
+              throw error
+            }
+            return () => {
+              active = false
+              unsubscribe()
+              unmountConsole()
+            }
+          }, `${BUNDLE_NAME}: sidebar console`)
         },
       }
     },

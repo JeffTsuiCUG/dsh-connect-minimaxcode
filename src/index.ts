@@ -1899,6 +1899,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // Hidden until it is switched on: the entry is a button in every
       // composer's tool row, and most people never generate from there.
       showGenerateDock: pluginState.showGenerateDock ?? false,
+      // Shown by default, as it was before it could be hidden. Turning it
+      // off removes the sidebar entry and its panel rather than leaving an
+      // empty console behind.
+      showPanel: pluginState.showPanel ?? true,
       imageDefaults: {
         aspectRatio: normalizeAspectRatio(pluginState.imageAspectRatio) ?? DEFAULT_IMAGE_ASPECT_RATIO,
         area: normalizeImageArea(pluginState.imageArea) ?? DEFAULT_IMAGE_AREA,
@@ -2148,6 +2152,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         pluginState = { ...pluginState, showGenerateDock }
         await writePluginState(pluginState)
         return { ok: true, showGenerateDock }
+      }
+      case 'panelVisible': {
+        // Another display choice, defaulting to on as it was before this
+        // switch existed. The client watches status and removes both sidebar
+        // registrations when it is turned off.
+        const showPanel = body.showPanel
+        if (typeof showPanel !== 'boolean') {
+          return { ok: false, error: 'showPanel 必须是布尔值' }
+        }
+        pluginState = { ...pluginState, showPanel }
+        await writePluginState(pluginState)
+        return { ok: true, showPanel }
       }
       case 'imageOptions': {
         const nextAspect = body.aspectRatio === undefined
