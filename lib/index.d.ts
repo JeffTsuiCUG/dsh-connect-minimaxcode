@@ -2080,6 +2080,15 @@ interface AccountClaimRecord {
    * answer that may lie (issue #18). Such a day is still a day to claim.
    */
   confirmed?: boolean;
+  /**
+   * Whether the upstream's own cycle says the day is taken.
+   *
+   * The cycle is the authority on whether a day is claimed — it is what the
+   * person's own card shows — and it may say so before the credit ledger has
+   * caught up with the points. Such a day is not claimed again, but it is
+   * not confirmed either, so the ledger is asked again later.
+   */
+  claimed?: boolean;
 }
 /** One account held beside the primary one, signed in with its own credential. */
 interface StoredAccount {
