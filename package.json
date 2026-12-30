@@ -2,7 +2,7 @@
   "name": "dsh-connect-minimaxcode",
   "displayName": "DSH Connect MiniMax Code",
   "description": "把本机已登录的 MiniMax Code 桌面 App 模型接入 DeepSeek Harness：零配置、Anthropic Messages 兼容、动态模型目录，并显示积分余额与到期 — bring MiniMax Code desktop app models into DSH with a dynamic model catalog and a credit balance with expiry details.",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "author": "JeffTsuiCUG",
   "contributors": [
     {
@@ -26,12 +26,40 @@
       "url": "https://github.com/lulunick"
     },
     {
-      "name": "raj601822-debug",
-      "url": "https://github.com/raj601822-debug"
+      "name": "zhaov2012",
+      "url": "https://github.com/zhaov2012"
+    },
+    {
+      "name": "brokenstring777",
+      "url": "https://github.com/brokenstring777"
     },
     {
       "name": "suizhuchen",
       "url": "https://github.com/suizhuchen"
+    },
+    {
+      "name": "coldwinter2",
+      "url": "https://github.com/coldwinter2"
+    },
+    {
+      "name": "xiangyu0",
+      "url": "https://github.com/xiangyu0"
+    },
+    {
+      "name": "gabrielzumbi789-wq",
+      "url": "https://github.com/gabrielzumbi789-wq"
+    },
+    {
+      "name": "lqyiwwx",
+      "url": "https://github.com/lqyiwwx"
+    },
+    {
+      "name": "ThomasOscar",
+      "url": "https://github.com/ThomasOscar"
+    },
+    {
+      "name": "henrya2",
+      "url": "https://github.com/henrya2"
     },
     {
       "name": "SpaceRelay",
