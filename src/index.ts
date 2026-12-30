@@ -59,6 +59,12 @@ import {
   startVideoTask,
   VIDEO_MODEL,
 } from './generation.ts'
+import {
+  MiniMaxWebFetchProvider,
+  MiniMaxWebSearchProvider,
+  type MiniMaxWebDeps,
+  type WebRuntimeFace,
+} from './web.ts'
 import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
 import { GRANT_WINDOW_MS, fetchCreditLots, grantAppeared } from './credits.ts'
 import { MINIMAX_GATEWAYS } from './auth.ts'
@@ -1903,6 +1909,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // off removes the sidebar entry and its panel rather than leaving an
       // empty console behind.
       showPanel: pluginState.showPanel ?? true,
+      // Which kind of generation the composer entry starts with. The picture
+      // is what the entry did before it could make videos, so it stays the
+      // default; the choice is remembered either way.
+      dockMode: pluginState.dockMode ?? 'image',
       imageDefaults: {
         aspectRatio: normalizeAspectRatio(pluginState.imageAspectRatio) ?? DEFAULT_IMAGE_ASPECT_RATIO,
         area: normalizeImageArea(pluginState.imageArea) ?? DEFAULT_IMAGE_AREA,
@@ -2164,6 +2174,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         pluginState = { ...pluginState, showPanel }
         await writePluginState(pluginState)
         return { ok: true, showPanel }
+      }
+      case 'dockMode': {
+        // The kind of generation the composer entry starts with. It is a
+        // display choice like the others: it spends nothing and changes
+        // nothing upstream, so it takes effect at once and is remembered.
+        const mode = body.mode
+        if (mode !== 'image' && mode !== 'video') {
+          return { ok: false, error: 'mode 必须是 image 或 video' }
+        }
+        pluginState = { ...pluginState, dockMode: mode }
+        await writePluginState(pluginState)
+        return { ok: true, dockMode: mode }
       }
       case 'imageOptions': {
         const nextAspect = body.aspectRatio === undefined
@@ -2597,6 +2619,32 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         }
       },
     }))
+  })
+
+  // Offer MiniMax's own search and page reading to the host's web seam.
+  //
+  // The `web` service is optional: a host that does not offer it simply never
+  // runs the callback, and the rest of the plugin is unaffected. The providers
+  // speak the gateway's agent-tool protocol with the same OAuth bearer the
+  // chat route uses, and they cost no plan credits — measured 2026-12-30: the
+  // credit pool was unchanged after three searches.
+  //
+  // The registration is disposed with this fiber, so a plugin that is
+  // unloaded takes its providers out of the host's picker with it.
+  ctx.inject(['web'], (webCtx: Context) => {
+    // The host's own `ctx.web` is typed by the host; the plugin declares the
+    // part it uses, so the registration stays readable without depending on
+    // the host's package.
+    const web = (webCtx as unknown as { web: WebRuntimeFace }).web
+    webCtx.effect(() => {
+      const deps: MiniMaxWebDeps = { token: resolveGatewayToken }
+      const disposeSearch = web.registerSearchProvider(new MiniMaxWebSearchProvider(deps))
+      const disposeFetch = web.registerFetchProvider(new MiniMaxWebFetchProvider(deps))
+      return () => {
+        disposeSearch()
+        disposeFetch()
+      }
+    })
   })
 
   // The check-in is a daily event that happens whether or not the card is

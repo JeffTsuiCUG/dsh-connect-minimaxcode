@@ -309,6 +309,8 @@ interface StatusDocument {
   showGenerateDock?: boolean
   /** Whether the console is registered in the sidebar. */
   showPanel?: boolean
+  /** Which kind of generation the composer entry starts with. */
+  dockMode?: 'image' | 'video'
   /** Active default aspect ratio and output area for direct image-model calls. */
   imageDefaults?: { aspectRatio: string; area: string }
   usageProfile?: {
@@ -457,6 +459,10 @@ interface GenerationFailure {
   /** Where this plugin's own stars live, for the page's Star link. */
   const REPO_STAR_URL = 'https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/stargazers'
   const POLL_INTERVAL_MS = 20_000
+  /** How often a running video task is asked for its result. */
+  const VIDEO_POLL_INTERVAL_MS = 10_000
+  /** How many times a video task is asked before the entry gives up. */
+  const VIDEO_POLL_ATTEMPTS = 60
   /**
    * The provider id the host side registers with `llm.registerAdapter`.
    *
@@ -637,6 +643,11 @@ interface GenerationFailure {
     generateNoPrompt: '当前会话不支持发送消息。',
     generateNoDraft: '当前会话不支持草稿附件。',
     generateNoInput: '输入框不接受附件。',
+    generateVideoOpen: '打开视频',
+    generateVideoCancel: '取消',
+    generateVideoCancelled: '已取消视频生成，任务仍在 MiniMax 侧继续。',
+    generateVideoTimeout: '视频生成超时，请到插件页查看结果。',
+    generateDockVideoHint: '视频不会发进对话，生成完成后在这里打开或下载。',
     imageOptionsTitle: 'H3 生图参数',
     imageOptionsLabel: '画幅 {aspect} · {area}',
     imageOptionsHint: '选定后即刻生效；也可在提示词里写 --ar 16:9 --2k --n 2 单次覆盖。',
@@ -840,6 +851,11 @@ interface GenerationFailure {
     generateNoPrompt: 'This session cannot send messages.',
     generateNoDraft: 'This session cannot hold draft attachments.',
     generateNoInput: 'The input box does not take attachments.',
+    generateVideoOpen: 'Open the video',
+    generateVideoCancel: 'Cancel',
+    generateVideoCancelled: 'Video generation cancelled; the task carries on at MiniMax.',
+    generateVideoTimeout: 'The video timed out; check the plugin page for the result.',
+    generateDockVideoHint: 'The video is not sent to the conversation; open or download it here.',
     imageOptionsTitle: 'H3 Image Options',
     imageOptionsLabel: 'Aspect {aspect} · {area}',
     imageOptionsHint: 'Applies immediately; override per prompt with --ar 16:9 --2k --n 2.',
@@ -1926,11 +1942,66 @@ interface GenerationFailure {
        * uses. A host that does not expose the session face simply gets the
        * message that says so, and the plugin page still offers the picture.
        */
+      /**
+       * The video choices that are valid right now.
+       *
+       * Which lengths, resolutions and ratios a video model accepts is the
+       * model's business, and the plan decides which models the account may
+       * use at all. A choice that belonged to the previous model stops being
+       * valid when either changes, so the value that is posted falls back to
+       * the first one still offered instead of a combination the endpoint
+       * would refuse.
+       *
+       * The plugin page and the composer entry share this one function, so
+       * the entry cannot offer a combination the page would not.
+       */
+      interface VideoChoice {
+        models: string[]
+        model: string
+        durations: number[]
+        resolutions: string[]
+        ratios: string[]
+        duration: number
+        resolution: string
+        ratio: string
+      }
+
+      function videoChoice(
+        options: StatusDocument['generation'] | undefined,
+        wanted: { model: string; duration: number; resolution: string; ratio: string },
+      ): VideoChoice {
+        const models = options?.videoModels ?? ['MiniMax-H3', 'MiniMax-H3-Max', 'MiniMax-Hailuo-2.3']
+        const model = models.includes(wanted.model) ? wanted.model : models[0]!
+        const limits = options?.videoModelOptions?.[model]
+        const durations = limits?.durations ?? options?.videoDurations ?? [5, 10]
+        const resolutions = limits?.resolutions ?? options?.videoResolutions ?? ['768P', '2K']
+        const resolution = resolutions.includes(wanted.resolution) ? wanted.resolution : resolutions[0]!
+        // `720P` accepts only the two wide ratios, so the list follows the
+        // resolution that will actually be posted.
+        const ratios = resolution === '720P'
+          ? ['16:9', '9:16']
+          : (limits?.ratios ?? options?.videoRatios ?? ['16:9', '9:16']).filter(option => option !== 'adaptive')
+        const ratio = ratios.includes(wanted.ratio) ? wanted.ratio : ratios[0]!
+        const duration = durations.includes(wanted.duration) ? wanted.duration : durations[0]!
+        return { models, model, durations, resolutions, ratios, duration, resolution, ratio }
+      }
+
+      /**
+       * The video runs the composer entry has started.
+       *
+       * A video takes a minute and a half, and the person who started it may
+       * close the entry while it is still running. The flag lives outside the
+       * component, because the button that cancels it is drawn by a later
+       * render than the one that started the run.
+       */
+      const dockRuns = new Map<string, { cancelled: boolean }>()
+
       function GenerateDock(props: SlotProps) {
         const t = props.t ?? ((key: string, params?: Record<string, unknown>) => {
           const template = zh[key] ?? key
           return template.replace(/\\{(\\w+)\\}/g, (_match, name: string) => String(params?.[name] ?? ''))
         })
+        const [status] = useStatus()
         const [open, setOpen] = React.useState(false)
         /**
          * The session the picture belongs to.
@@ -1979,6 +2050,57 @@ interface GenerationFailure {
         const [prompt, setPrompt] = React.useState('')
         const [busy, setBusy] = React.useState(false)
         const [note, setNote] = React.useState<Note | undefined>(undefined)
+        /**
+         * Which kind of generation the entry starts with.
+         *
+         * The picture is what the entry did before it could make videos, so
+         * it is the default. The choice is remembered, and it arrives with
+         * the status document.
+         */
+        const [mode, setMode] = React.useState<'image' | 'video'>('image')
+        const [modeChosen, setModeChosen] = React.useState(false)
+        const [videoModel, setVideoModel] = React.useState('')
+        const [duration, setDuration] = React.useState(5)
+        const [resolution, setResolution] = React.useState('2K')
+        const [ratio, setRatio] = React.useState('16:9')
+        const [video, setVideo] = React.useState<{ url: string } | undefined>(undefined)
+
+        const options = status?.generation
+        const choice = videoChoice(options, { model: videoModel, duration, resolution, ratio })
+
+        // The remembered choice arrives with the status. A choice made here
+        // wins over it, so a poll that is a moment behind cannot undo what
+        // the person just did.
+        React.useEffect(() => {
+          if (modeChosen) return
+          if (status?.dockMode !== undefined) setMode(status.dockMode)
+        }, [status?.dockMode, modeChosen])
+
+        /** The key a run of this entry is filed under. */
+        const runKey = (): string => sessionId() ?? 'no-session'
+
+        /** Stop waiting for a task that is still running upstream. */
+        const cancelRun = (): void => {
+          const run = dockRuns.get(runKey())
+          if (run !== undefined) run.cancelled = true
+        }
+
+        /** Switch between the two kinds of generation, and remember it. */
+        const switchMode = (next: 'image' | 'video'): void => {
+          setMode(next)
+          setModeChosen(true)
+          setNote(undefined)
+          setVideo(undefined)
+          void act('dockMode', { mode: next })
+        }
+
+        /** One of the small drop-downs the video mode offers. */
+        const select = (value: string, onChange: (next: string) => void, values: string[]) =>
+          h('select', {
+            value,
+            style: selectStyle,
+            onChange: (event: { target: { value: string } }) => onChange(event.target.value),
+          }, ...values.map(option => h('option', { key: option, value: option }, option)))
 
         /**
          * The session's own send path.
@@ -2174,6 +2296,69 @@ interface GenerationFailure {
           }
         }
 
+        /**
+         * Start a video and wait for it.
+         *
+         * A video is a task, not a picture: it takes a minute and a half, and
+         * it cannot be handed to the conversation as an attachment. So the
+         * entry waits for the result and offers it here — opened or
+         * downloaded — instead of pretending it is an image.
+         */
+        async function sendVideo(): Promise<void> {
+          const text = prompt.trim()
+          if (text === '') return
+          setBusy(true)
+          setNote(undefined)
+          setVideo(undefined)
+          const run = { cancelled: false }
+          dockRuns.set(runKey(), run)
+          try {
+            const response = await fetch(GENERATE_PATH, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({
+                kind: 'video',
+                prompt: text,
+                model: choice.model,
+                duration: choice.duration,
+                resolution: choice.resolution,
+                ratio: choice.ratio,
+              }),
+            })
+            const body = await response.json() as GenerationFailure & { ok?: boolean; taskId?: string }
+            if (body.ok !== true || body.taskId === undefined) {
+              setNote(generationNote(t, body))
+              return
+            }
+            // The task takes a minute and a half; the upstream is asked every
+            // ten seconds, the way its own documentation recommends.
+            for (let attempt = 0; attempt < VIDEO_POLL_ATTEMPTS; attempt += 1) {
+              await new Promise(resolve => setTimeout(resolve, VIDEO_POLL_INTERVAL_MS))
+              if (run.cancelled) {
+                setNote(t('generateVideoCancelled'))
+                return
+              }
+              const polled = await fetch(`${GENERATE_PATH}?taskId=${encodeURIComponent(body.taskId)}`)
+              const task = await polled.json() as GenerationFailure & { status?: string; url?: string }
+              if (task.url !== undefined) {
+                setVideo({ url: task.url })
+                setNote(undefined)
+                return
+              }
+              if (task.status !== undefined && /fail|cancel/i.test(task.status)) {
+                setNote(generationNote(t, task))
+                return
+              }
+            }
+            setNote(t('generateVideoTimeout'))
+          } catch {
+            setNote(t('generateFailed'))
+          } finally {
+            setBusy(false)
+            if (dockRuns.get(runKey()) === run) dockRuns.delete(runKey())
+          }
+        }
+
         if (!open) {
           return h('button', {
             type: 'button',
@@ -2183,6 +2368,19 @@ interface GenerationFailure {
           }, t('generateToChat'))
         }
         return h('div', { style: dockStyle, 'data-minimax-generate-dock': true },
+          h('div', { style: rowStyle },
+            h('button', {
+              type: 'button',
+              style: mode === 'image' ? tabActiveStyle : tabStyle,
+              'data-minimax-dock-mode': 'image',
+              onClick: () => { switchMode('image') },
+            }, t('generateImage')),
+            h('button', {
+              type: 'button',
+              style: mode === 'video' ? tabActiveStyle : tabStyle,
+              'data-minimax-dock-mode': 'video',
+              onClick: () => { switchMode('video') },
+            }, t('generateVideo'))),
           h('input', {
             value: prompt,
             placeholder: t('generatePrompt'),
@@ -2190,19 +2388,47 @@ interface GenerationFailure {
             disabled: busy,
             onChange: (event: { target: { value: string } }) => setPrompt(event.target.value),
           }),
-          h('button', {
-            type: 'button',
-            style: buttonStyle,
-            disabled: busy || prompt.trim() === '',
-            onClick: () => { void send() },
-          }, busy ? t('generateRunning') : t('generateRun')),
-          h('button', {
-            type: 'button',
-            style: buttonStyle,
-            disabled: busy,
-            onClick: () => { setOpen(false); setPrompt(''); setNote(undefined) },
-          }, '✕'),
+          mode === 'video'
+            ? h('div', { style: rowStyle, 'data-minimax-dock-video-options': true },
+              select(choice.model, next => setVideoModel(next), choice.models),
+              select(String(choice.duration), next => setDuration(Number(next)), choice.durations.map(String)),
+              select(choice.resolution, next => setResolution(next), choice.resolutions),
+              select(choice.ratio, next => setRatio(next), choice.ratios))
+            : null,
+          h('div', { style: rowStyle },
+            h('button', {
+              type: 'button',
+              style: buttonStyle,
+              disabled: busy || prompt.trim() === '',
+              onClick: () => { void (mode === 'video' ? sendVideo() : send()) },
+            }, busy ? (mode === 'video' ? t('generateVideoRunning') : t('generateRunning')) : t('generateRun')),
+            busy && mode === 'video'
+              ? h('button', {
+                type: 'button',
+                style: buttonStyle,
+                'data-minimax-dock-cancel': true,
+                onClick: () => { cancelRun() },
+              }, t('generateVideoCancel'))
+              : null,
+            h('button', {
+              type: 'button',
+              style: buttonStyle,
+              disabled: busy,
+              onClick: () => { setOpen(false); setPrompt(''); setNote(undefined) },
+            }, '✕')),
           note === undefined ? null : noteBlock(t, note),
+          h('div', { style: mutedStyle }, mode === 'video' ? t('generateDockVideoHint') : t('generateToChatHint')),
+          video === undefined
+            ? null
+            : h('div', { style: rowStyle, 'data-minimax-dock-video': true },
+              h('span', null, t('generateVideoDone')),
+              h('a', {
+                href: video.url,
+                target: '_blank',
+                rel: 'noreferrer',
+                style: linkStyle,
+              }, t('generateVideoOpen')),
+              h('a', { href: video.url, download: 'minimax-h3-video.mp4', style: linkStyle }, t('generateDownload'))),
         )
       }
 
@@ -2875,28 +3101,18 @@ interface GenerationFailure {
         // ratios, and which model an account may use at all is the plan's
         // decision. So the lists below follow the chosen model rather than a
         // single global set: offering a combination that is certain to be
-        // refused only spends the reader's time.
-        const videoModels = options?.videoModels ?? ['MiniMax-H3', 'MiniMax-H3-Max', 'MiniMax-Hailuo-2.3']
-        const videoModel = videoModelChosen === '' ? videoModels[0]! : videoModelChosen
-        const videoLimits = options?.videoModelOptions?.[videoModel]
-        const videoDurations = videoLimits?.durations ?? options?.videoDurations ?? [5, 10]
-        const videoResolutions = videoLimits?.resolutions ?? options?.videoResolutions ?? ['768P', '2K']
-        // A choice that belonged to the previous model (or to the previous
-        // resolution) stops being valid when either changes: `2K` is offered
-        // for `MiniMax-H3` and not for `MiniMax-H3-Max`. Rather than posting a
-        // combination the endpoint will refuse, the posted value falls back to
-        // the first one still offered, and the control shows what it sends.
-        const chosenDuration = videoDurations.includes(duration) ? duration : videoDurations[0]!
-        const chosenResolution = videoResolutions.includes(resolution) ? resolution : videoResolutions[0]!
-
-        // `720P` accepts only the two wide ratios, so the list follows the
-        // resolution that will actually be posted: the stored choice may have
-        // been narrowed away a moment ago, and reading it here would offer
-        // ratios that `720P` answers with "only supports ratio 16:9 or 9:16".
-        const videoRatios = chosenResolution === '720P'
-          ? ['16:9', '9:16']
-          : (videoLimits?.ratios ?? options?.videoRatios ?? ['16:9', '9:16']).filter(option => option !== 'adaptive')
-        const chosenRatio = videoRatios.includes(ratio) ? ratio : videoRatios[0]!
+        // refused only spends the reader's time. The composer entry asks the
+        // same question through the same function, so the two cannot drift
+        // apart.
+        const choice = videoChoice(options, { model: videoModelChosen, duration, resolution, ratio })
+        const videoModels = choice.models
+        const videoModel = choice.model
+        const videoDurations = choice.durations
+        const videoResolutions = choice.resolutions
+        const videoRatios = choice.ratios
+        const chosenDuration = choice.duration
+        const chosenResolution = choice.resolution
+        const chosenRatio = choice.ratio
 
         /** Ask for a picture; the answer carries the bytes inline. */
         async function makeImage(): Promise<void> {

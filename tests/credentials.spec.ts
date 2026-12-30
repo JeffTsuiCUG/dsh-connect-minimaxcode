@@ -175,4 +175,18 @@ describe('the state', () => {
     }, env)
     expect((await readPluginState(env)).showPanel).toBeUndefined()
   })
+
+  it('round-trips the composer entry\'s mode, and ignores a malformed one', async () => {
+    const env = { DSH_HOME: await home() } as NodeJS.ProcessEnv
+    // No saved mode means the default, which the status document supplies.
+    expect((await readPluginState(env)).dockMode).toBeUndefined()
+
+    await writePluginState({ schemaVersion: 1, autoCheckin: true, dockMode: 'video' }, env)
+    const saved = await readPluginState(env)
+    expect(saved.dockMode).toBe('video')
+    expect(saved.autoCheckin).toBe(true)
+
+    await writePluginState({ schemaVersion: 1, autoCheckin: false, dockMode: 'sound' as unknown as 'video' }, env)
+    expect((await readPluginState(env)).dockMode).toBeUndefined()
+  })
 })

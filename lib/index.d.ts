@@ -2003,6 +2003,14 @@ interface PluginState {
    * changes, and it takes effect on the next status read.
    */
   showPanel?: boolean;
+  /**
+   * Which kind of generation the composer entry starts with.
+   *
+   * `image` is the default, which is what the entry did before it could
+   * make videos. The choice is remembered, so the entry opens the way it was
+   * left: like the display switches above it changes nothing upstream.
+   */
+  dockMode?: 'image' | 'video';
   /** Preferred default aspect ratio for direct image-model calls. */
   imageAspectRatio?: string;
   /** Preferred default output area (`1K`/`2K`/`4K`) for direct image-model calls. */
@@ -2850,6 +2858,8 @@ interface StatusDocument {
   showGenerateDock?: boolean;
   /** Whether the console is registered in the sidebar. */
   showPanel?: boolean;
+  /** Which kind of generation the composer entry starts with. */
+  dockMode?: 'image' | 'video';
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: {
     aspectRatio: string;
@@ -2914,6 +2924,8 @@ interface StatusDeps {
   showGenerateDock?: boolean;
   /** Whether the console is registered in the sidebar. */
   showPanel?: boolean;
+  /** Which kind of generation the composer entry starts with. */
+  dockMode?: 'image' | 'video';
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: {
     aspectRatio: string;

@@ -477,6 +477,8 @@ export interface StatusDocument {
   showGenerateDock?: boolean
   /** Whether the console is registered in the sidebar. */
   showPanel?: boolean
+  /** Which kind of generation the composer entry starts with. */
+  dockMode?: 'image' | 'video'
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: { aspectRatio: string; area: string }
   /** The choices the generation endpoints offer. */
@@ -540,6 +542,8 @@ export interface StatusDeps {
   showGenerateDock?: boolean
   /** Whether the console is registered in the sidebar. */
   showPanel?: boolean
+  /** Which kind of generation the composer entry starts with. */
+  dockMode?: 'image' | 'video'
   /** Active default options for direct H3 image-model calls in the model picker. */
   imageDefaults?: { aspectRatio: string; area: string }
   /** The choices the generation endpoints offer. */
@@ -601,6 +605,7 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.showPill === undefined ? {} : { showPill: deps.showPill },
     ...deps.showGenerateDock === undefined ? {} : { showGenerateDock: deps.showGenerateDock },
     ...deps.showPanel === undefined ? {} : { showPanel: deps.showPanel },
+    ...deps.dockMode === undefined ? {} : { dockMode: deps.dockMode },
     ...deps.imageDefaults === undefined ? {} : { imageDefaults: deps.imageDefaults },
     ...deps.capability === undefined ? {} : { capability: deps.capability },
     ...deps.generation === undefined ? {} : { generation: deps.generation },

@@ -21,3 +21,6 @@ coverage/
 # Scratch: probe scripts written while reverse engineering the gateway, and the
 # tarball npm pack leaves behind.
 *.tgz
+
+# Local scratch for this machine: device ids and check logs.
+.local/

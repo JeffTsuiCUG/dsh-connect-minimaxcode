@@ -131,6 +131,21 @@ describe('the switch travels the whole way', () => {
     await post('dockVisible', { showGenerateDock: true })
     expect(JSON.parse(actionBody)).toEqual({ ok: true, showGenerateDock: true })
 
+    // The composer entry remembers which kind of generation it starts with.
+    // The picture is the default, because that is what the entry did before
+    // it could make videos.
+    expect((await read(status)).dockMode).toBe('image')
+    await post('dockMode', { mode: 'video' })
+    expect(JSON.parse(actionBody)).toEqual({ ok: true, dockMode: 'video' })
+    expect((await read(status)).dockMode).toBe('video')
+    // Anything else is refused, and the remembered choice is left alone.
+    await post('dockMode', { mode: 'sound' })
+    expect(JSON.parse(actionBody)).toEqual({ ok: false, error: 'mode 必须是 image 或 video' })
+    expect((await read(status)).dockMode).toBe('video')
+    await post('dockMode', { mode: 'image' })
+    expect(JSON.parse(actionBody)).toEqual({ ok: true, dockMode: 'image' })
+    expect((await read(status)).dockMode).toBe('image')
+
     // A missing or non-boolean sidebar choice is refused. It must not toggle
     // the console and must not erase a display choice already saved.
     for (const invalid of [{}, { showPanel: 'false' }, { showPanel: 0 }, { showPanel: null }]) {

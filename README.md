@@ -58,6 +58,7 @@
 - **能看图**：模型目录里声明了 `image` 输入模态的模型（`M4`、`M3`、`M3.1-Flash`）可以直接发图；图片由宿主的附件服务读成请求字节，插件只负责把持久化的附件引用接上去
 - **左侧栏控制台**：侧栏轨道里有一个图标，点开就能看到积分、套餐到期、额度窗口、消耗顺序开关、重置卡与签到 —— 内容与插件页一致，但不放生图表单（生图属于对话或插件页）；宿主没有布局服务时它不出现，其余功能照旧
 - **顾问模式**：桌面 App 的「顾问」在这里也是主模型**按需调用**的零参数工具 —— 整段对话交给更强的模型，答案作为工具结果回来。默认咨询 `MiniMax-M4`、跑 `high` 思考档；默认**关闭**，在 profile 的 patch 配置里写 `advisor: true` 或设 `DSH_MINIMAXCODE_ADVISOR=1` 才挂上
+- **网页搜索与网页读取**：MiniMax 自带的搜索与网页读取被注册进宿主的「网络」能力里 —— 宿主自带搜索打不开的站点，MCP 网关那边能打开；**不扣积分**（实测三次搜索后额度池未变）
 
 ## 前置条件
 
@@ -130,7 +131,7 @@ dsh plugin --profile desktop add dsh-connect-minimaxcode
 > **想立刻用上积分余额与到期提示**，请锁版本安装 —— pnpm 11 默认 `minimumReleaseAge` 为 1440 分钟，新版本发布后 24 小时内不带版本号的安装会解析到**较早的版本**（当前会落到 0.2.x，而积分功能是 0.3.0 才有的）：
 >
 > ```bash
-> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.21.0
+> dsh plugin --profile desktop add dsh-connect-minimaxcode@0.22.0
 > ```
 
 Web profile 把 `--profile desktop` 换成 `--profile web`。
@@ -139,7 +140,7 @@ Web profile 把 `--profile desktop` 换成 `--profile web`。
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.21.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.22.0.tgz
 ```
 > 桌面版的 profile 由 Electron 应用独占，若 `dsh` 命令不在 PATH 中，请使用 DSH 应用自带的载体 CLI（路径随安装位置而变，例如 `<DSH安装目录>\resources\runtime\cli\bin\dsh.cmd`）。
 
@@ -501,6 +502,25 @@ POST https://code.minimax.cn/mavis/api/v1/mcp/query_video_generation    # 轮询
 
 图片进对话是可行的：宿主公开了 `ctx.attachments.admitPromptContent()`，插件可以独立完成「生成 → 落库 → 拿到持久引用」；但附件入口是浏览器 `File` 上传，**没有附件库**可供挑选，因此要进对话仍需作为下一轮 prompt 的一部分提交。这一步已由 0.6.1 完成（见下）。
 
+### 网页搜索与网页读取（MiniMax 自带）
+
+宿主有一套自己的「网络」能力（`ctx.web`）：**搜索**与**网页读取**各有一个提供商，可以按模型路由挑，也可以显式指定。插件把 MiniMax 桌面 App 自己用的那两个工具注册了进去 —— 用的还是同一套登录态与同一座网关：
+
+```
+POST https://code.minimax.cn/mavis/api/v1/mcp/web_search   # 搜索
+POST https://code.minimax.cn/mavis/api/v1/mcp/web_fetch    # 读取网页
+```
+
+鉴权与生图走同一条路：桌面登录态的 OAuth 令牌（`Authorization: Bearer …`）加 `User-Agent: MiniMaxAgent`，不需要额外配置任何密钥。
+
+**不扣积分。** 实测（2026-12-30）：连续三次搜索前后，额度窗口与积分余额都没有变化 —— 搜索与网页读取走的是 agent-tool 网关的免费能力，不是生成那条计费链路。
+
+**怎么用**：宿主设置里的「**网页搜索与获取设置**」（英文界面：Web search and fetch settings）可以分别选搜索提供商与网页读取提供商，选 `MiniMax Web Search` / `MiniMax Web Fetch` 即可。留空也行，但要看宿主的规则：没有指定时，DeepSeek 路由偏好 `deepseek-official`、其它路由偏好 `deepseek-search-api`，**只有恰好一个可用提供商**时才会自动用它。所以若宿主自带的 DeepSeek 搜索也在，要用 MiniMax 就得显式选它。
+
+**返回什么**：搜索给出标题、链接与摘要（摘要最长 2000 字）；网页读取给出正文纯文本。宿主自己的工具层会把它们转成模型能引用的来源。
+
+**局限**：这是**宿主提供 `web` 服务时**才有的能力；宿主没有该服务时插件照常加载，其余功能不变。两条链路都走国内网关，因此只对国内版账号成立。
+
 ### 关于续期
 
 OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只读不写**：它读 `auth.json`，并读同目录的 `auth-state.json`（3.1.23 起 App 用它记录当前登录的 `generation`、`status`、`storeKind`）判断这份凭据是否仍属于 App 当前那次登录。插件**不会**发起登录、不会登出。写入只发生在你自己点了按钮之后：切换两个积分开关，或消费一张你选中的重置卡。
@@ -538,6 +558,31 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
+
+### 0.22.0（2026-12-30）
+
+> 版本号是 **minor**：三项用户可见的新能力 —— 输入框里的「生成」入口支持**图片与视频两种模式**（并记住上次的选择）、侧栏控制台可以**彻底关掉**、MiniMax 自带的**网页搜索与网页读取**注册进了宿主的网络能力。`status` 文档新增 `dockMode` 字段，`action` 路由新增 `dockMode` 动作；其余字段与配置键的含义不变。
+>
+> **刻意没做**：没有把宿主的默认搜索提供商改成 MiniMax（宿主的这项配置没有公开 API，插件改不了，只能由你在设置里选）；视频仍然只能生成后自己打开或下载（宿主至今没有视频内容块，没有能承载它的通道）；侧栏控制台**默认仍然是开的**（关掉后可以再打开）。
+
+#### 输入框的生成入口可以切到视频了（issue #27）
+
+- 入口里多了一对「图片 / 视频」切换标签，默认是**图片**（也就是这个入口原本做的事），切换后**记住**你的选择 —— 下次打开还是你上次用的那个。记住的地方是插件自己的状态文件，随状态文档一起回来，所以刷新页面也不会丢。
+- 视频模式沿用**插件页已有的那套约束**：模型、时长、分辨率、画幅都按所选模型各自可用的范围列出，选了超出范围的旧值会自动退回合法值。
+- 视频**不送进对话**（宿主没有视频内容块），而是在入口里等结果，完成后给出**打开 / 下载**链接；等待期间可以**取消**，失败、取消、超时各有各的提示，不会都笼统地报「失败」。
+- 图片模式的行为一字未改：仍然生成完直接发进对话。
+
+#### 侧栏控制台可以彻底关掉（issue #26，[#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)，SpaceRelay）
+
+- 之前插件页上有一个「显示侧栏控制台」的开关，但侧栏轨道里的那个图标**关不掉** —— 开关只管面板内容，不管轨道图标。现在两者一起：关掉时侧栏轨道里不再有这个图标，控制台正在打开的话会同时收起，不留空按钮或占位。
+- 默认仍然是**显示**的，行为与旧版一致。
+
+#### MiniMax 自带的网页搜索与网页读取进了宿主（issue #22）
+
+- 宿主有一套「网络」能力（`ctx.web`），搜索与网页读取各有一个提供商。插件把 MiniMax 桌面 App 自己用的那两个 MCP 工具注册了进去，用的是同一套 OAuth 登录态与同一座网关。
+- **不扣积分**：实测三次搜索前后额度窗口与积分余额都没变。
+- 搜索给出标题、链接与摘要，网页读取给出正文；宿主自己的工具层会把它们转成模型能引用的来源。
+- 怎么用见上面「网页搜索与网页读取」那一节 —— 在宿主的「网页搜索与获取设置」里选 `MiniMax Web Search` / `MiniMax Web Fetch`。
 
 ### 0.21.0（2026-12-30）
 
@@ -1292,7 +1337,7 @@ dsh plugin --profile desktop add dsh-qoder-connect
 - **[raj601822-debug](https://github.com/raj601822-debug)** —— 一个人带来两处改动（[#8](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/8)、[#9](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/9)）：先让 H3 的生图模型真正出现在宿主的模型选择器里 —— 用一个只走生图分支的 `LlmAdapter` 把 `MiniMax-H3-Image` 与 `MiniMax-H3-Image-Highspeed` 桥接成可选模型，让「聊到一半切模型出图」成为可能；提示词只取 `source.kind === 'user'` 的消息并剥掉宿主注入块，同时对 `purpose: 'session-title' | 'compaction'` 的调用直接返回而不去打上游，避免改名与压缩白扣生成次数。声明 1,000,000 的上下文窗口看起来离谱，其实是被 `compaction-basic` 逼的：它的触发阈值是 `min(W × 0.8, W − O − 65536)`，小窗口会算出负数、让宿主一开局就要压缩。此外加了输入框里的画幅与清晰度胶囊（`--ar 16:9`、`--1k|--2k|--4k`、`--n 2` 这类内联指令也认），设置存在 `~/.dsh/.minimaxcode-state.json`。该功能成为 0.8.0。随后修掉插件页整页卸载的崩溃，并带来左侧栏控制台：他把带 state 的子块从「函数调用」改成「组件」、把 hook 全部提到渲染分支之前，页面在数据到达后不再被卸载（签到卡片因此回来）；同时加了侧栏轨道图标与控制台面板，面板复用同一份状态与动作通道。该修复与功能成为 0.12.0。
 - **[zhaov2012](https://github.com/zhaov2012)** —— 报告了「更新之后签到功能没有了」（[#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)）：0.11.0 之后插件页在数据到达的那次渲染里整页被 React 卸载，签到卡片随之消失，看起来像功能被删掉了。这条报告把一个「以为功能没了」的问题还原成 hook 顺序的崩溃，修复成为 0.12.0。
 - **[suizhuchen](https://github.com/suizhuchen)** —— 让插件自己的状态文件在被 Windows 锁住时也能写下去（[#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)）：状态落盘用「写临时文件 → rename」，而临时文件名是固定的 —— 两个写者共用同一个文件时，一个把临时文件 rename 走，另一个的 rename 就以 `ENOENT` 失败；目标文件正被别的程序占用时也会失败。这类失败此前会让一次写盘变成一次崩溃，现在按可恢复的方式处理。该修复成为 0.20.0。
-- **[SpaceRelay](https://github.com/SpaceRelay)** —— 带来三处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)）—— 旧令牌迟到的 401 曾把刚续期好的凭据吊销掉，这正是「额度不更新、模型调用全失败」的根因；让积分胶囊跟着**实际生效的** provider 显示（[#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)）；并在 #19 下留言，独立验证过被锁文件的重试路径。#21 与 #25 成为 0.20.0。
+- **[SpaceRelay](https://github.com/SpaceRelay)** —— 带来四处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)）—— 旧令牌迟到的 401 曾把刚续期好的凭据吊销掉，这正是「额度不更新、模型调用全失败」的根因；让积分胶囊跟着**实际生效的** provider 显示（[#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)）；让侧栏控制台**可以彻底关掉**（[#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)）—— 此前插件页上的开关只管面板内容，侧栏轨道里的图标仍然关不掉，现在图标与面板一起收起，不留空位；并在 #19 下留言，独立验证过被锁文件的重试路径。#21 与 #25 成为 0.20.0，#28 成为 0.22.0。
 - 插件作者：**[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## 致谢

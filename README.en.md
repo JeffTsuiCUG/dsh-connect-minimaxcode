@@ -58,6 +58,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **Image input**: models whose catalog entry declares the `image` input modality (`M4`, `M3`, `M3.1-Flash`) take pictures directly; the host's attachment service reads the image into request bytes, and the plugin only has to connect the durable reference to it
 - **A sidebar console**: an icon in the sidebar rail opens the credit balance, plan expiry, limit windows, spending-order flags, reset cards and check-in — the same information as the plugin page, without the generation form (a generation belongs in the conversation or on the plugin page); on a host without the layout service it simply does not appear, and everything else is unchanged
 - **Advisor mode**: the desktop app's advisor is here too, a zero-parameter tool the main model calls at its own discretion — the whole conversation goes to a stronger model and the advice comes back as the tool's result. It consults `MiniMax-M4` at `high` effort by default; it is **off** unless asked for, with `advisor: true` in a profile's patch config or `DSH_MINIMAXCODE_ADVISOR=1`
+- **Web search and page reading**: MiniMax's own search and page reading are registered into the host's web capability — sites the host's own search cannot open are reachable through the MCP gateway; **no credits are spent** (measured: the allowance was unchanged after three searches)
 
 ## Prerequisites
 
@@ -133,7 +134,7 @@ For the Web profile, replace `--profile desktop` with `--profile web`.
 
 ```bash
 pnpm pack
-dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.21.0.tgz
+dsh plugin --profile desktop add ./dsh-connect-minimaxcode-0.22.0.tgz
 ```
 > The desktop profile is owned exclusively by the Electron app. If the `dsh` command is not on your PATH, use the carrier CLI bundled with the DSH app (the path depends on the install location, for example `<DSH install dir>\resources\runtime\cli\bin\dsh.cmd`).
 
@@ -549,6 +550,43 @@ browser `File` upload and there is **no attachment library** to pick from,
 so it still has to travel as part of the next prompt. That last hop is
 done in 0.6.1 (see below).
 
+### Web search and page reading (MiniMax's own)
+
+The host has a web capability of its own (`ctx.web`): one provider for
+**search** and one for **page reading**, chosen per model route or named
+explicitly. The plugin registers the two tools the MiniMax desktop app itself
+uses — over the same login state and the same gateway:
+
+```
+POST https://code.minimax.cn/mavis/api/v1/mcp/web_search   # search
+POST https://code.minimax.cn/mavis/api/v1/mcp/web_fetch    # read a page
+```
+
+The credential is the same one the generation path uses: the desktop app's
+OAuth token (`Authorization: Bearer …`) plus `User-Agent: MiniMaxAgent`. No
+extra key to configure.
+
+**No credits are spent.** Measured on 2026-12-30: the allowance window and the
+credit balance were both unchanged after three searches — search and page
+reading are free capabilities of the agent-tool gateway, not the metered
+generation path.
+
+**How to use it**: the host's settings page "**Web search and fetch
+settings**" lets you pick the search provider and the page-reading provider;
+choose `MiniMax Web Search` / `MiniMax Web Fetch`. Leaving them empty also
+works, but the host's rule applies: with nothing configured, DeepSeek routes
+prefer `deepseek-official` and other routes prefer `deepseek-search-api`, and
+a provider is only picked automatically when exactly one is usable. So if the
+host's own DeepSeek search is registered as well, name MiniMax explicitly.
+
+**What comes back**: a title, a link and a snippet for each search hit
+(snippets up to 2000 characters), and the page text for a fetch. The host's own
+tool layer turns those into sources the model can cite.
+
+**Limits**: this exists **when the host offers the `web` service**. Without it
+the plugin still loads and everything else is unchanged. Both paths go to the
+China gateway, so they apply to China-region accounts only.
+
 ### About token refresh
 
 The OAuth token is valid for about an hour and **the desktop app renews it itself**. The plugin is **read-only** here: it reads `auth.json`, and reads the `auth-state.json` beside it (since 3.1.23 the app records the current login's `generation`, `status` and `storeKind` there) to judge whether that credential still belongs to the app's current login. The plugin never starts a login and never signs out. It writes only after you press a button yourself: switching either credit flag, or spending a reset card you picked.
@@ -586,6 +624,50 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.22.0 (2026-12-30)
+
+> The version is **minor**: three user-visible capabilities — the composer's "generate" entry now has an **image and a video mode** (and remembers which one you picked), the sidebar console can be **switched off completely**, and MiniMax's own **web search and page reading** are registered into the host's web capability. The `status` document gains a `dockMode` field and the `action` route a `dockMode` action; the meaning of every other field and configuration key is unchanged.
+>
+> **Deliberately not done**: the host's default search provider is not changed to MiniMax (the host keeps that setting private — the plugin cannot write it, so you name it in the settings); a video is still only generated, opened and downloaded (the host still has no video content block to carry one); the sidebar console is **still on by default** (you can switch it back on).
+
+#### The composer's generate entry can switch to video (issue #27)
+
+- The entry gained a pair of "picture / video" tabs. **Picture** is the default —
+  it is what the entry did before it could make videos — and the choice is
+  **remembered**: it lives in the plugin's own state file and arrives with the
+  status document, so a page reload does not lose it.
+- Video mode reuses **the constraints the plugin page already has**: model,
+  duration, resolution and ratio are listed per model, and a stored value that
+  the chosen model does not allow falls back to a legal one.
+- A video is **not sent into the conversation** (the host has no video content
+  block); the entry waits for the result and offers an **open / download**
+  link. You can **cancel** while it runs, and a failure, a cancellation and a
+  timeout each say their own thing instead of all reporting "failed".
+- The picture mode is unchanged: it still generates and sends the picture
+  straight into the conversation.
+
+#### The sidebar console can be switched off completely (issue #26, [#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28), SpaceRelay)
+
+- The plugin page had a "show the sidebar console" switch, but the icon in the
+  sidebar rail **could not be switched off** — the switch only governed the
+  panel's content. Now both go together: switching it off removes the icon
+  from the rail and closes the console if it was open, leaving no empty button
+  or placeholder behind.
+- It is still **shown** by default, exactly as before.
+
+#### MiniMax's own web search and page reading reach the host (issue #22)
+
+- The host has a web capability (`ctx.web`) with one provider for search and
+  one for page reading. The plugin registers the two MCP tools the MiniMax
+  desktop app uses, over the same OAuth login state and the same gateway.
+- **No credits are spent**: the allowance window and the credit balance were
+  both unchanged after three searches.
+- A search gives a title, a link and a snippet; a fetch gives the page text.
+  The host's own tool layer turns them into sources the model can cite.
+- How to use it is in the "Web search and page reading" section above — pick
+  `MiniMax Web Search` / `MiniMax Web Fetch` in the host's web search and fetch
+  settings.
 
 ### 0.21.0 (2026-12-30)
 
@@ -1529,7 +1611,7 @@ Fixing it yourself is even better — just open the PR. The format does not matt
 - **[raj601822-debug](https://github.com/raj601822-debug)** — two changes from one person ([#8](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/8), [#9](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/9)): first, made the H3 picture models actually show up in the host's model picker — an `LlmAdapter` that only serves the picture path bridges `MiniMax-H3-Image` and `MiniMax-H3-Image-Highspeed` into the selector, which is what makes "switch models mid-conversation and draw something" possible. The prompt is taken only from messages whose `source.kind === 'user'`, with the host's injected blocks stripped, and calls that arrive with `purpose: 'session-title' | 'compaction'` answer locally instead of reaching the upstream, so titling and compaction do not spend a generation. The declared 1,000,000-token window looks absurd but is forced by `compaction-basic`, whose trigger is `min(W × 0.8, W − O − 65536)` — a small window makes that negative and the host would ask to compact from the very first turn. He also added the aspect-ratio and resolution pill in the composer (inline `--ar 16:9`, `--1k|--2k|--4k` and `--n 2` are recognised too), with the choice stored in `~/.dsh/.minimaxcode-state.json`. It became 0.8.0. Then he fixed the crash that unmounted the plugin page and brought the sidebar console: he turned the stateful sub-blocks from function calls into components and lifted every hook above the render branches, so the page is no longer unmounted once the data arrives (and the check-in card comes back with it); he also added the sidebar rail icon and the console panel, which reuses the same state and the same action path. The fix and the feature became 0.12.0.
 - **[zhaov2012](https://github.com/zhaov2012)** — reported "the check-in feature is gone after the update" ([#10](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/10)): from 0.11.0 on, the plugin page was unmounted by React on the render where the data arrives, and the check-in card went with it, which looks exactly like a removed feature. The report turned a "the feature is gone" symptom back into a hook-order crash; the fix became 0.12.0.
 - **[suizhuchen](https://github.com/suizhuchen)** — made the plugin's own state file survive a target that Windows holds ([#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)): the state is written as "write a temporary file → rename", and the temporary file's name was fixed — two writers sharing one file meant that the second rename failed with `ENOENT` after the first renamed it away, and a target file held by another program failed as well. Such a failure used to turn one write into one crash; it is now handled recoverably. The fix became 0.20.0.
-- **[SpaceRelay](https://github.com/SpaceRelay)** — three changes: **serialising** credential renewal and ignoring stale authentication failures ([#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)) — a late 401 from an old token used to revoke the credential that had just been renewed, which is the root cause of "the balance does not update and every model call fails"; making the balance pill follow the provider that is **actually in effect** ([#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)); and, in a comment under #19, independently verifying the retry path for a locked file. #21 and #25 became 0.20.0.
+- **[SpaceRelay](https://github.com/SpaceRelay)** — four changes: **serialising** credential renewal and ignoring stale authentication failures ([#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)) — a late 401 from an old token used to revoke the credential that had just been renewed, which is the root cause of "the balance does not update and every model call fails"; making the balance pill follow the provider that is **actually in effect** ([#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)); making the sidebar console **switch off completely** ([#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)) — the switch on the plugin page used to govern only the panel's content while the icon in the rail stayed, now the icon and the panel go together and leave no empty slot; and, in a comment under #19, independently verifying the retry path for a locked file. #21 and #25 became 0.20.0, #28 became 0.22.0.
 - Plugin author: **[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## Acknowledgements

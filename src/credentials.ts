@@ -113,6 +113,14 @@ export interface PluginState {
    * changes, and it takes effect on the next status read.
    */
   showPanel?: boolean
+  /**
+   * Which kind of generation the composer entry starts with.
+   *
+   * `image` is the default, which is what the entry did before it could
+   * make videos. The choice is remembered, so the entry opens the way it was
+   * left: like the display switches above it changes nothing upstream.
+   */
+  dockMode?: 'image' | 'video'
   /** Preferred default aspect ratio for direct image-model calls. */
   imageAspectRatio?: string
   /** Preferred default output area (`1K`/`2K`/`4K`) for direct image-model calls. */
@@ -583,6 +591,7 @@ export async function readPluginState(env: NodeJS.ProcessEnv = process.env): Pro
     ...(typeof record.showPill === 'boolean' ? { showPill: record.showPill } : {}),
     ...(typeof record.showGenerateDock === 'boolean' ? { showGenerateDock: record.showGenerateDock } : {}),
     ...(typeof record.showPanel === 'boolean' ? { showPanel: record.showPanel } : {}),
+    ...(record.dockMode === 'image' || record.dockMode === 'video' ? { dockMode: record.dockMode } : {}),
     ...(typeof record.imageAspectRatio === 'string' && record.imageAspectRatio.length > 0
       ? { imageAspectRatio: record.imageAspectRatio }
       : {}),
