@@ -122,7 +122,13 @@ function loadClient(options: LoadOptions = {}): Loaded {
           answer = options.video ?? { ok: true, kind: 'video', status: 'Success', url: VIDEO_URL }
         }
       } else if (target.includes('/action')) {
-        answer = { ok: true }
+        // Answer like the real route: a successful display action echoes the
+        // stored field. The client confirms a save against that value before
+        // it replaces the last confirmed choice.
+        const stored = body === undefined ? {} : JSON.parse(body) as Record<string, unknown>
+        answer = target.includes('action=dockMode')
+          ? { ok: true, dockMode: stored.mode }
+          : { ok: true, ...stored }
       } else {
         answer = options.status ?? STATUS
       }
@@ -289,10 +295,8 @@ describe('the video mode of the composer entry', () => {
 
     clickables(renderDeep(harness, dock.component, props))[0]!.props.onClick!()
     // The remembered choice arrives with the status, which is read
-    // asynchronously: the entry fills in a moment after it opens.
+    // asynchronously: the preferences store adopts it when it lands.
     await settle()
-    // The choice is applied by an effect, so it shows up in the render after
-    // the one that read it.
     renderDeep(harness, dock.component, props)
     const tree = JSON.stringify(renderDeep(harness, dock.component, props))
     // The choice was remembered, so the video's options are waiting.

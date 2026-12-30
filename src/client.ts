@@ -944,6 +944,189 @@ interface GenerationFailure {
       }
 
       /**
+       * Display choices: saved by the server, remembered by the browser, and
+       * applied at once.
+       *
+       * The status response is the authority on what is saved. A person should not
+       * have to wait for a round trip to see a switch move, nor see it jump back
+       * because an older poll answered late. Only these four display values are
+       * cached; no account data, tokens, or generated content goes to localStorage.
+       * Each save is queued so two quick changes cannot overwrite each other on disk.
+       */
+      interface DisplayPreferences {
+        showPill: boolean
+        showGenerateDock: boolean
+        showPanel: boolean
+        dockMode: 'image' | 'video'
+      }
+      const DEFAULT_DISPLAY_PREFERENCES: DisplayPreferences = {
+        showPill: true,
+        showGenerateDock: false,
+        showPanel: true,
+        dockMode: 'image',
+      }
+      const DISPLAY_PREFERENCES_KEY = `${BUNDLE_NAME}: display-preferences`
+      type DisplayPreferenceKey = keyof DisplayPreferences
+      type PendingDisplayPreference = {
+        [K in DisplayPreferenceKey]: {
+          key: K
+          desired: DisplayPreferences[K]
+          resolve: (answer: Record<string, unknown>) => void
+        }
+      }[DisplayPreferenceKey]
+      const DISPLAY_PREFERENCES_ACTIONS: Record<DisplayPreferenceKey, string> = {
+        showPill: 'pillVisible',
+        showGenerateDock: 'dockVisible',
+        showPanel: 'panelVisible',
+        dockMode: 'dockMode',
+      }
+
+      function sameDisplayPreferences(left: DisplayPreferences, right: DisplayPreferences): boolean {
+        return left.showPill === right.showPill
+          && left.showGenerateDock === right.showGenerateDock
+          && left.showPanel === right.showPanel
+          && left.dockMode === right.dockMode
+      }
+
+      function displayPreferenceBody(key: DisplayPreferenceKey, value: DisplayPreferences[DisplayPreferenceKey]): Record<string, unknown> {
+        // The server's dockMode action takes { mode }, while the three switches
+        // take an object keyed by their own field name.
+        return key === 'dockMode' ? { mode: value } : { [key]: value }
+      }
+
+      function readCachedDisplayPreferences(): DisplayPreferences {
+        const preferences = { ...DEFAULT_DISPLAY_PREFERENCES }
+        try {
+          const stored = globalThis.localStorage.getItem(DISPLAY_PREFERENCES_KEY)
+          if (stored === null) return preferences
+          const parsed: unknown = JSON.parse(stored)
+          if (typeof parsed !== 'object' || parsed === null) return preferences
+          const value = parsed as Record<string, unknown>
+          if (typeof value.showPill === 'boolean') preferences.showPill = value.showPill
+          if (typeof value.showGenerateDock === 'boolean') preferences.showGenerateDock = value.showGenerateDock
+          if (typeof value.showPanel === 'boolean') preferences.showPanel = value.showPanel
+          if (value.dockMode === 'image' || value.dockMode === 'video') preferences.dockMode = value.dockMode
+        } catch {
+          // Storage can be unavailable or contain an old, malformed value. Defaults are safe.
+        }
+        return preferences
+      }
+
+      function writeCachedDisplayPreferences(preferences: DisplayPreferences): void {
+        try {
+          globalThis.localStorage.setItem(DISPLAY_PREFERENCES_KEY, JSON.stringify(preferences))
+        } catch {
+          // The server still remembers the choice if this browser refuses storage.
+        }
+      }
+
+      function setPreferenceValue(target: DisplayPreferences, key: DisplayPreferenceKey, value: unknown): void {
+        switch (key) {
+          case 'showPill': if (typeof value === 'boolean') target.showPill = value; break
+          case 'showGenerateDock': if (typeof value === 'boolean') target.showGenerateDock = value; break
+          case 'showPanel': if (typeof value === 'boolean') target.showPanel = value; break
+          case 'dockMode': if (value === 'image' || value === 'video') target.dockMode = value; break
+        }
+      }
+
+      let confirmedPreferences = readCachedDisplayPreferences()
+      let effectivePreferences: DisplayPreferences = { ...confirmedPreferences }
+      const preferenceListeners = new Set<() => void>()
+      const pendingPreferences = new Map<DisplayPreferenceKey, PendingDisplayPreference>()
+      const preferenceVersions: Record<DisplayPreferenceKey, number> = {
+        showPill: 0, showGenerateDock: 0, showPanel: 0, dockMode: 0,
+      }
+      let savingPreference = false
+      let loadSequence = 0
+
+      function publishPreferences(): void {
+        const next = { ...confirmedPreferences }
+        for (const pending of pendingPreferences.values()) setPreferenceValue(next, pending.key, pending.desired)
+        if (sameDisplayPreferences(next, effectivePreferences)) return
+        effectivePreferences = next
+        for (const listener of [...preferenceListeners]) listener()
+      }
+
+      /** Record a value the server has accepted; this is the only place the browser cache is written. */
+      function commitConfirmedPreference(key: DisplayPreferenceKey, value: unknown): boolean {
+        const next = { ...confirmedPreferences }
+        setPreferenceValue(next, key, value)
+        if (sameDisplayPreferences(next, confirmedPreferences)) return false
+        confirmedPreferences = next
+        writeCachedDisplayPreferences(confirmedPreferences)
+        return true
+      }
+
+      function saveDisplayPreference<K extends DisplayPreferenceKey>(key: K, value: DisplayPreferences[K]): Promise<Record<string, unknown>> {
+        if (effectivePreferences[key] === value) return Promise.resolve({ ok: true, [key]: value })
+        return new Promise(resolve => {
+          const previous = pendingPreferences.get(key)
+          pendingPreferences.set(key, { key, desired: value, resolve } as PendingDisplayPreference)
+          // A newer choice owns the key now; settle the replaced waiter as
+          // superseded so an older control never waits forever for a failure
+          // that can no longer decide what is drawn.
+          previous?.resolve({ ok: true, superseded: true })
+          preferenceVersions[key] += 1
+          publishPreferences()
+          void drainDisplayPreferences()
+        })
+      }
+
+      /** One action at a time, each writing the latest intent for its own key. */
+      async function drainDisplayPreferences(): Promise<void> {
+        if (savingPreference) return
+        savingPreference = true
+        try {
+          for (;;) {
+            const next = pendingPreferences.values().next().value as PendingDisplayPreference | undefined
+            if (next === undefined) break
+            const { key, desired } = next
+            let answer: Record<string, unknown>
+            try {
+              answer = await act(DISPLAY_PREFERENCES_ACTIONS[key], displayPreferenceBody(key, desired))
+            } catch {
+              answer = { ok: false, reason: 'network' }
+            }
+            const latest = pendingPreferences.get(key)
+            if (answer.ok === true && answer[key] === desired) {
+              commitConfirmedPreference(key, desired)
+              preferenceVersions[key] += 1
+              // If the latest intent is the same value, this confirmation satisfies it too.
+              if (latest !== undefined && latest.desired === desired) {
+                pendingPreferences.delete(key)
+                if (latest !== next) latest.resolve(answer)
+              }
+              publishPreferences()
+              next.resolve(answer)
+            } else if (latest === undefined || latest === next) {
+              // Nothing newer is waiting: fall back to the last value the server confirmed.
+              if (latest === next) pendingPreferences.delete(key)
+              preferenceVersions[key] += 1
+              publishPreferences()
+              next.resolve(answer)
+            } else {
+              // A newer intent owns what is drawn now. Its failure will decide the rollback.
+              next.resolve({ ok: true, superseded: true })
+            }
+          }
+        } finally {
+          savingPreference = false
+        }
+      }
+
+      function subscribeDisplayPreferences(listener: () => void): () => void {
+        preferenceListeners.add(listener)
+        return () => { preferenceListeners.delete(listener) }
+      }
+
+      function getDisplayPreferences(): DisplayPreferences { return effectivePreferences }
+
+      /** Read display choices through React's external store so every changed preference redraws its surfaces. */
+      function useDisplayPreferences(): DisplayPreferences {
+        return React.useSyncExternalStore(subscribeDisplayPreferences, getDisplayPreferences, getDisplayPreferences)
+      }
+
+      /**
        * The shared status store.
        *
        * One ticker serves every surface, so a second surface costs no extra
@@ -955,12 +1138,38 @@ interface GenerationFailure {
       let timer: ReturnType<typeof setInterval> | undefined
 
       async function load(): Promise<void> {
+        const request = ++loadSequence
+        const versionsAtStart = { ...preferenceVersions }
         try {
           const response = await fetch(STATUS_PATH, { headers: { accept: 'application/json' } })
           if (!response.ok) return
           const document = await response.json() as StatusDocument
+          // A slower poll that started before a newer one has nothing to add.
+          if (request !== loadSequence) return
+          const offered: DisplayPreferences = {
+            showPill: document.showPill !== false,
+            showGenerateDock: document.showGenerateDock === true,
+            showPanel: document.showPanel !== false,
+            dockMode: document.dockMode === 'video' ? 'video' : 'image',
+          }
+          const adopted = { ...confirmedPreferences }
+          for (const key of Object.keys(DISPLAY_PREFERENCES_ACTIONS) as DisplayPreferenceKey[]) {
+            // Never let the state from before a click replace that click, or
+            // replace a value an in-flight save is about to change on the server.
+            if (!pendingPreferences.has(key) && preferenceVersions[key] === versionsAtStart[key]) {
+              setPreferenceValue(adopted, key, offered[key])
+            }
+          }
+          if (!sameDisplayPreferences(adopted, confirmedPreferences)) {
+            for (const key of Object.keys(DISPLAY_PREFERENCES_ACTIONS) as DisplayPreferenceKey[]) {
+              if (adopted[key] !== confirmedPreferences[key]) preferenceVersions[key] += 1
+            }
+            confirmedPreferences = adopted
+            writeCachedDisplayPreferences(confirmedPreferences)
+            publishPreferences()
+          }
           snapshot = document
-          for (const listener of listeners) listener(snapshot)
+          for (const listener of [...listeners]) listener(snapshot)
         } catch {
           // Keep the last value: a failed poll is not worth a blank pill.
         }
@@ -1801,7 +2010,9 @@ interface GenerationFailure {
         // renders makes the component collapse the moment the order changes.
         // That was a real bug: the balance vanished whenever another
         // connector's model was selected and then re-selected.
-        const [status] = useStatus()
+        // Keep the shared status ticker alive; the balance is drawn from preferences.
+        useStatus()
+        const preferences = useDisplayPreferences()
         const projection = props.useProjection?.('modelSelection')
         const directory = useModelDirectorySelection(props.sessionId)
         if (directory.available) {
@@ -1811,7 +2022,7 @@ interface GenerationFailure {
           if (provider !== MINIMAX_PROVIDER_ID) return null
         }
         // The balance may be hidden: a display choice, applied at once.
-        if (status?.showPill === false) return null
+        if (!preferences.showPill) return null
         return h(CreditPill, props)
       }
 
@@ -2053,12 +2264,12 @@ interface GenerationFailure {
         /**
          * Which kind of generation the entry starts with.
          *
-         * The picture is what the entry did before it could make videos, so
-         * it is the default. The choice is remembered, and it arrives with
-         * the status document.
+         * The picture is still the default. The choice lives in the display
+         * preference store so the tabs move at once and the answer is shared
+         * with the settings page and remembered before the first status reply.
          */
-        const [mode, setMode] = React.useState<'image' | 'video'>('image')
-        const [modeChosen, setModeChosen] = React.useState(false)
+        const preferences = useDisplayPreferences()
+        const mode = preferences.dockMode
         const [videoModel, setVideoModel] = React.useState('')
         const [duration, setDuration] = React.useState(5)
         const [resolution, setResolution] = React.useState('2K')
@@ -2068,13 +2279,6 @@ interface GenerationFailure {
         const options = status?.generation
         const choice = videoChoice(options, { model: videoModel, duration, resolution, ratio })
 
-        // The remembered choice arrives with the status. A choice made here
-        // wins over it, so a poll that is a moment behind cannot undo what
-        // the person just did.
-        React.useEffect(() => {
-          if (modeChosen) return
-          if (status?.dockMode !== undefined) setMode(status.dockMode)
-        }, [status?.dockMode, modeChosen])
 
         /** The key a run of this entry is filed under. */
         const runKey = (): string => sessionId() ?? 'no-session'
@@ -2085,13 +2289,14 @@ interface GenerationFailure {
           if (run !== undefined) run.cancelled = true
         }
 
-        /** Switch between the two kinds of generation, and remember it. */
+        /** Switch between the two kinds at once; a refused save rolls the tabs back. */
         const switchMode = (next: 'image' | 'video'): void => {
-          setMode(next)
-          setModeChosen(true)
           setNote(undefined)
           setVideo(undefined)
-          void act('dockMode', { mode: next })
+          if (next === mode) return
+          void saveDisplayPreference('dockMode', next).then(answer => {
+            if (answer.ok !== true) setNote(answerError(answer, t))
+          })
         }
 
         /** One of the small drop-downs the video mode offers. */
@@ -2443,11 +2648,13 @@ interface GenerationFailure {
        * because it is a button in the tool row of every composer.
        */
       function GenerateDockGate(props: SlotProps) {
-        const [status] = useStatus()
+        // Keep the status ticker alive for the generation options and any later surface.
+        useStatus()
+        const preferences = useDisplayPreferences()
         const projection = props.useProjection?.('modelSelection')
         const provider = (projection?.next ?? projection?.lastUsed)?.provider
         if (provider !== undefined && provider !== MINIMAX_PROVIDER_ID) return null
-        if (status?.showGenerateDock !== true) return null
+        if (!preferences.showGenerateDock) return null
         return h(GenerateDock, props)
       }
 
@@ -3289,6 +3496,7 @@ interface GenerationFailure {
 
       function PluginPage(props: SlotProps) {
         const [status, refresh] = useStatus()
+        const preferences = useDisplayPreferences()
         const t = props.t ?? ((key: string, params?: Record<string, unknown>) => {
           const template = zh[key] ?? key
           return template.replace(/\{(\w+)\}/g, (_match, name: string) => String(params?.[name] ?? ''))
@@ -3297,6 +3505,22 @@ interface GenerationFailure {
         // the same reason the two blocks below do: a hook that first appears
         // on a later render tears the page down.
         const [pageNote, setPageNote] = React.useState<string | undefined>(undefined)
+        // Keep the error tied to the control that caused it: a later success
+        // on another switch must not clear a message about this one.
+        const preferenceNoteKey = React.useRef<DisplayPreferenceKey | undefined>(undefined)
+        const [preferenceNote, setPreferenceNote] = React.useState<{ key: DisplayPreferenceKey; text: string } | undefined>(undefined)
+        const changeDisplay = (key: 'showPill' | 'showGenerateDock' | 'showPanel', value: boolean): void => {
+          void saveDisplayPreference(key, value).then(answer => {
+            if (answer.ok === true) {
+              if (preferenceNoteKey.current !== key) return
+              preferenceNoteKey.current = undefined
+              setPreferenceNote(undefined)
+            } else {
+              preferenceNoteKey.current = key
+              setPreferenceNote({ key, text: answerError(answer, t) })
+            }
+          })
+        }
         // spendBlock and resetBlock call React.useState internally but are
         // invoked as plain functions. They must therefore run before every
         // early return, otherwise the first render (status still undefined)
@@ -3450,9 +3674,9 @@ interface GenerationFailure {
                 h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: '12px' } },
                   h('input', {
                     type: 'checkbox',
-                    checked: status?.showPill !== false,
+                    checked: preferences.showPill,
                     onChange: (event: { target: { checked: boolean } }) => {
-                      void act('pillVisible', { showPill: event.target.checked })
+                      changeDisplay('showPill', event.target.checked)
                     },
                   }),
                   h('span', null, t('showPill')),
@@ -3466,9 +3690,9 @@ interface GenerationFailure {
                 h('label', { style: checkboxStyle },
                   h('input', {
                     type: 'checkbox',
-                    checked: status?.showGenerateDock === true,
+                    checked: preferences.showGenerateDock,
                     onChange: (event: { target: { checked: boolean } }) => {
-                      void act('dockVisible', { showGenerateDock: event.target.checked })
+                      changeDisplay('showGenerateDock', event.target.checked)
                     },
                   }),
                   h('span', null, t('showGenerateDock')),
@@ -3483,14 +3707,19 @@ interface GenerationFailure {
                   h('input', {
                     type: 'checkbox',
                     'data-minimax-panel-toggle': true,
-                    checked: status?.showPanel !== false,
+                    checked: preferences.showPanel,
                     onChange: (event: { target: { checked: boolean } }) => {
-                      void act('panelVisible', { showPanel: event.target.checked })
+                      changeDisplay('showPanel', event.target.checked)
                     },
                   }),
                   h('span', null, t('showPanel')),
                 ),
               ),
+              preferenceNote === undefined ? null : h('div', {
+                style: warnStyle,
+                role: 'alert',
+                'data-minimax-preference-error': true,
+              }, preferenceNote.text),
             ),
           ),
           // The generation panel does not need the balance: it spends the
@@ -3942,24 +4171,29 @@ interface GenerationFailure {
               disposers = undefined
               dispose()
             }
-            const syncConsole = (status: StatusDocument | undefined): void => {
+            const syncConsole = (): void => {
               if (!active) return
-              if (status?.showPanel === false) unmountConsole()
+              if (!effectivePreferences.showPanel) unmountConsole()
               else mountConsole()
             }
-            const unsubscribe = subscribe(syncConsole)
+            const unsubscribe = subscribe(() => syncConsole())
+            // The console follows the same optimistic choices as its switch,
+            // including a rollback, and reads the cached value on the first frame.
+            const unsubscribeDisplay = subscribeDisplayPreferences(syncConsole)
             try {
-              syncConsole(snapshot)
+              syncConsole()
             } catch (error) {
-              // The effect never produced a cleanup function, so release the
-              // subscription here if the initial mount was refused.
+              // The effect never produced a cleanup function, so release both
+              // subscriptions here if the initial mount was refused.
               active = false
               unsubscribe()
+              unsubscribeDisplay()
               throw error
             }
             return () => {
               active = false
               unsubscribe()
+              unsubscribeDisplay()
               unmountConsole()
             }
           }, `${BUNDLE_NAME}: sidebar console`)
