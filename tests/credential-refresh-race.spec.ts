@@ -165,6 +165,28 @@ async function waitFor(predicate: () => boolean | Promise<boolean>, label: strin
   throw new Error(`timed out waiting for ${label}`)
 }
 
+/**
+ * Wait until no renewal is running any more.
+ *
+ * The renewal lock is a live lock: a renewal that is still running keeps the
+ * file on disk. A plugin instance renews in the background at startup, so the
+ * lock can still be there right after both status calls answered — the answer
+ * was read from the credential the other instance had already renewed, which
+ * is why the status call never waited for that background renewal.
+ *
+ * What has to hold is that the lock is released again, not that it is absent
+ * at one arbitrary instant. The assertions below still fail when a renewal
+ * really leaves something behind.
+ */
+async function waitForRenewalToSettle(dir: string, authFile: string): Promise<void> {
+  const leftovers = async () =>
+    (await readdir(dir)).filter(entry => entry.startsWith(`${PLUGIN_CREDENTIAL_FILENAME}.tmp`))
+  await waitFor(
+    async () => !existsSync(`${authFile}.lock`) && (await leftovers()).length === 0,
+    'the renewal to settle',
+  )
+}
+
 const originalHome = process.env.DSH_HOME
 const originalDataDir = process.env.MINIMAX_DATA_DIR
 afterEach(async () => {
@@ -205,6 +227,7 @@ describe('credential refresh shared across plugin instances', () => {
     expect(doc2.state).toBe('signed-in')
     expect(official.accessToken).toBe('mmoat_A1')
     expect(official.refreshToken).toBe('mmort_R1')
+    await waitForRenewalToSettle(dir, authFile)
     expect(existsSync(`${authFile}.lock`)).toBe(false)
     const leftovers = (await readdir(dir)).filter(entry => entry.startsWith(`${PLUGIN_CREDENTIAL_FILENAME}.tmp`))
     expect(leftovers).toEqual([])
@@ -282,6 +305,7 @@ describe('credential refresh shared across plugin instances', () => {
     expect(doc.state).toBe('signed-in')
     expect(official.accessToken).toBe('mmoat_A1')
     expect(official.refreshToken).toBe('mmort_R1')
+    await waitForRenewalToSettle(dir, authFile)
     expect(existsSync(`${authFile}.lock`)).toBe(false)
   })
 
@@ -380,6 +404,7 @@ describe('credential refresh shared across plugin instances', () => {
     expect(doc.state).toBe('signed-in')
     expect(official.accessToken).toBe('mmoat_A1')
     expect(official.refreshToken).toBe('mmort_R1')
+    await waitForRenewalToSettle(dir, authFile)
     expect(existsSync(lockPath)).toBe(false)
   })
 })
