@@ -104,28 +104,73 @@ describe('the switch travels the whole way', () => {
     // The default: shown.
     expect((await read(status)).showPill).toBe(true)
 
-    // The switch is pressed: the choice is written and read straight back.
+    // Each switch is pressed: its choice is written and read straight back.
+    // The other display choices are display-only too, so flipping one never
+    // resets its neighbours.
+    const initial = await read(status)
+    expect(initial.showPanel).toBe(true)
     let actionBody = ''
-    const post = async (payload: Record<string, unknown>): Promise<void> => {
+    const post = async (choice: string, payload: Record<string, unknown>): Promise<void> => {
       // The request is the async iterable: the handler reads the body by
       // iterating it.
       await action({
         [Symbol.asyncIterator]() { return Readable.from([JSON.stringify(payload)])[Symbol.asyncIterator]() },
         method: 'POST',
         headers: { host: '127.0.0.1:19387', 'content-type': 'application/json' },
-        url: '/plugins/dsh-connect-minimaxcode/action?action=pillVisible',
+        url: `/plugins/dsh-connect-minimaxcode/action?action=${choice}`,
       }, {
         writeHead: () => {},
         end: (text: string) => { actionBody = text },
       })
     }
-    await post({ showPill: false })
+    await post('pillVisible', { showPill: false })
     expect(JSON.parse(actionBody)).toEqual({ ok: true, showPill: false })
-    expect((await read(status)).showPill).toBe(false)
+    const withoutPill = await read(status)
+    expect(withoutPill.showPill).toBe(false)
+    expect(withoutPill.showPanel).toBe(true)
+    await post('dockVisible', { showGenerateDock: true })
+    expect(JSON.parse(actionBody)).toEqual({ ok: true, showGenerateDock: true })
 
-    // And back on.
-    await post({ showPill: true })
-    expect((await read(status)).showPill).toBe(true)
+    // A missing or non-boolean sidebar choice is refused. It must not toggle
+    // the console and must not erase a display choice already saved.
+    for (const invalid of [{}, { showPanel: 'false' }, { showPanel: 0 }, { showPanel: null }]) {
+      await post('panelVisible', invalid)
+      expect(JSON.parse(actionBody), `accepted ${JSON.stringify(invalid)}`).toEqual({ ok: false, error: 'showPanel 必须是布尔值' })
+    }
+    expect((await read(status)).showPanel).toBe(true)
+
+    // Hide the sidebar console. The choice belongs in the state file, and
+    // the status read carries it back with the other switches untouched.
+    await post('panelVisible', { showPanel: false })
+    expect(JSON.parse(actionBody)).toEqual({ ok: true, showPanel: false })
+    const hidden = await read(status)
+    expect(hidden.showPanel).toBe(false)
+    expect(hidden.showPill).toBe(false)
+    expect(hidden.showGenerateDock).toBe(true)
+    const stateFile = join(ROOT, '.tmp-control-layers', '.minimaxcode-state.json')
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({
+      showPill: false,
+      showGenerateDock: true,
+      showPanel: false,
+    })
+
+    // An invalid value while off is still refused, and leaves it off.
+    await post('panelVisible', { showPanel: 'yes' })
+    expect(JSON.parse(actionBody)).toEqual({ ok: false, error: 'showPanel 必须是布尔值' })
+    expect((await read(status)).showPanel).toBe(false)
+
+    // And back on, without resetting the other display choices.
+    await post('panelVisible', { showPanel: true })
+    expect(JSON.parse(actionBody)).toEqual({ ok: true, showPanel: true })
+    const restored = await read(status)
+    expect(restored.showPanel).toBe(true)
+    expect(restored.showPill).toBe(false)
+    expect(restored.showGenerateDock).toBe(true)
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toMatchObject({
+      showPill: false,
+      showGenerateDock: true,
+      showPanel: true,
+    })
     rmSync(join(ROOT, '.tmp-control-layers'), { recursive: true, force: true })
   })
 })

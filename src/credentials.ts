@@ -104,6 +104,15 @@ export interface PluginState {
    * changes, and it takes effect on the next status read.
    */
   showGenerateDock?: boolean
+  /**
+   * Whether the console is registered in the sidebar.
+   *
+   * Shown unless it is switched off. Turning it off removes both the
+   * sidebar entry and the main-panel occupant, so no empty console entry is
+   * left behind. Like `showPill` this is a display choice: nothing upstream
+   * changes, and it takes effect on the next status read.
+   */
+  showPanel?: boolean
   /** Preferred default aspect ratio for direct image-model calls. */
   imageAspectRatio?: string
   /** Preferred default output area (`1K`/`2K`/`4K`) for direct image-model calls. */
@@ -564,6 +573,7 @@ export async function readPluginState(env: NodeJS.ProcessEnv = process.env): Pro
     autoCheckin: record.autoCheckin === true,
     ...(typeof record.showPill === 'boolean' ? { showPill: record.showPill } : {}),
     ...(typeof record.showGenerateDock === 'boolean' ? { showGenerateDock: record.showGenerateDock } : {}),
+    ...(typeof record.showPanel === 'boolean' ? { showPanel: record.showPanel } : {}),
     ...(typeof record.imageAspectRatio === 'string' && record.imageAspectRatio.length > 0
       ? { imageAspectRatio: record.imageAspectRatio }
       : {}),

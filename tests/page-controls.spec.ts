@@ -377,3 +377,44 @@ describe('the spending controls', () => {
     expect(textOf(rendered)).toContain('resetEmpty')
   })
 })
+
+describe('the sidebar console switch', () => {
+  it('is on by default and mirrors a stored refusal', async () => {
+    const on = loadClient({ status: { ...STATUS, showPanel: true } })
+    const renderedOn = await page(on, reactHarness())
+    const onToggle = toggle(renderedOn, 'data-minimax-panel-toggle')
+    expect(onToggle.props.checked).toBe(true)
+    expect(textOf(renderedOn)).toContain('showPanel')
+
+    // A server predating this choice omits it; the console is still shown.
+    const missing = loadClient({ status: { ...STATUS } })
+    const renderedMissing = await page(missing, reactHarness())
+    expect(toggle(renderedMissing, 'data-minimax-panel-toggle').props.checked).toBe(true)
+
+    const off = loadClient({ status: { ...STATUS, showPanel: false } })
+    const renderedOff = await page(off, reactHarness())
+    expect(toggle(renderedOff, 'data-minimax-panel-toggle').props.checked).toBe(false)
+  })
+
+  it('asks to hide and to show the console through the same display action', async () => {
+    const hiding = loadClient({ status: { ...STATUS, showPanel: true }, action: { ok: true, showPanel: false } })
+    const hidingHarness = reactHarness()
+    await page(hiding, hidingHarness)
+    await flip(hiding, hidingHarness, 'data-minimax-panel-toggle', false)
+
+    const hideAction = hiding.sent.find(entry => actionOf(entry) === 'panelVisible')
+    expect(hideAction, 'turning the console off did not send panelVisible').toBeDefined()
+    expect(hideAction?.method).toBe('POST')
+    expect(JSON.parse(hideAction?.body ?? '{}')).toEqual({ showPanel: false })
+
+    const showing = loadClient({ status: { ...STATUS, showPanel: false }, action: { ok: true, showPanel: true } })
+    const showingHarness = reactHarness()
+    await page(showing, showingHarness)
+    await flip(showing, showingHarness, 'data-minimax-panel-toggle', true)
+
+    const showAction = showing.sent.find(entry => actionOf(entry) === 'panelVisible')
+    expect(showAction, 'turning the console on did not send panelVisible').toBeDefined()
+    expect(showAction?.method).toBe('POST')
+    expect(JSON.parse(showAction?.body ?? '{}')).toEqual({ showPanel: true })
+  })
+})

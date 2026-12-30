@@ -182,3 +182,11 @@ describe('the check-in and sign-in sections', () => {
     expect(JSON.stringify(document)).not.toContain('accessToken')
   })
 })
+
+describe('the sidebar console choice', () => {
+  it('is carried only when the server reports a boolean', () => {
+    expect(statusDocument(base()).showPanel).toBeUndefined()
+    expect(statusDocument(base({ showPanel: true })).showPanel).toBe(true)
+    expect(statusDocument(base({ showPanel: false })).showPanel).toBe(false)
+  })
+})

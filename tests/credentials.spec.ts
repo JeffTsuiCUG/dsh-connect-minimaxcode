@@ -143,4 +143,36 @@ describe('the state', () => {
     expect(text.endsWith('\n')).toBe(true)
     expect(JSON.parse(text).autoCheckin).toBe(true)
   })
+
+  it('round-trips the sidebar console choice without disturbing other settings', async () => {
+    const env = { DSH_HOME: await home() } as NodeJS.ProcessEnv
+    // No saved choice means the default: the console stays mounted.
+    expect((await readPluginState(env)).showPanel).toBeUndefined()
+
+    await writePluginState({
+      schemaVersion: 1,
+      autoCheckin: true,
+      showPill: false,
+      showGenerateDock: true,
+      showPanel: false,
+    }, env)
+    const hidden = await readPluginState(env)
+    expect(hidden.showPanel).toBe(false)
+    expect(hidden.showPill).toBe(false)
+    expect(hidden.showGenerateDock).toBe(true)
+    expect(hidden.autoCheckin).toBe(true)
+
+    await writePluginState({ ...hidden, showPanel: true }, env)
+    expect((await readPluginState(env)).showPanel).toBe(true)
+  })
+
+  it('ignores a malformed sidebar console choice instead of treating it as off', async () => {
+    const env = { DSH_HOME: await home() } as NodeJS.ProcessEnv
+    await writePluginState({
+      schemaVersion: 1,
+      autoCheckin: false,
+      showPanel: 'false' as unknown as boolean,
+    }, env)
+    expect((await readPluginState(env)).showPanel).toBeUndefined()
+  })
 })
