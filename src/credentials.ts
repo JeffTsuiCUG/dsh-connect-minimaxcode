@@ -19,7 +19,7 @@
  * @module dsh-connect-minimaxcode/credentials
  */
 
-import { readFile, rename, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, rename, rm, writeFile, mkdir } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
 import {
@@ -211,12 +211,61 @@ export function pluginAccountsPath(env: NodeJS.ProcessEnv = process.env): string
   return join(dshHome(env), PLUGIN_ACCOUNTS_FILENAME)
 }
 
+/**
+ * Codes a rename can fail with for as long as another process holds the
+ * target open without delete sharing.
+ */
+const TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EACCES', 'EBUSY'])
+const ATOMIC_RENAME_ATTEMPTS = 16
+const ATOMIC_RENAME_BASE_DELAY_MS = 25
+const ATOMIC_RENAME_MAX_DELAY_MS = 300
+
+/**
+ * Rename over the target, retrying while Windows holds a lock on it.
+ *
+ * The temp name is unique per write, so two writers never share one file, but
+ * the target itself can still be held open without delete sharing (an
+ * antivirus scanner, the search indexer, a sync client, another reader). On
+ * Windows that makes the rename fail with EPERM, EACCES or EBUSY for as long
+ * as the handle lives — usually milliseconds to a few hundred. One attempt
+ * turned that brief overlap into a failed state write, and because the write
+ * that records a call outcome is fire-and-forget, the rejection escaped as an
+ * unhandled rejection and took the whole host process down.
+ *
+ * So the rename is retried over a short bounded window. Only those three
+ * codes retry, and only on Windows: on POSIX an EPERM/EACCES from rename is a
+ * real answer (read-only directory), so it must fail immediately. Every other
+ * code (ENOSPC, ENOENT, ...) is permanent and propagates on the first attempt.
+ */
+async function renameWithRetry(source: string, target: string): Promise<void> {
+  const attempts = process.platform === 'win32' ? ATOMIC_RENAME_ATTEMPTS : 1
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      await rename(source, target)
+      return
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code
+      if (attempt >= attempts || typeof code !== 'string' || !TRANSIENT_RENAME_CODES.has(code)) throw error
+      await new Promise((resolve) => setTimeout(resolve, Math.min(ATOMIC_RENAME_BASE_DELAY_MS * attempt, ATOMIC_RENAME_MAX_DELAY_MS)))
+    }
+  }
+}
+
 /** Write a document atomically, readable by its owner only. */
 async function writePrivate(path: string, payload: unknown): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
-  const temporary = `${path}.tmp`
-  await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
-  await rename(temporary, path)
+  const temporary = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+  try {
+    await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+    await renameWithRetry(temporary, path)
+  } catch (error) {
+    try {
+      await rm(temporary, { force: true })
+    } catch {
+      /* surface the original write failure */
+    }
+    throw error
+  }
 }
 
 /** Parse a single credential document, refusing anything that is not one. */
