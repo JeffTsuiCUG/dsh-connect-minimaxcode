@@ -625,6 +625,29 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
 
+### 0.23.1 (2026-12-30)
+
+> The version is a **patch**: documentation only — the 0.23.0 changelog had not been written into the README, and it is now. **No new setting, no interface change**; the plugin behaves exactly like 0.23.0.
+
+### 0.23.0 (2026-12-30)
+
+> The version is a **minor**: a check-in now tells two things apart — the upstream's own cycle confirming that the day was taken, and the credit ledger confirming that the points landed. A ledger that catches up later is checked again and the record is completed, so a check-in that did not credit anything is no longer reported as a success. The display choices (the balance pill, the composer entry, the sidebar console and the composer mode) are remembered and applied at once. The `status` document gains **no new field**, the `action` route gains **no new action**, and no setting or route changes; the plugin's state file gains two flags on each account's check-in record (`claimed` and `confirmed`).
+>
+> **Deliberately not done**: the history in older state files is not rewritten (a record without those two flags is read as unconfirmed, and that day is claimed again); no conclusion is drawn about a check-in the upstream has not confirmed; the background clock keeps its rhythm (once 20 seconds after startup, then every 30 minutes, plus once a minute past midnight).
+
+#### A check-in: the day was taken, and the points landed, are two facts
+
+- Until now the only evidence was "the check-in endpoint said it granted them", so the card still reported a success while the ledger had not caught up. The two are now recorded separately: the upstream's **cycle** confirming that the day was taken → `claimed`, and **no second claim** is made for that day; the **credit ledger** showing the grant → `confirmed`, which is what counts as confirmed.
+- While the ledger has not caught up, the card says "the check-in is done, the credit details do not show today's grant yet, the plugin will keep checking", and the ledger is read again on every later refresh; when the grant shows up, the plugin completes the record by itself.
+- When the cycle still shows today as claimable, the card says "the check-in was submitted, but the upstream's cycle still shows today as not signed in"; when neither the cycle nor the ledger shows it, it says "the check-in endpoint said it granted the points, but the credit details show no grant for today".
+- A record written by 0.19.0 or older (neither `claimed` nor `confirmed`) no longer counts as "today is done", so that day is claimed again — the false successes of the older versions are not carried over.
+
+#### The display choices are remembered (part of [#29](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/29))
+
+- The four switches — the balance pill, the composer entry, the sidebar console and the composer mode (image / video) — are kept in the browser (`localStorage`), **land locally and apply at once**, and are then sent to the host; when the host refuses, the choice is **rolled back** and the refusal is reported, so the interface never changes without the host agreeing.
+- Two quick choices send only the latest; a late answer cannot undo a newer choice; a page refresh does not lose them.
+- The composer entry follows the provider the session **actually** uses (read from the host's model directory): it shows only for sessions that really run on MiniMax, and when the directory service cannot be read the entry is hidden rather than shown unusable.
+
 ### 0.22.0 (2026-12-30)
 
 > The version is **minor**: three user-visible capabilities — the composer's "generate" entry now has an **image and a video mode** (and remembers which one you picked), the sidebar console can be **switched off completely**, and MiniMax's own **web search and page reading** are registered into the host's web capability. The `status` document gains a `dockMode` field and the `action` route a `dockMode` action; the meaning of every other field and configuration key is unchanged.
