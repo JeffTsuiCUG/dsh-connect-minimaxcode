@@ -31,7 +31,14 @@ import {
   MINIMAX_OAUTH_SCOPES,
 } from './credits.ts'
 import type { MinimaxRegion } from './auth.ts'
-import type { DeviceLoginSession, PluginCredential } from './credentials.ts'
+import {
+  pluginCredentialPath,
+  readPluginCredential,
+  withRefreshLock,
+  writePluginCredential,
+  type DeviceLoginSession,
+  type PluginCredential,
+} from './credentials.ts'
 
 /** The endpoint that issues device codes. */
 export const DEVICE_CODE_PATH = '/oauth2/device/code'
@@ -202,38 +209,80 @@ export async function pollDeviceLogin(
  * The authorization server rotates the refresh token, so the new pair
  * replaces the old one wherever it is kept.
  */
+export interface RefreshCredentialTarget {
+  /** Read the account's current stored credential (not the snapshot passed in). */
+  readCurrent?: () => Promise<PluginCredential | undefined>
+  /** Persist the rotated credential while the renewal lock is still held. */
+  writeNext?: (credential: PluginCredential) => Promise<void>
+  /** The lock shared by every process renewing this account. */
+  lockPath?: string
+}
+
 export async function refreshPluginCredential(
   credential: PluginCredential,
   region: MinimaxRegion,
   fetchImpl: typeof fetch = fetch,
   now = Date.now(),
+  target?: RefreshCredentialTarget,
 ): Promise<PluginCredential> {
   if (credential.refreshToken === undefined) {
     throw new Error('没有可用于续期的 refresh token，请重新登录')
   }
-  const response = await fetchImpl(`${MINIMAX_AUTH_HOSTS[region]}${TOKEN_PATH}`, {
-    method: 'POST',
-    headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({
-      grant_type: 'refresh_token',
-      refresh_token: credential.refreshToken,
-      client_id: credential.clientId,
-      scope: credential.scopes.join(' '),
-      audience: credential.audience,
-    }),
+  const refreshToken = credential.refreshToken
+  const exchange = async (): Promise<PluginCredential> => {
+    const response = await fetchImpl(`${MINIMAX_AUTH_HOSTS[region]}${TOKEN_PATH}`, {
+      method: 'POST',
+      headers: { accept: 'application/json', 'content-type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: refreshToken,
+        client_id: credential.clientId,
+        scope: credential.scopes.join(' '),
+        audience: credential.audience,
+      }),
+    })
+    if (!response.ok) {
+      throw new Error(`续期失败: HTTP ${response.status}`)
+    }
+    const token = readToken(await response.json())
+    if (token === undefined) {
+      throw new Error('续期响应里没有访问令牌')
+    }
+    const next: PluginCredential = {
+      ...credential,
+      accessToken: token.token,
+      refreshToken: token.refreshToken ?? credential.refreshToken,
+      expiresAtMs: token.expiresInSec === undefined ? undefined : now + token.expiresInSec * 1000,
+      obtainedAtMs: now,
+    }
+    return next
+  }
+  // Keep the low-level exchange usable on its own, without touching disk.
+  if (target === undefined) return exchange()
+  const readCurrent = target.readCurrent ?? (() => readPluginCredential())
+  const writeNext = target.writeNext ?? (next => writePluginCredential(next))
+  const lockPath = target.lockPath ?? `${pluginCredentialPath()}.lock`
+  return withRefreshLock(lockPath, async () => {
+    // Another process or caller may have renewed this same account while we
+    // waited. Re-read under the lock and reuse its answer rather than
+    // presenting a refresh token that has already been consumed.
+    const renewed = await readCurrent()
+    // The account was signed out or removed while this call waited. Renewing
+    // the snapshot now would only write a grant back for an account nobody owns.
+    if (renewed === undefined) throw new Error('凭据已被移除，已取消续期')
+    const changed = renewed.accessToken !== credential.accessToken
+      || renewed.refreshToken !== credential.refreshToken
+      || renewed.expiresAtMs !== credential.expiresAtMs
+    if (changed && (renewed.obtainedAtMs ?? 0) >= (credential.obtainedAtMs ?? 0)) {
+      return renewed
+    }
+    const next = await exchange()
+    try {
+      await writeNext(next)
+    } catch {
+      // The server has already rotated the token. Keep the new credential
+      // usable; the writer retained its temporary file for recovery.
+    }
+    return next
   })
-  if (!response.ok) {
-    throw new Error(`续期失败: HTTP ${response.status}`)
-  }
-  const token = readToken(await response.json())
-  if (token === undefined) {
-    throw new Error('续期响应里没有访问令牌')
-  }
-  return {
-    ...credential,
-    accessToken: token.token,
-    refreshToken: token.refreshToken ?? credential.refreshToken,
-    expiresAtMs: token.expiresInSec === undefined ? undefined : now + token.expiresInSec * 1000,
-    obtainedAtMs: now,
-  }
 }

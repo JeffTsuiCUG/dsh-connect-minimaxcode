@@ -65,10 +65,13 @@ import {
   credentialNeedsRefresh,
   DEFAULT_ACCOUNT_ID,
   deletePluginCredential as deleteStoredPluginCredential,
+  pluginAccountsPath,
+  pluginCredentialPath,
   readAccountsDocument as readStoredAccountsDocument,
   readPluginCredential as readStoredPluginCredential,
   readPluginState as readStoredPluginState,
   toOAuthCredential,
+  withRefreshLock,
   writeAccountsDocument as writeStoredAccountsDocument,
   writePluginCredential as writeStoredPluginCredential,
   writePluginState as writeStoredPluginState,
@@ -417,25 +420,34 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * so the credential is deleted, the cached views of the account it belonged
    * to are dropped, and the card is left asking for one.
    */
-  const revokePluginCredential = async (): Promise<void> => {
-    await deletePluginCredential()
-    if (pluginState.deviceLogin !== undefined) {
-      pluginState = { ...pluginState, deviceLogin: undefined }
-      await writePluginState(pluginState)
-    }
-    revokedByServer = true
-    credential = undefined
-    modelToken = undefined
-    loginSource = undefined
-    loginPending = false
-    creditState = 'signed-out'
-    signinStates.delete(DEFAULT_ACCOUNT_ID)
-    catalog.invalidate()
-    // Throttled rather than immediate: the refusal is already known, and a new
-    // credential is what should change these reads, not another retry.
-    lastCreditAtMs = Date.now()
-    lastSigninAtMs = Date.now()
-    lastCatalogAtMs = 0
+  const revokePluginCredential = async (expectedToken?: string): Promise<boolean> => {
+    // Check and delete under the renewal lock: a renewal that wins the lock
+    // first must not be deleted by a refusal that belonged to the old token.
+    return withRefreshLock(credentialLockPathFor(DEFAULT_ACCOUNT_ID), async () => {
+      if (expectedToken !== undefined) {
+        const current = await readPluginCredential()
+        if (current !== undefined && current.accessToken !== expectedToken) return false
+      }
+      await deletePluginCredential()
+      if (pluginState.deviceLogin !== undefined) {
+        pluginState = { ...pluginState, deviceLogin: undefined }
+        await writePluginState(pluginState)
+      }
+      revokedByServer = true
+      credential = undefined
+      modelToken = undefined
+      loginSource = undefined
+      loginPending = false
+      creditState = 'signed-out'
+      signinStates.delete(DEFAULT_ACCOUNT_ID)
+      catalog.invalidate()
+      // Throttled rather than immediate: the refusal is already known, and a new
+      // credential is what should change these reads, not another retry.
+      lastCreditAtMs = Date.now()
+      lastSigninAtMs = Date.now()
+      lastCatalogAtMs = 0
+      return true
+    })
   }
 
   /** The active account id as stored; `default` when none is named or the named account is gone. */
@@ -468,18 +480,95 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   }
 
   /** Where a refreshed credential for an account is written back. */
-  const saveCredentialFor = async (id: string, next: PluginCredential): Promise<void> => {
+  /**
+   * Serialize read-modify-write updates to the shared extra-accounts file.
+   *
+   * Renewing two extra accounts at once updates two entries of the same
+   * document; without this lock the later writer would restore the earlier
+   * account's old token. Account add, removal, switching and revocation use
+   * the same lock so none of them can undo a concurrent renewal.
+   */
+  const updateAccountsDocument = async (
+    update: (doc: AccountsDocument) => AccountsDocument | Promise<AccountsDocument>,
+  ): Promise<AccountsDocument> => withRefreshLock(`${pluginAccountsPath(env)}.write.lock`, async () => {
+    const doc = await readAccountsDocument()
+    const next = await update(doc)
+    if (next !== doc) await writeAccountsDocument(next)
+    return next
+  })
+
+  /** Read one account's stored credential, by id. */
+  const readCredentialFor = async (id: string): Promise<PluginCredential | undefined> => {
+    if (id === DEFAULT_ACCOUNT_ID) return readPluginCredential()
+    const doc = await readAccountsDocument()
+    return doc.accounts.find(entry => entry.id === id)?.credential
+  }
+
+  /** Whether two stored credentials carry the same grant and issue time. */
+  const sameCredential = (left: PluginCredential, right: PluginCredential): boolean =>
+    left.accessToken === right.accessToken
+    && left.refreshToken === right.refreshToken
+    && left.expiresAtMs === right.expiresAtMs
+    && left.obtainedAtMs === right.obtainedAtMs
+
+  /**
+   * Write one account's renewed credential back into whichever file holds it.
+   * The caller holds the account's renewal lock. Returning without writing is
+   * deliberate when this exact grant is already stored, or when a newer grant
+   * arrived while the renewal was in flight.
+   */
+  const writeCredentialFor = async (id: string, next: PluginCredential): Promise<void> => {
     if (id === DEFAULT_ACCOUNT_ID) {
+      const current = await readPluginCredential()
+      if (current !== undefined && sameCredential(current, next)) return
+      // Never replace a newer token with a delayed write from an older renewal.
+      if (current !== undefined && (current.obtainedAtMs ?? 0) > (next.obtainedAtMs ?? 0)) return
       await writePluginCredential(next)
       return
     }
-    const doc = await readAccountsDocument()
-    await writeAccountsDocument({
-      ...doc,
-      accounts: doc.accounts.map(account => account.id === id
-        ? { ...account, credential: next, needsLogin: false }
-        : account),
+    await updateAccountsDocument(doc => {
+      const account = doc.accounts.find(entry => entry.id === id)
+      if (account === undefined) return doc
+      if (account.needsLogin !== true && sameCredential(account.credential, next)) return doc
+      if ((account.credential.obtainedAtMs ?? 0) > (next.obtainedAtMs ?? 0)) return doc
+      return {
+        ...doc,
+        accounts: doc.accounts.map(entry => entry.id === id
+          ? { ...entry, credential: next, needsLogin: false }
+          : entry),
+      }
     })
+  }
+
+  /** The lock that keeps one account's renewal exclusive across processes. */
+  const credentialLockPathFor = (id: string): string => id === DEFAULT_ACCOUNT_ID
+    ? `${pluginCredentialPath(env)}.lock`
+    : `${pluginAccountsPath(env)}.${id.replace(/[^a-zA-Z0-9_-]/g, '_')}.lock`
+
+  /**
+   * Where a credential obtained outside a renewal is written back.
+   * Renewals already persist under their own lock; sign-in takes the same
+   * primary lock so a fresh sign-in and a late renewal cannot replace each other.
+   */
+  const saveCredentialFor = async (id: string, next: PluginCredential): Promise<void> => {
+    if (id !== DEFAULT_ACCOUNT_ID) {
+      await writeCredentialFor(id, next)
+      return
+    }
+    await withRefreshLock(credentialLockPathFor(id), () => writeCredentialFor(id, next))
+  }
+
+  /**
+   * Whether a refused renewal really condemns the stored credential.
+   *
+   * A 400/401 is final only for the token that was sent. When another caller
+   * or process renewed the account in the meantime, the refusal says nothing
+   * about the credential now stored — revoking it would sign the person out
+   * over a race.
+   */
+  const refreshRefusedForGood = async (id: string, sent: PluginCredential): Promise<boolean> => {
+    const current = await readCredentialFor(id)
+    return current === undefined || current.accessToken === sent.accessToken
   }
 
   /** Drop the cached views of the active account; the next read refills them. */
@@ -504,20 +593,25 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * as needing one, so the accounts beside it keep working; when it was the
    * selected account, the selection falls back to the primary account.
    */
-  const revokeAccount = async (id: string): Promise<void> => {
-    if (id === DEFAULT_ACCOUNT_ID) {
-      await revokePluginCredential()
-      return
-    }
-    const doc = await readAccountsDocument()
-    const account = doc.accounts.find(entry => entry.id === id)
-    if (account === undefined) return
-    const wasActive = activeAccountIdFrom(doc) === id
-    await writeAccountsDocument({
-      ...doc,
-      ...(wasActive ? { activeId: DEFAULT_ACCOUNT_ID } : {}),
-      accounts: doc.accounts.map(entry => entry.id === id ? { ...entry, needsLogin: true } : entry),
+  const revokeAccount = async (id: string, expectedToken?: string): Promise<boolean> => {
+    if (id === DEFAULT_ACCOUNT_ID) return revokePluginCredential(expectedToken)
+    let found = false
+    let wasActive = false
+    await updateAccountsDocument(doc => {
+      const account = doc.accounts.find(entry => entry.id === id)
+      if (account === undefined) return doc
+      // The refusal is only about the token that was sent. A newer grant
+      // stored while the request was in flight must survive it.
+      if (expectedToken !== undefined && account.credential.accessToken !== expectedToken) return doc
+      found = true
+      wasActive = activeAccountIdFrom(doc) === id
+      return {
+        ...doc,
+        ...(wasActive ? { activeId: DEFAULT_ACCOUNT_ID } : {}),
+        accounts: doc.accounts.map(entry => entry.id === id ? { ...entry, needsLogin: true } : entry),
+      }
     })
+    if (!found) return false
     signinStates.delete(id)
     if (pluginState.claims?.[id] !== undefined) {
       const rest = { ...pluginState.claims }
@@ -526,11 +620,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       await writePluginState(pluginState)
     }
     if (wasActive) dropActiveCaches()
-  }
-
-  /** Give up on whichever account is selected after the server refused it. */
-  const revokeActiveAccount = async (): Promise<void> => {
-    await revokeAccount(await activeAccountId())
+    return true
   }
 
   /** Refresh one account's credential; concurrent callers share the one request. */
@@ -538,7 +628,11 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     const running = refreshingCredentials.get(id)
     if (running !== undefined) return running
     let tracked: Promise<PluginCredential>
-    tracked = refreshPluginCredential(own, region, fetch, now).finally(() => {
+    tracked = refreshPluginCredential(own, region, fetch, now, {
+      readCurrent: () => readCredentialFor(id),
+      writeNext: next => writeCredentialFor(id, next),
+      lockPath: credentialLockPathFor(id),
+    }).finally(() => {
       if (refreshingCredentials.get(id) === tracked) refreshingCredentials.delete(id)
     })
     refreshingCredentials.set(id, tracked)
@@ -578,12 +672,15 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           return { token: next.accessToken, claims: { exp: Math.floor((next.expiresAtMs ?? Date.now()) / 1000) } }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
-          if (isRefreshRefused(message)) {
+          if (isRefreshRefused(message) && await refreshRefusedForGood(selected.id, own)) {
             // The refresh token is spent: no retry can bring this credential
             // back, so it is dropped and a new sign-in is asked for. When an
             // extra account was refused, the selection has fallen back to the
             // primary account and this same read resolves it.
-            await revokeAccount(selected.id)
+            const revoked = await revokeAccount(selected.id, own.accessToken)
+            // A newer grant won the race: serve it instead of reporting the
+            // refusal that belonged to the token this call had read.
+            if (!revoked) return resolveGatewayCredential(selected.id)
             return extra ? resolveGatewayCredential(DEFAULT_ACCOUNT_ID) : undefined
           }
           // Any other failure is transient: the desktop app may still hold a
@@ -640,7 +737,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         return { token: next.accessToken, claims: { exp: Math.floor((next.expiresAtMs ?? Date.now()) / 1000) } }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        if (isRefreshRefused(message)) await revokeAccount(id)
+        if (isRefreshRefused(message) && await refreshRefusedForGood(id, own)) {
+          const revoked = await revokeAccount(id, own.accessToken)
+          if (!revoked) return resolveGatewayCredentialFor(id)
+        }
         return undefined
       }
     }
@@ -770,14 +870,15 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       if (credentialNeedsRefresh(own, now)) {
         try {
           const next = await refreshCredentialOnce(DEFAULT_ACCOUNT_ID, own, now)
-          await writePluginCredential(next)
+          await saveCredentialFor(DEFAULT_ACCOUNT_ID, next)
           return { state: 'signed-in', credential: toOAuthCredential(next) }
         } catch (error) {
           const message = error instanceof Error ? error.message : String(error)
-          if (isRefreshRefused(message)) {
+          if (isRefreshRefused(message) && await refreshRefusedForGood(DEFAULT_ACCOUNT_ID, own)) {
             // The grant is gone for good: reporting "expired" would only
             // invite another doomed refresh and hide the sign-in button.
-            await revokePluginCredential()
+            const revoked = await revokePluginCredential(own.accessToken)
+            if (!revoked) return resolveDefaultAccountCredential(now)
             return { state: 'signed-out', reason: 'not-signed-in' }
           }
           return { state: 'expired', credential: toOAuthCredential(own) }
@@ -804,8 +905,9 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         return { state: 'signed-in', credential: toOAuthCredential(next) }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        if (isRefreshRefused(message)) {
-          await revokeAccount(id)
+        if (isRefreshRefused(message) && await refreshRefusedForGood(id, own)) {
+          const revoked = await revokeAccount(id, own.accessToken)
+          if (!revoked) return resolveAccountCredentialFor(id, now)
           return { state: 'signed-out', reason: 'not-signed-in' }
         }
         return { state: 'expired', credential: toOAuthCredential(own) }
@@ -827,10 +929,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         return { state: 'signed-in', credential: toOAuthCredential(next) }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error)
-        if (isRefreshRefused(message)) {
-          await revokeAccount(selected.id)
-          // The selection fell back to the primary account; resolve it now
-          // rather than reporting the refused account's answer.
+        if (isRefreshRefused(message) && await refreshRefusedForGood(selected.id, own)) {
+          const revoked = await revokeAccount(selected.id, own.accessToken)
+          // Whether the refusal stuck or a newer grant survived, resolve what
+          // is stored now rather than reporting the refused snapshot's answer.
           return resolveAccountCredential(now)
         }
         return { state: 'expired', credential: toOAuthCredential(own) }
@@ -977,7 +1079,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       .find(message => isUnauthorized(message))
     if (refused !== undefined) {
       const before = await activeAccountId()
-      await revokeActiveAccount()
+      await revokeAccount(before, state.credential.token)
       // An extra account that was refused hands the selection back to the
       // primary account; read the balance of the account now in use rather
       // than reporting the refused one's answer.
@@ -1052,8 +1154,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (isUnauthorized(message)) {
-        await revokeAccount(id)
-        signinStates.delete(id)
+        if (await revokeAccount(id, state.credential.token)) signinStates.delete(id)
         return
       }
       entry.error = message
@@ -1127,7 +1228,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (isUnauthorized(message)) {
-        await revokeAccount(id)
+        await revokeAccount(id, credential.token)
         return undefined
       }
       entry.error = message
@@ -1840,7 +1941,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         }
         const result = await pollDeviceLogin(session, region)
         if (result.state === 'signed-in') {
-          await writePluginCredential(result.credential)
+          await saveCredentialFor(DEFAULT_ACCOUNT_ID, result.credential)
           pluginState = { ...pluginState, deviceLogin: undefined }
           await writePluginState(pluginState)
           loginPending = false
@@ -1890,10 +1991,12 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         }
         const result = await pollDeviceLogin(session, region)
         if (result.state === 'signed-in') {
-          const doc = await readAccountsDocument()
-          const id = newAccountId(doc)
-          const account: StoredAccount = { id, addedAtMs: Date.now(), credential: result.credential }
-          await writeAccountsDocument({ ...doc, accounts: [...doc.accounts, account] })
+          let id = ''
+          await updateAccountsDocument(doc => {
+            id = newAccountId(doc)
+            const account: StoredAccount = { id, addedAtMs: Date.now(), credential: result.credential }
+            return { ...doc, accounts: [...doc.accounts, account] }
+          })
           pluginState = { ...pluginState, accountLogin: undefined }
           await writePluginState(pluginState)
           // The new account's check-in is read on the next status read; the
@@ -1913,16 +2016,19 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         if (accountId.length === 0 || accountId === DEFAULT_ACCOUNT_ID) {
           return { ok: false, error: '主账号不能移除' }
         }
-        const doc = await readAccountsDocument()
-        if (!doc.accounts.some(account => account.id === accountId)) {
-          return { ok: false, error: '账号不存在' }
-        }
-        const wasActive = activeAccountIdFrom(doc) === accountId
-        await writeAccountsDocument({
-          ...doc,
-          ...(wasActive ? { activeId: DEFAULT_ACCOUNT_ID } : {}),
-          accounts: doc.accounts.filter(account => account.id !== accountId),
+        let removed = false
+        let wasActive = false
+        await updateAccountsDocument(doc => {
+          if (!doc.accounts.some(account => account.id === accountId)) return doc
+          removed = true
+          wasActive = activeAccountIdFrom(doc) === accountId
+          return {
+            ...doc,
+            ...(wasActive ? { activeId: DEFAULT_ACCOUNT_ID } : {}),
+            accounts: doc.accounts.filter(account => account.id !== accountId),
+          }
         })
+        if (!removed) return { ok: false, error: '账号不存在' }
         signinStates.delete(accountId)
         if (pluginState.claims?.[accountId] !== undefined) {
           const rest = { ...pluginState.claims }
@@ -1938,18 +2044,23 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         if (accountId.length === 0) {
           return { ok: false, error: '缺少账号标识' }
         }
-        const doc = await readAccountsDocument()
-        if (accountId !== DEFAULT_ACCOUNT_ID) {
-          const account = doc.accounts.find(entry => entry.id === accountId)
-          if (account === undefined) {
-            return { ok: false, error: '账号不存在' }
+        let refusal: string | undefined
+        await updateAccountsDocument(doc => {
+          if (accountId !== DEFAULT_ACCOUNT_ID) {
+            const account = doc.accounts.find(entry => entry.id === accountId)
+            if (account === undefined) {
+              refusal = '账号不存在'
+              return doc
+            }
+            if (account.needsLogin === true) {
+              refusal = '该账号需要重新登录'
+              return doc
+            }
           }
-          if (account.needsLogin === true) {
-            return { ok: false, error: '该账号需要重新登录' }
-          }
-        }
-        // The selection is saved as given; `default` names the primary account.
-        await writeAccountsDocument({ ...doc, activeId: accountId })
+          // The selection is saved as given; `default` names the primary account.
+          return { ...doc, activeId: accountId }
+        })
+        if (refusal !== undefined) return { ok: false, error: refusal }
         dropActiveCaches()
         void readNow()
         return { ok: true, activeId: accountId }

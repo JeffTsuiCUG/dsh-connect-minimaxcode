@@ -19,9 +19,10 @@
  * @module dsh-connect-minimaxcode/credentials
  */
 
-import { readFile, rename, rm, writeFile, mkdir } from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { readFile, readdir, rename, rm, stat, open, writeFile, mkdir, utimes } from 'node:fs/promises'
 import { homedir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import {
   MINIMAX_OAUTH_AUDIENCE,
   MINIMAX_OAUTH_CLIENT_ID,
@@ -251,14 +252,20 @@ async function renameWithRetry(source: string, target: string): Promise<void> {
   }
 }
 
+interface WritePrivateOptions {
+  /** Keep the temporary file when replacement fails: it may hold the only rotated credential. */
+  preserveTemporaryOnFailure?: boolean
+}
+
 /** Write a document atomically, readable by its owner only. */
-async function writePrivate(path: string, payload: unknown): Promise<void> {
+async function writePrivate(path: string, payload: unknown, options: WritePrivateOptions = {}): Promise<void> {
   await mkdir(dirname(path), { recursive: true })
   const temporary = `${path}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
   try {
     await writeFile(temporary, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
     await renameWithRetry(temporary, path)
   } catch (error) {
+    if (options.preserveTemporaryOnFailure === true) throw error
     try {
       await rm(temporary, { force: true })
     } catch {
@@ -287,13 +294,11 @@ export function parsePluginCredential(document: unknown): PluginCredential | und
   }
 }
 
-/** Read the plugin's own credential. */
-export async function readPluginCredential(
-  env: NodeJS.ProcessEnv = process.env,
-): Promise<PluginCredential | undefined> {
+/** Read one credential document, or nothing when it is missing or unreadable. */
+async function readCredentialDocument(path: string): Promise<PluginCredential | undefined> {
   let text: string
   try {
-    text = await readFile(pluginCredentialPath(env), 'utf8')
+    text = await readFile(path, 'utf8')
   } catch {
     return undefined
   }
@@ -306,18 +311,172 @@ export async function readPluginCredential(
   return parsePluginCredential(document)
 }
 
+/**
+ * Read the plugin's own credential.
+ *
+ * A renewal whose rename kept failing leaves the rotated grant in a unique
+ * temporary file beside the credential. The old refresh token has already
+ * been consumed upstream, so replaying the old document would lose the
+ * whole session. Adopt the newer temporary document and finish the rename
+ * when the destination becomes writable again.
+ */
+export async function readPluginCredential(
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<PluginCredential | undefined> {
+  const path = pluginCredentialPath(env)
+  const current = await readCredentialDocument(path)
+  if (current === undefined) return undefined
+  let names: string[]
+  try {
+    names = await readdir(dirname(path))
+  } catch {
+    return current
+  }
+  const prefix = `${basename(path)}.tmp`
+  let pending: { path: string; credential: PluginCredential } | undefined
+  for (const name of names) {
+    if (name !== prefix && !name.startsWith(`${prefix}-`)) continue
+    const candidate = await readCredentialDocument(join(dirname(path), name))
+    if (candidate === undefined) continue
+    if ((candidate.obtainedAtMs ?? 0) <= (current.obtainedAtMs ?? 0)) continue
+    if (pending === undefined || (candidate.obtainedAtMs ?? 0) > (pending.credential.obtainedAtMs ?? 0)) {
+      pending = { path: join(dirname(path), name), credential: candidate }
+    }
+  }
+  if (pending === undefined) return current
+  try {
+    await rename(pending.path, path)
+  } catch {
+    /* still locked: the newer credential is usable and will be retried next read */
+  }
+  return pending.credential
+}
+
+/** How often a live holder refreshes its lock, and when an unrefreshed lock is abandoned. */
+const REFRESH_LOCK_HEARTBEAT_MS = 10_000
+const REFRESH_LOCK_STALE_MS = 30_000
+
+async function readLockOwner(lockPath: string): Promise<string | undefined> {
+  try {
+    const owner = (await readFile(lockPath, 'utf8')).trim()
+    return owner.length > 0 ? owner : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function lockHolderIsAlive(owner: string): boolean {
+  const pid = Number.parseInt(owner.slice(0, owner.indexOf(':')), 10)
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    // EPERM means the process exists but belongs to someone else.
+    return (error as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+async function touchRefreshLock(lockPath: string, owner: string): Promise<void> {
+  try {
+    if (await readLockOwner(lockPath) !== owner) return
+    const now = new Date()
+    await utimes(lockPath, now, now)
+  } catch {
+    /* the lock was released or reclaimed while this heartbeat was in flight */
+  }
+}
+
+/**
+ * Hold one renewal lock across processes.
+ *
+ * The desktop app and a `dsh web` instance can share one DSH home. Refresh
+ * tokens rotate on every renewal, so two renewals of the same account must
+ * not overlap: the second would present a token the first just consumed.
+ * The lock file names its owner; a slow renewal keeps its heartbeat fresh,
+ * and a lock left by a dead process is reclaimed without a restart.
+ */
+export async function withRefreshLock<T>(lockPath: string, run: () => Promise<T>): Promise<T> {
+  await mkdir(dirname(lockPath), { recursive: true })
+  const owner = `${process.pid}:${randomUUID()}`
+  // Leave enough time for a dead holder's lock to become stale and be reclaimed.
+  const deadline = Date.now() + REFRESH_LOCK_STALE_MS + 5_000
+  for (;;) {
+    let handle
+    try {
+      handle = await open(lockPath, 'wx', 0o600)
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error
+      let stale = false
+      try {
+        const info = await stat(lockPath)
+        if (Date.now() - info.mtimeMs > REFRESH_LOCK_STALE_MS) {
+          const holder = await readLockOwner(lockPath)
+          // A blocked event loop can pause the heartbeat. Never take a lock
+          // from a process that is still alive; only a dead holder's lock is abandoned.
+          stale = holder === undefined || !lockHolderIsAlive(holder)
+        }
+      } catch {
+        continue // released between open and stat: try to take it now
+      }
+      if (stale) {
+        try {
+          await rm(lockPath, { force: true })
+        } catch {
+          /* another waiter reclaimed it first */
+        }
+        continue
+      }
+      if (Date.now() > deadline) throw new Error('续期正在另一个进程中进行，请稍后重试')
+      await new Promise(resolve => setTimeout(resolve, 80))
+      continue
+    }
+    let initialized = false
+    let heartbeat: ReturnType<typeof setInterval> | undefined
+    try {
+      await handle.writeFile(owner, 'utf8')
+      initialized = true
+      heartbeat = setInterval(() => { void touchRefreshLock(lockPath, owner) }, REFRESH_LOCK_HEARTBEAT_MS)
+      heartbeat.unref()
+      return await run()
+    } finally {
+      if (heartbeat !== undefined) clearInterval(heartbeat)
+      try {
+        await handle.close()
+      } finally {
+        // Only remove the lock this call created, never a successor's.
+        if (!initialized || await readLockOwner(lockPath) === owner) await rm(lockPath, { force: true })
+      }
+    }
+  }
+}
+
 /** Write the plugin's own credential. */
 export async function writePluginCredential(
   credential: PluginCredential,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<void> {
-  await writePrivate(pluginCredentialPath(env), credential)
+  await writePrivate(pluginCredentialPath(env), credential, { preserveTemporaryOnFailure: true })
 }
 
-/** Remove the plugin's own credential, which is what signing out means. */
+/**
+ * Remove the plugin's own credential, which is what signing out means.
+ * A rotated grant stranded in a temporary file is still a credential and
+ * must leave with it.
+ */
 export async function deletePluginCredential(env: NodeJS.ProcessEnv = process.env): Promise<void> {
-  const { rm } = await import('node:fs/promises')
-  await rm(pluginCredentialPath(env), { force: true })
+  const path = pluginCredentialPath(env)
+  await rm(path, { force: true })
+  let names: string[]
+  try {
+    names = await readdir(dirname(path))
+  } catch {
+    return
+  }
+  const prefix = `${basename(path)}.tmp`
+  await Promise.all(names
+    .filter(name => name === prefix || name.startsWith(`${prefix}-`))
+    .map(name => rm(join(dirname(path), name), { force: true })))
 }
 
 /** An empty pool: what a machine that never added an account reads. */
