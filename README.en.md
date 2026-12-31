@@ -625,6 +625,19 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
 
+### 0.23.3 (2026-12-31)
+
+> The version is a **patch**: it fixes the case where "a grant in the credit ledger that came from somewhere else was taken for this check-in's grant" ([#17](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/17)). **No new setting, no interface change**; apart from this fix the plugin behaves exactly like 0.23.2.
+>
+> **Deliberately not done**: the check-in request itself is unchanged (it is still signed the way the desktop app signs it); the reading of the check-in cycle is unchanged; and a ledger that cannot be read does not fall back to some other evidence — it falls back to counting the whole window, the same as before, so the plugin would rather miss a grant than report one that never came.
+
+#### Only the grant this check-in added to the ledger counts (issue #17)
+
+- Until now "did the points arrive?" was answered by adding up **every** grant in the day's window of the credit ledger and comparing that with the points the day should have brought. **A grant from any source could stand in for this check-in** — another client's own check-in, a plan bonus, a midnight gift — so as long as the amount was large enough and it landed on the same day, the plugin reported the check-in as a success while the points had never arrived.
+- Now the ledger is **snapshotted before the check-in request is sent**, and only a grant this check-in **added (or grew)** is counted afterwards; a grant that was already lying in the ledger no longer counts. The later confirmation (the ledger catching up after the fact) now starts its window at **the moment of the check-in** instead of at midnight.
+- An upstream answer of "today was already claimed" is a case of its own: the points then come from the earlier claim, so the whole day is still searched — someone who already checked in through the desktop app is not misreported.
+- The cases live in `tests/credits.spec.ts` (the snapshot and the delta) and `tests/accounts.spec.ts` (a ledger that already holds a grant of the same size must not report a success).
+
 ### 0.23.2 (2026-12-31)
 
 > The version is a **patch**: it fixes the case where "a status read that lands out of order put an older answer back" ([#31](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/31)), and takes in the edge-case tests from [#30](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/30). **No new setting, no interface change**; apart from this fix the plugin behaves exactly like 0.23.1.
