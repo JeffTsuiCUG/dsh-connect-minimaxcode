@@ -625,6 +625,20 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
 
+### 0.23.4 (2026-12-31)
+
+> The version is a **patch**: it fixes the case where "a grant that was already lying in the ledger before the check-in was taken for this check-in's grant by an ordinary status refresh afterwards" ([#32](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/32)). **No new setting, no interface change**; apart from this fix the plugin behaves exactly like 0.23.3.
+>
+> **Deliberately not done**: the check-in request itself is unchanged (it is still signed the way the desktop app signs it); the reading of the check-in cycle is unchanged; and an upstream answer of "today was already claimed" still counts that grant over the whole day — those points come from the earlier claim and belong to the day anyway.
+
+#### Only the grant that arrives after this check-in counts (issue #32)
+
+- What 0.23.3 fixed was the judgement at the moment the check-in was sent: take a ledger snapshot first, and afterwards count only the grant that was added (or grew). But **that snapshot was not kept with the pending claim**, so an ordinary `/status` refresh afterwards fell back to "add up every grant in the day's window" again and took a grant that had been lying in the ledger before the check-in for this check-in's arrival — upstream had answered "new check-in, 400 points", the ledger did not hold that grant yet, and the plugin still reported success.
+- A pending claim now **carries the ledger snapshot taken before the check-in** (deleted once it is confirmed), and the confirmation counts only a grant that was added or grew after that baseline; the "no baseline, so count the whole window" fallback is gone.
+- When the ledger before the check-in cannot be read, the plugin **does not send the check-in at all** and writes no record it could not verify; the page says "the credit details cannot be read for now, no check-in was sent, try again later".
+- A pending claim left by an older version (without a snapshot) takes the current ledger as its baseline on the next read, is marked as "to be confirmed", and from then on counts only grants that arrive after that baseline; a partly malformed snapshot is dropped whole rather than half-trusted (an empty ledger is a valid baseline).
+- The cases live in `tests/accounts.spec.ts` (a pending claim must not be confirmed from a lot already in its picture; no check-in is sent when the ledger cannot be read) and `tests/credits.spec.ts` (baseline and delta, an empty baseline, a malformed snapshot dropped whole).
+
 ### 0.23.3 (2026-12-31)
 
 > The version is a **patch**: it fixes the case where "a grant in the credit ledger that came from somewhere else was taken for this check-in's grant" ([#17](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/17)). **No new setting, no interface change**; apart from this fix the plugin behaves exactly like 0.23.2.
