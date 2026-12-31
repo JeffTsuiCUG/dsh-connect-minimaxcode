@@ -1008,12 +1008,12 @@ export function snapshotCreditLots(lots: readonly CreditLot[]): CreditLotSnapsho
  * letting it stand in for one is how a check-in gets reported as a success
  * that never happened. A lot that grew counts by what it grew by.
  *
- * Without that picture the whole window counts, as it did before: a ledger
- * that cannot be read is not an empty one, and a claim that was answered
- * still deserves its grant looked for.
+ * The picture is required: without it, a lot already in the window cannot be
+ * told apart from one this claim added. A caller that does not know the
+ * earlier ledger must not use this function to claim the grant arrived.
  *
  * @param lots - The lots the ledger holds now.
- * @param before - The ledger as it looked before the claim, when it is known.
+ * @param before - The ledger as it looked before the claim.
  * @param sinceMs - The start of the window the grant may sit in.
  * @param untilMs - The end of the window the grant may sit in.
  * @param points - How much the claim promised.
@@ -1021,7 +1021,7 @@ export function snapshotCreditLots(lots: readonly CreditLot[]): CreditLotSnapsho
  */
 export function grantAppearedSince(
   lots: readonly CreditLot[],
-  before: CreditLotSnapshot | undefined,
+  before: CreditLotSnapshot,
   sinceMs: number,
   untilMs: number,
   points: number,
@@ -1029,7 +1029,7 @@ export function grantAppearedSince(
   let granted = 0
   for (const lot of lots) {
     if (lot.grantedAtMs < sinceMs || lot.grantedAtMs > untilMs) continue
-    const previous = before?.get(lotKey(lot)) ?? 0
+    const previous = before.get(lotKey(lot)) ?? 0
     const delta = lot.granted - previous
     if (delta > 0) granted += delta
   }

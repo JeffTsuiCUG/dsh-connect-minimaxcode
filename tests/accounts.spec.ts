@@ -808,7 +808,8 @@ describe('what a claim says it did', () => {
     // The account API is answered here, not by the real upstream.
     stubFetch()
     // A claim the upstream confirmed, whose points had not landed yet when
-    // the ledger was last read. The ledger shows them now.
+    // the ledger was last read. The ledger shows them now; the picture from
+    // before the claim says the account had no lots then.
     await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({
       schemaVersion: 1,
       autoCheckin: true,
@@ -819,6 +820,7 @@ describe('what a claim says it did', () => {
           lastClaimPoints: 400,
           lastClaimResult: 1,
           claimed: true,
+          ledgerBefore: {},
         },
       },
     }), 'utf8')
@@ -826,6 +828,8 @@ describe('what a claim says it did', () => {
     const doc = await status()
     const state = await readPluginState({ DSH_HOME: dir })
     expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.confirmed).toBe(true)
+    // The baseline is only needed while the grant is pending.
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.ledgerBefore).toBeUndefined()
   })
 
   it('does not claim the day again while the ledger has not caught up', async () => {
@@ -908,5 +912,220 @@ describe('a day a claim only said it had taken', () => {
 
     await status()
     expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
+  })
+})
+
+describe('a claim checked against the ledger it started from', () => {
+  const ledgerLot = (grantedAtMs: number, granted: number, creditType = 1) => ({
+    granted_amount: `${granted}.00`,
+    remaining_amount: `${granted}.00`,
+    consumed_amount: '0.00',
+    granted_at_ms: grantedAtMs,
+    expire_at_ms: grantedAtMs + 30 * 24 * 60 * 60 * 1000,
+    credit_type: creditType,
+  })
+  const ledgerAnswer = (lots: ReturnType<typeof ledgerLot>[]): Answer => ({
+    status: 200,
+    json: { details: lots, total_count: lots.length },
+  })
+
+  it('sends no claim when the ledger before it cannot be read', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    const asked = stubFetch(url => url.includes('/credit/details')
+      ? { status: 500, json: {} }
+      : undefined)
+    const { action } = await mount(dir)
+
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(false)
+    expect(String(claimed.error)).toContain('未发送签到')
+    // Without a before-picture the grant could never be told apart from an
+    // older lot, so the request is not sent at all.
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]).toBeUndefined()
+  })
+
+  it('keeps the pre-claim picture when a newly credited claim is not yet in the ledger', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    const grantedAtMs = Date.now() - 2 * 60 * 1000
+    stubFetch(url => url.includes('/credit/details')
+      ? ledgerAnswer([ledgerLot(grantedAtMs, 400)])
+      : undefined)
+    const { action } = await mount(dir)
+
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(false)
+    expect(String(claimed.error)).toContain('暂未显示')
+    const state = await readPluginState({ DSH_HOME: dir })
+    const record = state.claims?.[DEFAULT_ACCOUNT_ID]
+    expect(record?.claimed).toBe(true)
+    expect(record?.confirmed).toBeUndefined()
+    // The only lot in the ledger was there before the claim, so it is part of
+    // the picture and cannot later stand in for this claim's grant.
+    expect(record?.ledgerBefore).toEqual({ [`${grantedAtMs}|1`]: 400 })
+  })
+
+  it('does not confirm a pending claim from a lot already in its picture', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    const grantedAtMs = Date.now() - 2 * 60 * 1000
+    const ledgerBefore = { [`${grantedAtMs}|1`]: 400 }
+    await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      autoCheckin: true,
+      claims: {
+        [DEFAULT_ACCOUNT_ID]: {
+          lastClaimDay: localDay(),
+          lastClaimAtMs: Date.now(),
+          lastClaimPoints: 400,
+          lastClaimResult: 1,
+          claimed: true,
+          ledgerBefore,
+        },
+      },
+    }), 'utf8')
+    // Two minutes before the claim is inside the old whole-window check. The
+    // lot is unchanged, so the later check must not turn it into a grant for
+    // this claim.
+    stubFetch(url => url.includes('/credit/details')
+      ? ledgerAnswer([ledgerLot(grantedAtMs, 400)])
+      : undefined)
+    const { status } = await mount(dir)
+
+    await status()
+    const state = await readPluginState({ DSH_HOME: dir })
+    const record = state.claims?.[DEFAULT_ACCOUNT_ID]
+    expect(record?.claimed).toBe(true)
+    expect(record?.confirmed).toBeUndefined()
+    expect(record?.ledgerBefore).toEqual(ledgerBefore)
+  })
+
+  it('still accepts the day’s existing grant when the answer is already claimed', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    const grantedAtMs = Date.now() - 2 * 60 * 1000
+    const asked = stubFetch(url => {
+      if (url.includes('/signin/claim')) {
+        return {
+          status: 200,
+          json: {
+            data: {
+              claim_id: 'claim_existing',
+              claim_result: 2,
+              day_no: 3,
+              points: 0,
+              expire_at_ms: Date.now() + 60 * 60 * 1000,
+            },
+            base_resp: { status_code: 0, status_msg: 'ok' },
+          },
+        }
+      }
+      return url.includes('/credit/details')
+        ? ledgerAnswer([ledgerLot(grantedAtMs, 400)])
+        : undefined
+    })
+    const { action } = await mount(dir)
+
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(true)
+    expect(claimed.outcome).toBe('already')
+    // This answer points at the grant an earlier claim produced. Its lot was
+    // already there before this request, which is expected and confirms it.
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.confirmed).toBe(true)
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.ledgerBefore).toBeUndefined()
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(1)
+  })
+
+  it('takes a fresh picture for a legacy pending claim, then confirms only a new arrival', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    const oldGrantedAtMs = Date.now() - 2 * 60 * 1000
+    let lots = [ledgerLot(oldGrantedAtMs, 400)]
+    const asked = stubFetch(url => url.includes('/credit/details')
+      ? ledgerAnswer(lots)
+      : undefined)
+    // An older version remembered that the upstream took the day, but kept no
+    // picture of the ledger. It must neither confirm from old lots nor send a
+    // second claim for the day.
+    await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      autoCheckin: true,
+      claims: {
+        [DEFAULT_ACCOUNT_ID]: {
+          lastClaimDay: localDay(),
+          lastClaimAtMs: Date.now(),
+          lastClaimPoints: 400,
+          lastClaimResult: 1,
+          claimed: true,
+        },
+      },
+    }), 'utf8')
+    const first = await mount(dir)
+
+    await first.status()
+    let state = await readPluginState({ DSH_HOME: dir })
+    let record = state.claims?.[DEFAULT_ACCOUNT_ID]
+    expect(record?.claimed).toBe(true)
+    expect(record?.confirmed).toBeUndefined()
+    expect(record?.ledgerBefore).toEqual({ [`${oldGrantedAtMs}|1`]: 400 })
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
+
+    // A later read brings a grant that was not in that fresh picture.
+    const newGrantedAtMs = Date.now()
+    lots = [...lots, ledgerLot(newGrantedAtMs, 400, 2)]
+    const second = await mount(dir)
+
+    await second.status()
+    state = await readPluginState({ DSH_HOME: dir })
+    record = state.claims?.[DEFAULT_ACCOUNT_ID]
+    expect(record?.confirmed).toBe(true)
+    expect(record?.ledgerBefore).toBeUndefined()
+    expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
+  })
+})
+
+describe('the stored picture of the ledger before a claim', () => {
+  async function storedPicture(ledgerBefore: unknown): Promise<unknown> {
+    const dir = await freshDir()
+    await writeFile(join(dir, PLUGIN_STATE_FILENAME), JSON.stringify({
+      schemaVersion: 1,
+      autoCheckin: true,
+      claims: {
+        [DEFAULT_ACCOUNT_ID]: {
+          lastClaimDay: localDay(),
+          lastClaimAtMs: Date.now(),
+          lastClaimPoints: 400,
+          lastClaimResult: 1,
+          claimed: true,
+          ledgerBefore,
+        },
+      },
+    }), 'utf8')
+    const state = await readPluginState({ DSH_HOME: dir })
+    return state.claims?.[DEFAULT_ACCOUNT_ID]?.ledgerBefore
+  }
+
+  it('keeps an empty picture and valid lot amounts, including zero', async () => {
+    expect(await storedPicture({})).toEqual({})
+    const valid = { '1750000000000|1': 400, '1750000000001|2': 0 }
+    expect(await storedPicture(valid)).toEqual(valid)
+  })
+
+  it('drops a partly malformed picture whole rather than trusting its good entries', async () => {
+    const malformed: unknown[] = [
+      null,
+      [],
+      { '1750000000000|1': 400, 'bad': -1 },
+      { '1750000000000|1': 400, 'bad': '400' },
+      { '1750000000000|1': 400, 'bad': null },
+      { '': 400 },
+    ]
+    for (const picture of malformed) {
+      expect(await storedPicture(picture), JSON.stringify(picture)).toBeUndefined()
+    }
   })
 })

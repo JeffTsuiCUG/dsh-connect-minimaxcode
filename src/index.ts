@@ -66,7 +66,7 @@ import {
   type WebRuntimeFace,
 } from './web.ts'
 import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
-import { GRANT_WINDOW_MS, fetchCreditLots, grantAppearedSince, snapshotCreditLots, type CreditLotSnapshot } from './credits.ts'
+import { GRANT_WINDOW_MS, fetchCreditLots, grantAppeared, grantAppearedSince, snapshotCreditLots, type CreditLotSnapshot } from './credits.ts'
 import { MINIMAX_GATEWAYS } from './auth.ts'
 import { createSigninClock } from './signin-clock.ts'
 import { localDayStartMs } from './timezone.ts'
@@ -1221,7 +1221,9 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * before it gives up — a claim that was credited is not a claim that was
    * lost.
    *
-   * @param before - The ledger as it looked before the claim, when it is known.
+   * @param before - The ledger as it looked before the claim. Omitted only
+   *   for an "already claimed" answer, which counts the whole day's window
+   *   because the earlier claim, not this request, produced the grant.
    */
   const grantAppearedInLedger = async (
     credential: OAuthCredential,
@@ -1234,7 +1236,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       if (attempt > 0) await new Promise<void>(resolve => { setTimeout(resolve, 1500) })
       try {
         const lots = await fetchCreditLots(credential, region, fetch)
-        if (grantAppearedSince(lots, before, sinceMs, untilMs, points)) return true
+        const appeared = before === undefined
+          ? grantAppeared(lots, sinceMs, untilMs, points)
+          : grantAppearedSince(lots, before, sinceMs, untilMs, points)
+        if (appeared) return true
       } catch {
         // A ledger that cannot be read is not a ledger without a grant; the
         // second attempt decides.
@@ -1247,8 +1252,8 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * The ledger as it looks right now, or `undefined` when it cannot be read.
    *
    * A ledger that cannot be read is not an empty ledger, so the picture is
-   * dropped rather than guessed: the check that uses it then falls back to
-   * counting the whole window.
+   * dropped rather than guessed. A missing picture is never evidence that a
+   * new claim added a grant.
    */
   const readLedgerSnapshot = async (credential: OAuthCredential): Promise<CreditLotSnapshot | undefined> => {
     try {
@@ -1269,6 +1274,14 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // it stand in for one is how a check-in gets reported as a success
       // that never happened (issue #17).
       const before = await readLedgerSnapshot(credential)
+      if (before === undefined) {
+        // Without the ledger as it looked before the claim, there is no way
+        // to tell its grant apart from one that was already there. Do not send
+        // a claim that could only be guessed at later; retry when the ledger
+        // can be read.
+        entry.error = '暂时读不到额度明细，未发送签到，稍后再试'
+        return undefined
+      }
       const claimStartedAtMs = Date.now()
       const claim = await claimSignin(credential, region, fetch)
       if (claim === undefined) {
@@ -1294,7 +1307,8 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // counts for it. A claim that says "credited" has to have added a lot
       // of its own, so only what the ledger did not have counts, and the
       // window starts at the claim instead of at midnight: a grant from
-      // earlier in the day cannot stand in for this one.
+      // earlier in the day cannot stand in for this one. The earlier picture
+      // is known here; an unreadable ledger stopped the claim above.
       const alreadyClaimed = claim.result === SIGNIN_CLAIM_RESULT.alreadyClaimed
       const sinceMs = alreadyClaimed ? dayStartMs - GRANT_WINDOW_MS : claimStartedAtMs - GRANT_WINDOW_MS
       const granted = await grantAppearedInLedger(
@@ -1331,7 +1345,12 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
             // is made for it.
             claimed: true,
             // The ledger showed the grant, so the points are confirmed too.
-            ...(granted ? { confirmed: true } : {}),
+            // Otherwise keep the pre-claim picture for the later check. An
+            // "already claimed" answer counts the day's existing grants, so
+            // it has no use for that picture.
+            ...(granted
+              ? { confirmed: true }
+              : alreadyClaimed ? {} : { ledgerBefore: Object.fromEntries(before) }),
           },
         },
         ...(id === DEFAULT_ACCOUNT_ID
@@ -1369,10 +1388,20 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * Confirm a recorded claim whose grant has not been seen in the ledger yet.
    *
    * The upstream may post the points a while after it answers the claim, so
-   * the ledger is asked again here and the record is confirmed when the grant
-   * shows up. A grant that is still missing leaves the record as it is: the
-   * day stays claimed — the upstream took it — and the ledger is asked again
-   * on the next tick.
+   * the ledger is asked again here. For a newly credited claim, only a lot
+   * absent from the pre-claim picture — or growth in one that was already
+   * there — can confirm it. A lot that was already present is not evidence
+   * for this claim, however recently it was granted.
+   *
+   * A record left pending by an older build carries no picture. Take one from
+   * the current ledger and wait for the next read: old lots cannot be ruled
+   * out, and guessing from them is what produced false confirmations. An
+   * "already claimed" answer is different: its grant belongs to the earlier
+   * claim, so it still counts the day's existing lots.
+   *
+   * A grant that is still missing leaves the record as it is: the day stays
+   * claimed — the upstream took it — and the ledger is asked again on the
+   * next tick.
    */
   const confirmPendingGrant = async (
     id: string,
@@ -1381,23 +1410,46 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   ): Promise<void> => {
     const entry = signinEntry(id)
     const points = record.lastClaimPoints ?? 0
+    const pendingMessage = '签到已完成，额度明细暂未显示今天的入账，插件会继续核对'
     // The grant this claim produced is the one that came after the claim, so
     // the window starts there: a grant from earlier in the day — a gift, a
     // plan bonus, another client's own check-in — cannot confirm this claim
     // (issue #17). The far end stays open, because the upstream may post the
     // points a while after it answered the claim.
     const sinceMs = (record.lastClaimAtMs ?? localDayStartMs(Date.now(), timezoneId())) - GRANT_WINDOW_MS
-    const granted = await grantAppearedInLedger(credential, points, sinceMs)
+    const alreadyClaimed = record.lastClaimResult === SIGNIN_CLAIM_RESULT.alreadyClaimed
+    let before: CreditLotSnapshot | undefined
+    if (!alreadyClaimed) {
+      if (record.ledgerBefore === undefined) {
+        const baseline = await readLedgerSnapshot(credential)
+        if (baseline !== undefined) {
+          pluginState = {
+            ...pluginState,
+            claims: {
+              ...(pluginState.claims ?? {}),
+              [id]: { ...record, ledgerBefore: Object.fromEntries(baseline) },
+            },
+          }
+          await writePluginState(pluginState)
+        }
+        entry.error = pendingMessage
+        return
+      }
+      before = new Map(Object.entries(record.ledgerBefore))
+    }
+    const granted = await grantAppearedInLedger(credential, points, sinceMs, before)
     if (!granted) {
-      entry.error = '签到已完成，额度明细暂未显示今天的入账，插件会继续核对'
+      entry.error = pendingMessage
       return
     }
     entry.error = undefined
+    const confirmedRecord: AccountClaimRecord = { ...record, confirmed: true }
+    delete confirmedRecord.ledgerBefore
     pluginState = {
       ...pluginState,
       claims: {
         ...(pluginState.claims ?? {}),
-        [id]: { ...record, confirmed: true },
+        [id]: confirmedRecord,
       },
     }
     await writePluginState(pluginState)

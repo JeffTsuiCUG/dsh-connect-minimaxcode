@@ -193,6 +193,14 @@ export interface AccountClaimRecord {
    * not confirmed either, so the ledger is asked again later.
    */
   claimed?: boolean
+  /**
+   * The credit lots already in the ledger when this claim was sent.
+   *
+   * Kept only while the grant is unconfirmed. A later status read compares the
+   * ledger with this picture, so a grant that was already there cannot be
+   * mistaken for the one this claim promised.
+   */
+  ledgerBefore?: Record<string, number>
 }
 
 /** One account held beside the primary one, signed in with its own credential. */
@@ -640,6 +648,7 @@ function parseAccountClaims(value: unknown): Record<string, AccountClaimRecord> 
     if (typeof entry !== 'object' || entry === null) continue
     const record = entry as Record<string, unknown>
     if (typeof record.lastClaimDay !== 'string' && typeof record.lastClaimAtMs !== 'number') continue
+    const ledgerBefore = parseClaimLedgerBefore(record.ledgerBefore)
     claims[id] = {
       ...(typeof record.lastClaimDay === 'string' ? { lastClaimDay: record.lastClaimDay } : {}),
       ...(typeof record.lastClaimAtMs === 'number' ? { lastClaimAtMs: record.lastClaimAtMs } : {}),
@@ -647,9 +656,26 @@ function parseAccountClaims(value: unknown): Record<string, AccountClaimRecord> 
       ...(typeof record.lastClaimResult === 'number' ? { lastClaimResult: record.lastClaimResult } : {}),
       ...(typeof record.confirmed === 'boolean' ? { confirmed: record.confirmed } : {}),
       ...(typeof record.claimed === 'boolean' ? { claimed: record.claimed } : {}),
+      ...(ledgerBefore === undefined ? {} : { ledgerBefore }),
     }
   }
   return Object.keys(claims).length === 0 ? undefined : claims
+}
+
+/**
+ * Parse the pre-claim ledger picture kept beside an unconfirmed claim.
+ *
+ * An empty picture is valid and means the ledger had no lots before the
+ * claim. A partly malformed picture is dropped whole: ignoring only the bad
+ * entries could make an old grant look new.
+ */
+function parseClaimLedgerBefore(value: unknown): Record<string, number> | undefined {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return undefined
+  const entries = Object.entries(value as Record<string, unknown>)
+  if (!entries.every(([key, granted]) => key.length > 0 && typeof granted === 'number' && Number.isFinite(granted) && granted >= 0)) {
+    return undefined
+  }
+  return Object.fromEntries(entries) as Record<string, number>
 }
 
 /**
