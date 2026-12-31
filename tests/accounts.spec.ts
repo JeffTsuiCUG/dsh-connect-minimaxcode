@@ -727,6 +727,81 @@ describe('what a claim says it did', () => {
     expect(record?.confirmed).toBeUndefined()
   })
 
+  it('does not report a grant the ledger already had', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    // The ledger already holds a grant of the day's size, made minutes before
+    // this claim by something else — a gift, a plan bonus, the desktop app's
+    // own check-in. It is not this claim's grant, and counting it is how a
+    // check-in gets reported as a success that never happened (issue #17).
+    const grantedAtMs = Date.now() - 2 * 60 * 1000
+    stubFetch(url => url.includes('/signin/claim')
+      ? claimAnswer(1, { scene: 3, days: [{ day_no: 3, points: 400, bonus_points: 0, status: SIGNIN_DAY_STATUS.claimed, is_today: true }] })
+      : url.includes('/credit/details')
+        ? {
+          status: 200,
+          json: {
+            details: [{
+              granted_amount: '400.00',
+              remaining_amount: '400.00',
+              consumed_amount: '0.00',
+              granted_at_ms: grantedAtMs,
+              expire_at_ms: grantedAtMs + 30 * 24 * 60 * 1000,
+              credit_type: 1,
+            }],
+            total_count: 1,
+          },
+        }
+        : undefined)
+    const { action } = await mount(dir)
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(false)
+    expect(String(claimed.error)).toContain('额度明细')
+    // The day is still remembered as claimed — the upstream took it — but the
+    // points were not seen in the ledger, so the record is not confirmed.
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.claimed).toBe(true)
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.confirmed).toBeUndefined()
+  })
+
+  it('reports the grant the claim added to the ledger', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    // The ledger is empty until the claim has been sent, and holds the day's
+    // grant afterwards: the grant this claim produced.
+    let claimSent = false
+    stubFetch(url => {
+      if (url.includes('/signin/claim')) {
+        claimSent = true
+        return claimAnswer(1, { scene: 3, days: [{ day_no: 3, points: 400, bonus_points: 0, status: SIGNIN_DAY_STATUS.claimed, is_today: true }] })
+      }
+      if (url.includes('/credit/details')) {
+        return claimSent
+          ? {
+            status: 200,
+            json: {
+              details: [{
+                granted_amount: '400.00',
+                remaining_amount: '400.00',
+                consumed_amount: '0.00',
+                granted_at_ms: Date.now(),
+                expire_at_ms: Date.now() + 30 * 24 * 60 * 1000,
+                credit_type: 2,
+              }],
+              total_count: 1,
+            },
+          }
+          : { status: 200, json: { details: [], total_count: 0 } }
+      }
+      return undefined
+    })
+    const { action } = await mount(dir)
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(true)
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]?.confirmed).toBe(true)
+  })
+
   it('confirms a claim whose points the ledger showed later', async () => {
     const dir = await freshDir()
     await writePrimary(dir)

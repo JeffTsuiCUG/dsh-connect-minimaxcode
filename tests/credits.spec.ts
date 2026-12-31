@@ -17,6 +17,7 @@ import {
   expiresInMs,
   fetchCreditLots,
   grantAppeared,
+  grantAppearedSince,
   parseActivityNotice,
   parseCreditLots,
   parseCreditSummary,
@@ -27,6 +28,7 @@ import {
   fetchResetCards,
   readDesktopAuthState,
   readOAuthCredential,
+  snapshotCreditLots,
   summarizeExpiry,
   type OAuthCredential,
 } from '../src/credits.ts'
@@ -307,6 +309,53 @@ describe('the grant a claim promised', () => {
   it('wants a grant of its own even when the claim says no points', () => {
     expect(grantAppeared([lot(NOW, 400)], NOW - 60_000, NOW + 60_000, 0)).toBe(true)
     expect(grantAppeared([], NOW - 60_000, NOW + 60_000, 0)).toBe(false)
+  })
+})
+
+describe('the grant a claim added to the ledger', () => {
+  const DAY = 86_400_000
+  const NOW = Date.parse('2026-10-19T12:00:00Z')
+
+  const lot = (grantedAtMs: number, granted: number) => ({
+    granted,
+    remaining: granted,
+    consumed: 0,
+    grantedAtMs,
+    expireAtMs: grantedAtMs + DAY,
+  })
+
+  it('counts the lot that appeared after the claim', () => {
+    const before = snapshotCreditLots([lot(NOW - 30 * 60_000, 400)])
+    const after = [lot(NOW - 30 * 60_000, 400), lot(NOW, 400)]
+    expect(grantAppearedSince(after, before, NOW - 60_000, NOW + 60_000, 400)).toBe(true)
+  })
+
+  it('does not count a grant that was already in the ledger', () => {
+    // The grant another source made — a gift, a plan bonus, the desktop
+    // app's own check-in — is not this claim's grant, and letting it stand
+    // in for one is how a check-in is reported as a success that never
+    // happened (issue #17).
+    const before = snapshotCreditLots([lot(NOW - 30 * 60_000, 400)])
+    expect(grantAppearedSince([lot(NOW - 30 * 60_000, 400)], before, NOW - 60_000, NOW + 60_000, 400)).toBe(false)
+  })
+
+  it('counts a lot that grew by what it grew by', () => {
+    const before = snapshotCreditLots([lot(NOW - 60_000, 400)])
+    const after = [lot(NOW - 60_000, 800)]
+    expect(grantAppearedSince(after, before, NOW - 60_000, NOW + 60_000, 400)).toBe(true)
+    expect(grantAppearedSince(after, before, NOW - 60_000, NOW + 60_000, 800)).toBe(false)
+  })
+
+  it('counts the whole window when the ledger before the claim is unknown', () => {
+    // A ledger that cannot be read is not an empty one: the check falls back
+    // to what it did before.
+    expect(grantAppearedSince([lot(NOW, 400)], undefined, NOW - 60_000, NOW + 60_000, 400)).toBe(true)
+    expect(grantAppearedSince([], undefined, NOW - 60_000, NOW + 60_000, 400)).toBe(false)
+  })
+
+  it('ignores a lot that sits outside the window', () => {
+    const before = snapshotCreditLots([])
+    expect(grantAppearedSince([lot(NOW + DAY, 400)], before, NOW - 60_000, NOW + 60_000, 400)).toBe(false)
   })
 })
 

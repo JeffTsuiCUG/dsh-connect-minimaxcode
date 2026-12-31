@@ -965,6 +965,78 @@ export function grantAppeared(
 }
 
 /**
+ * A picture of the ledger, taken before a claim.
+ *
+ * A lot carries only what it was granted and when, so nothing in it says
+ * which claim produced it. What the ledger looked like before the claim does:
+ * the grant that claim produced is the one the ledger did not have yet.
+ */
+export type CreditLotSnapshot = ReadonlyMap<string, number>
+
+/**
+ * Identify one lot.
+ *
+ * The moment it was granted tells two lots apart — the upstream writes them
+ * in milliseconds — and its kind belongs to the identity as well, because
+ * the same grant can exist once per kind.
+ *
+ * @param lot - The lot to name.
+ * @returns The key that names it.
+ */
+function lotKey(lot: CreditLot): string {
+  return `${lot.grantedAtMs}|${lot.creditType ?? ''}`
+}
+
+/**
+ * Take a picture of the ledger.
+ *
+ * @param lots - The lots the ledger holds.
+ * @returns How much each lot was granted, keyed by the lot itself.
+ */
+export function snapshotCreditLots(lots: readonly CreditLot[]): CreditLotSnapshot {
+  const snapshot = new Map<string, number>()
+  for (const lot of lots) snapshot.set(lotKey(lot), lot.granted)
+  return snapshot
+}
+
+/**
+ * Whether a ledger shows the grant a claim produced.
+ *
+ * When the ledger as it looked before the claim is known, only what the claim
+ * added counts: a lot that was already there — a gift from another source, a
+ * plan bonus, the desktop app's own check-in — is not this claim's grant, and
+ * letting it stand in for one is how a check-in gets reported as a success
+ * that never happened. A lot that grew counts by what it grew by.
+ *
+ * Without that picture the whole window counts, as it did before: a ledger
+ * that cannot be read is not an empty one, and a claim that was answered
+ * still deserves its grant looked for.
+ *
+ * @param lots - The lots the ledger holds now.
+ * @param before - The ledger as it looked before the claim, when it is known.
+ * @param sinceMs - The start of the window the grant may sit in.
+ * @param untilMs - The end of the window the grant may sit in.
+ * @param points - How much the claim promised.
+ * @returns Whether the points are there.
+ */
+export function grantAppearedSince(
+  lots: readonly CreditLot[],
+  before: CreditLotSnapshot | undefined,
+  sinceMs: number,
+  untilMs: number,
+  points: number,
+): boolean {
+  let granted = 0
+  for (const lot of lots) {
+    if (lot.grantedAtMs < sinceMs || lot.grantedAtMs > untilMs) continue
+    const previous = before?.get(lotKey(lot)) ?? 0
+    const delta = lot.granted - previous
+    if (delta > 0) granted += delta
+  }
+  return granted >= Math.max(points, 1) - 0.001
+}
+
+/**
  * How long the credit-pool document is trusted.
  *
  * Short on purpose: it carries the two spending preferences, which the person

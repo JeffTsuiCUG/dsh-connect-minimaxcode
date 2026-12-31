@@ -66,7 +66,7 @@ import {
   type WebRuntimeFace,
 } from './web.ts'
 import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
-import { GRANT_WINDOW_MS, fetchCreditLots, grantAppeared } from './credits.ts'
+import { GRANT_WINDOW_MS, fetchCreditLots, grantAppearedSince, snapshotCreditLots, type CreditLotSnapshot } from './credits.ts'
 import { MINIMAX_GATEWAYS } from './auth.ts'
 import { createSigninClock } from './signin-clock.ts'
 import { localDayStartMs } from './timezone.ts'
@@ -1220,18 +1220,21 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
    * The ledger may lag behind the claim by a moment, so the second read waits
    * before it gives up — a claim that was credited is not a claim that was
    * lost.
+   *
+   * @param before - The ledger as it looked before the claim, when it is known.
    */
   const grantAppearedInLedger = async (
     credential: OAuthCredential,
     points: number,
     sinceMs: number,
+    before?: CreditLotSnapshot,
   ): Promise<boolean> => {
     const untilMs = Date.now() + GRANT_WINDOW_MS
     for (let attempt = 0; attempt < 2; attempt += 1) {
       if (attempt > 0) await new Promise<void>(resolve => { setTimeout(resolve, 1500) })
       try {
         const lots = await fetchCreditLots(credential, region, fetch)
-        if (grantAppeared(lots, sinceMs, untilMs, points)) return true
+        if (grantAppearedSince(lots, before, sinceMs, untilMs, points)) return true
       } catch {
         // A ledger that cannot be read is not a ledger without a grant; the
         // second attempt decides.
@@ -1240,10 +1243,33 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     return false
   }
 
+  /**
+   * The ledger as it looks right now, or `undefined` when it cannot be read.
+   *
+   * A ledger that cannot be read is not an empty ledger, so the picture is
+   * dropped rather than guessed: the check that uses it then falls back to
+   * counting the whole window.
+   */
+  const readLedgerSnapshot = async (credential: OAuthCredential): Promise<CreditLotSnapshot | undefined> => {
+    try {
+      return snapshotCreditLots(await fetchCreditLots(credential, region, fetch))
+    } catch {
+      return undefined
+    }
+  }
+
   /** Claim today's grant for one account and remember that it happened. */
   const performClaim = async (id: string, credential: OAuthCredential): Promise<SigninClaim | undefined> => {
     const entry = signinEntry(id)
     try {
+      // The ledger as it looks before the claim: the grant this claim
+      // produces is the one the ledger did not have yet. A grant that was
+      // already there — a gift from another source, a plan bonus, the
+      // desktop app's own check-in — is not this claim's grant, and letting
+      // it stand in for one is how a check-in gets reported as a success
+      // that never happened (issue #17).
+      const before = await readLedgerSnapshot(credential)
+      const claimStartedAtMs = Date.now()
       const claim = await claimSignin(credential, region, fetch)
       if (claim === undefined) {
         entry.error = '签到接口没有返回可识别的结果'
@@ -1263,7 +1289,20 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // and grants nothing (issue #18). The ledger records what was really
       // credited, so the ledger decides whether the points landed.
       const dayStartMs = localDayStartMs(Date.now(), timezoneId())
-      const granted = await grantAppearedInLedger(credential, claim.points, dayStartMs - GRANT_WINDOW_MS)
+      // A claim that says "already claimed" granted nothing now — the points
+      // are the ones an earlier claim left in the ledger — so the whole day
+      // counts for it. A claim that says "credited" has to have added a lot
+      // of its own, so only what the ledger did not have counts, and the
+      // window starts at the claim instead of at midnight: a grant from
+      // earlier in the day cannot stand in for this one.
+      const alreadyClaimed = claim.result === SIGNIN_CLAIM_RESULT.alreadyClaimed
+      const sinceMs = alreadyClaimed ? dayStartMs - GRANT_WINDOW_MS : claimStartedAtMs - GRANT_WINDOW_MS
+      const granted = await grantAppearedInLedger(
+        credential,
+        claim.points,
+        sinceMs,
+        alreadyClaimed ? undefined : before,
+      )
       // The day is taken when the upstream's cycle says so; the points are
       // confirmed when the ledger shows them. The upstream may post the grant
       // a while after it answers the claim, so a claim the cycle confirms is
@@ -1342,8 +1381,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   ): Promise<void> => {
     const entry = signinEntry(id)
     const points = record.lastClaimPoints ?? 0
-    const dayStartMs = localDayStartMs(Date.now(), timezoneId())
-    const granted = await grantAppearedInLedger(credential, points, dayStartMs - GRANT_WINDOW_MS)
+    // The grant this claim produced is the one that came after the claim, so
+    // the window starts there: a grant from earlier in the day — a gift, a
+    // plan bonus, another client's own check-in — cannot confirm this claim
+    // (issue #17). The far end stays open, because the upstream may post the
+    // points a while after it answered the claim.
+    const sinceMs = (record.lastClaimAtMs ?? localDayStartMs(Date.now(), timezoneId())) - GRANT_WINDOW_MS
+    const granted = await grantAppearedInLedger(credential, points, sinceMs)
     if (!granted) {
       entry.error = '签到已完成，额度明细暂未显示今天的入账，插件会继续核对'
       return
