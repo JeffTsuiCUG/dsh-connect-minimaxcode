@@ -670,6 +670,7 @@ interface GenerationFailure {
     signinDone: '签到成功，获得 {points} 积分',
     signinAlready: '今天已经签过到，本次没有发放积分',
     signinUnconfirmed: '签到已提交，但上游的签到周期仍显示今日未签到',
+    signinPending: '本次签到已登记，不用重复点；积分到账后会自动记为已确认，稍后刷新查看',
     signinFail: '签到失败：{error}',
     autoUpdated: '自动签到设置已更新',
     actionFailed: '操作未成功',
@@ -879,6 +880,7 @@ interface GenerationFailure {
     signinDone: 'Check-in claimed, {points} credits granted',
     signinAlready: 'Already claimed today; nothing was granted',
     signinUnconfirmed: 'The claim was submitted, but the upstream cycle still shows today as unclaimed',
+    signinPending: 'This check-in is recorded; no need to claim again. Once the credits reach the ledger, it will be marked as confirmed. Refresh later to check.',
     signinFail: 'Check-in failed: {error}',
     autoUpdated: 'Auto check-in setting updated',
     actionFailed: 'The action did not succeed',
@@ -3092,11 +3094,14 @@ interface GenerationFailure {
       /**
        * The note an action's answer earns.
        *
-       * Only `ok === true` is a success. Everything else — a refusal, a host
-       * that answered with something other than JSON, a request that never
-       * left — is a failure, and says why. A check-in the server says was
-       * already claimed grants nothing, so it says that rather than report a
-       * success (issue #17).
+       * Only `ok === true` is a success. A pending outcome is neither a
+       * success nor a failure: the check-in is recorded, and the credits are
+       * still waiting to appear in the ledger, so it says that without a
+       * "failed" prefix. Everything else — a refusal, a host that answered
+       * with something other than JSON, a request that never left — is a
+       * failure, and says why. A check-in the server says was already claimed
+       * grants nothing, so it says that rather than report a success (issue
+       * #17).
        */
       function actionNote(
         answer: Record<string, unknown>,
@@ -3105,11 +3110,12 @@ interface GenerationFailure {
         success?: string,
         already?: string,
       ): string | undefined {
+        const outcome = typeof answer.outcome === 'string' ? answer.outcome : undefined
+        if (outcome === 'pending') return t('signinPending')
         if (answer.ok !== true) return t(failure, { error: answerError(answer, t) })
         const claim = typeof answer.claim === 'object' && answer.claim !== null
           ? answer.claim as { result?: unknown; points?: unknown }
           : undefined
-        const outcome = typeof answer.outcome === 'string' ? answer.outcome : undefined
         if (already !== undefined && (outcome === 'already' || claim?.result === 2)) return t(already)
         if (outcome === 'unconfirmed') return t('signinUnconfirmed')
         if (success === undefined) return undefined

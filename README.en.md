@@ -261,7 +261,11 @@ The plugin page shows which day of the cycle it is, what that day is worth, and 
 
 The automatic claim is deliberately restrained: it only asks when the upstream says the day is claimable, at most once a day, never concurrently, never around any verification, and it shows the reason when something goes wrong rather than retrying quietly. Please check that this is within MiniMax's terms of service yourself.
 
-**"Claimed" is decided by the credit ledger, not by the answer**: the claim's own answer is not the evidence — only the **ledger** (whether a matching grant for the day appears in the credit details) is. The plugin reads the ledger after claiming; when no grant shows up it says "the check-in said it granted the points, but the credit ledger has no entry for today", and it does **not** record the day as claimed — the day can be claimed again.
+**"Claimed" is decided by the credit ledger, not by the answer**: the claim's own answer is not evidence; only the **ledger** confirming that the points actually arrived marks the day as confirmed. Before sending a real claim the plugin records what the ledger looked like; afterwards only credits added beyond that baseline count, so points that were already in the ledger are not credited to this claim.
+
+- **The points have arrived**: the action says "Check-in claimed, N credits granted", and the day is confirmed.
+- **The claim is recorded, the credits are not shown yet**: upstream confirms today has been claimed, but the ledger has not caught up. The message says the check-in is recorded, there is no need to claim again, and the plugin will look again about every half hour; once the grant appears it is confirmed automatically. The day is not claimed a second time.
+- **The ledger cannot be read before claiming**: the claim is not sent this time and the message says why. With automatic claiming on, the background clock tries again about every half hour. When neither the cycle nor the ledger confirms anything, the message gives the failure reason and the day is not recorded as claimed.
 
 **The automatic claim does not need you to open the plugin page**: the plugin runs a background clock inside the host — once about twenty seconds after startup, then every thirty minutes, and once more a minute after midnight in the account's time zone. With the switch on, the day's grant is claimed even if you never open the plugin page.
 
