@@ -955,12 +955,25 @@ interface GenerationFailure {
       const listeners = new Set<(status: StatusDocument | undefined) => void>()
       let snapshot: StatusDocument | undefined
       let timer: ReturnType<typeof setInterval> | undefined
+      /**
+       * The newest status read.
+       *
+       * Reads overlap: the poll does not wait for the read before it, and a
+       * finished action asks for a fresh status as well. A read that started
+       * earlier but lands later describes a state the host has already moved
+       * on from, so it is dropped instead of being allowed to put an older
+       * answer back — the host's newest word is the one that counts.
+       */
+      let statusRead = 0
 
       async function load(): Promise<void> {
+        const read = ++statusRead
         try {
           const response = await fetch(STATUS_PATH, { headers: { accept: 'application/json' } })
           if (!response.ok) return
           const document = await response.json() as StatusDocument
+          // Out of date: a newer read is already on its way.
+          if (read !== statusRead) return
           snapshot = document
           // The display choices come from the host too, but a local choice
           // that is newer than the read keeps its place.
