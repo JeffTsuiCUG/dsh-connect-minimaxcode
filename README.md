@@ -559,6 +559,25 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
 
+### 0.23.2（2026-12-31）
+
+> 版本号是 **patch**：修掉一处「状态读取乱序到达会把显示选项改回旧值」的问题（[#31](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/31)），并吸收 [#30](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/30) 带来的边界用例。**无新增配置项、无接口变化**，插件行为除这一处修复外与 0.23.1 完全一致。
+>
+> **刻意没做**：没有给状态读取加取消（迟到的响应直接丢弃就够了）；没有改 20 秒轮询的节奏；没有把这套取舍扩到别的界面 —— 宿主返回的显示值只有这一处会被采纳。
+
+#### 迟到的状态读取不再把显示选项改回去（issue #31）
+
+- 此前每次状态读取拿到结果就直接采纳，读取之间互不相识：轮询不等待上一次读取完成，动作完成后的刷新也会和在途的读取交叠。于是**较早发起、较晚到达**的那次读取会把较旧的答案放回去 —— 额度胶囊、输入框生成入口、侧栏控制台被改回旧样子，本机缓存也被写成旧值。
+- 现在每次读取带一个序号，**只有最新发起的那次可以落地**，迟到的旧响应直接丢弃；顺序正常时行为不变。
+- 影响范围仅限这一页的显示与本机缓存，不会把旧值写回服务端。
+- 复现这条路径的用例在 `tests/display-preferences-race.spec.ts`：修复前失败（`the late answer undid the newer one: expected true to be false`），修复后通过；[#30](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/30) 带来的 8 个用例也一并守住显示偏好的保存队列与各个界面的即时生效。
+
+#### 按 MiniMax Code 3.1.31 核对过上游契约（因此不需要改代码）
+
+- 插件用到的上游接口对着 3.1.31 的桌面端逐项核对过：**模型目录与鉴权**（`mmoat_` Bearer、`MiniMaxAgent` UA、`X-Device-Id`、`X-Producer-Type: desktop`）、**签到三件套**（`signin/status|claim|config`）、**额度流水**（`credit/details`）、**套餐额度**（`token_plan_credit`）、**H3 生图与视频**、**网页搜索**（`/v1/coding_plan/search`）**都没有破坏性变更**；`agent_generation_controls_config` 与 12-28 的基线**逐字节相同** —— 没有新的市场插件种类，也没有新的模型 id。所以这一版**不需要**跟着上游改任何代码。
+- 3.1.31 新增的东西都不在本插件的职责范围内：第三方插件市场（只有桌面端本地路由，公开域名上并不存在）、企微/钉钉的 IM Bot 通道（另一套账号体系）、Bunny 助手界面，以及两个开机引导用的远程配置（`agent_home_logo_config`、`agent_desktop_bunny_onboarding_config`）。
+- **刻意没做**：没有为了「跟上版本」去接这些新接口 —— 它们要么与 MiniMax 账号无关，要么公开域名上不可用；等它们真正影响到模型或生成能力时再接，那时会是另一个 minor 版本。
+
 ### 0.23.1（2026-12-30）
 
 > 版本号是 **patch**：只补文档 —— 0.23.0 的更新记录此前没有写进 README，这次补上。**无新增配置项、无接口变化**，插件行为与 0.23.0 完全一致。
@@ -1387,7 +1406,7 @@ dsh plugin --profile web add @shatyuka/dsh-llm-codebuddy
 - **[ThomasOscar](https://github.com/ThomasOscar)** —— 指出未签名的 claim 不发积分、以及缺少后台定时触发（[#18](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/18)）。0.19.0 把「接口说签过了」与「额度明细确认入账了」分开记，旧记录不再挡住当天的签到；0.20.0 按桌面 App 的规则签名、以额度明细为准，并给签到挂上插件自己的后台时钟。**仍在进行**：issue 还开着。
 - **[suizhuchen](https://github.com/suizhuchen)** —— 让状态文件在被 Windows 锁住时也能写下去（[#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)）：固定名的临时文件 + rename 的写法遇到并发写者或被占用的目标会失败，如今按可恢复的方式处理。0.20.0。
 - **[henrya2](https://github.com/henrya2)** —— 报「无法使用 MiniMax M Plan 的 web_search」（[#22](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/22)）：0.22.0 接入 MiniMax 自带的网页搜索与网页读取，宿主里可以直接选这两个 provider。
-- **[SpaceRelay](https://github.com/SpaceRelay)** —— 五处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#20](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/20) / [#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)，0.20.0 —— 这正是「额度不更新、模型调用全失败」的根因）；让积分胶囊跟着**实际生效的** provider 显示（[#23](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/23) / [#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)，0.20.0）；侧栏控制台**可以彻底关掉**，图标与面板一起收起、不留空位（[#26](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/26) / [#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)，0.22.0）；输入框的生成入口支持图片与视频两种模式（[#27](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/27)，0.22.0）；显示偏好本地缓存、输入框入口按会话实际生效的渠道判定（[#29](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/29)，0.23.0 吸收了其中两点）。
+- **[SpaceRelay](https://github.com/SpaceRelay)** —— 六处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#20](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/20) / [#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)，0.20.0 —— 这正是「额度不更新、模型调用全失败」的根因）；让积分胶囊跟着**实际生效的** provider 显示（[#23](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/23) / [#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)，0.20.0）；侧栏控制台**可以彻底关掉**，图标与面板一起收起、不留空位（[#26](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/26) / [#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)，0.22.0）；输入框的生成入口支持图片与视频两种模式（[#27](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/27)，0.22.0）；显示偏好本地缓存、输入框入口按会话实际生效的渠道判定（[#29](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/29)，0.23.0 吸收了其中两点）；以及为显示偏好补上成套的边界用例（[#30](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/30)，0.23.2 —— 保存队列、各界面的即时生效与回滚、两个侧栏注册的释放），并报出「状态读取乱序到达会把显示选项改回旧值」（[#31](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/31)，0.23.2 修复：只有最新发起的那次读取可以落地）。
 - 插件作者：**[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## 致谢
