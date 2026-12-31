@@ -2089,6 +2089,14 @@ interface AccountClaimRecord {
    * not confirmed either, so the ledger is asked again later.
    */
   claimed?: boolean;
+  /**
+   * The credit lots already in the ledger when this claim was sent.
+   *
+   * Kept only while the grant is unconfirmed. A later status read compares the
+   * ledger with this picture, so a grant that was already there cannot be
+   * mistaken for the one this claim promised.
+   */
+  ledgerBefore?: Record<string, number>;
 }
 /** One account held beside the primary one, signed in with its own credential. */
 interface StoredAccount {

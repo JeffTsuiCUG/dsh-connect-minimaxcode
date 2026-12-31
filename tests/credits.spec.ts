@@ -346,11 +346,10 @@ describe('the grant a claim added to the ledger', () => {
     expect(grantAppearedSince(after, before, NOW - 60_000, NOW + 60_000, 800)).toBe(false)
   })
 
-  it('counts the whole window when the ledger before the claim is unknown', () => {
-    // A ledger that cannot be read is not an empty one: the check falls back
-    // to what it did before.
-    expect(grantAppearedSince([lot(NOW, 400)], undefined, NOW - 60_000, NOW + 60_000, 400)).toBe(true)
-    expect(grantAppearedSince([], undefined, NOW - 60_000, NOW + 60_000, 400)).toBe(false)
+  it('counts a new lot when the pre-claim ledger was known to be empty', () => {
+    const before = snapshotCreditLots([])
+    expect(grantAppearedSince([lot(NOW, 400)], before, NOW - 60_000, NOW + 60_000, 400)).toBe(true)
+    expect(grantAppearedSince([], before, NOW - 60_000, NOW + 60_000, 400)).toBe(false)
   })
 
   it('ignores a lot that sits outside the window', () => {
