@@ -305,6 +305,19 @@ const CREDIT_TTL_MS = 30 * 1000
 const SIGNIN_TTL_MS = 5 * 60 * 1000
 
 /**
+ * A claim the upstream has recorded but whose grant the ledger has not shown
+ * yet. It is not a failure of the claim and not a confirmed grant: say what
+ * is still missing and when the plugin will look again.
+ */
+const PENDING_CLAIM_MESSAGE = '签到已登记，额度明细暂未显示今天的入账；插件会继续核对（约每半小时一次），稍后刷新页面查看'
+
+/** What one claim attempt left behind, for the action route to report. */
+type ClaimAttempt =
+  | { kind: 'answered'; claim: SigninClaim; outcome: 'credited' | 'already' | 'unconfirmed' }
+  | { kind: 'pending' }
+  | { kind: 'failed' }
+
+/**
  * What a profile may configure about this plugin.
  *
  * Read from the loader's own config — the `config:` block a profile's
@@ -1264,7 +1277,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   }
 
   /** Claim today's grant for one account and remember that it happened. */
-  const performClaim = async (id: string, credential: OAuthCredential): Promise<SigninClaim | undefined> => {
+  const performClaim = async (id: string, credential: OAuthCredential): Promise<ClaimAttempt> => {
     const entry = signinEntry(id)
     try {
       // The ledger as it looks before the claim: the grant this claim
@@ -1279,14 +1292,14 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         // to tell its grant apart from one that was already there. Do not send
         // a claim that could only be guessed at later; retry when the ledger
         // can be read.
-        entry.error = '暂时读不到额度明细，未发送签到，稍后再试'
-        return undefined
+        entry.error = '暂时读不到额度明细，本次未发送签到；稍后再试（开启自动签到后，插件约每半小时自动重试）'
+        return { kind: 'failed' }
       }
       const claimStartedAtMs = Date.now()
       const claim = await claimSignin(credential, region, fetch)
       if (claim === undefined) {
         entry.error = '签到接口没有返回可识别的结果'
-        return undefined
+        return { kind: 'failed' }
       }
       entry.claim = claim
       entry.error = undefined
@@ -1324,7 +1337,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       // claimed again, and the ledger is asked again on a later tick.
       if (!granted && !cycleConfirmed) {
         entry.error = '签到接口说已发放，但额度明细里没有今天的入账'
-        return undefined
+        return { kind: 'failed' }
       }
       // The claim happened, whatever the day was; the day is what stops a
       // second claim from being made. It is recorded per account, so each
@@ -1363,8 +1376,8 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         // points have not been seen in the ledger yet. That is not a success
         // to report — the card says what is missing and the ledger is asked
         // again on a later tick, where the grant may show up.
-        entry.error = '签到已完成，额度明细暂未显示今天的入账，插件会继续核对'
-        return undefined
+        entry.error = PENDING_CLAIM_MESSAGE
+        return { kind: 'pending' }
       }
       // The balance moved, so the balance is worth re-reading — when the
       // account that moved is the one the balance describes.
@@ -1372,15 +1385,22 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         lastCreditAtMs = 0
         void refreshCredits()
       }
-      return claim
+      return {
+        kind: 'answered',
+        claim,
+        // What happened, named by the host so the card can say it in its own
+        // words: a grant, a day already claimed, or a claim the cycle does
+        // not confirm.
+        outcome: alreadyClaimed ? 'already' : claimConfirmed(claim) ? 'credited' : 'unconfirmed',
+      }
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error)
       if (isUnauthorized(message)) {
         await revokeAccount(id, credential.token)
-        return undefined
+        return { kind: 'failed' }
       }
       entry.error = message
-      return undefined
+      return { kind: 'failed' }
     }
   }
 
@@ -1410,7 +1430,6 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   ): Promise<void> => {
     const entry = signinEntry(id)
     const points = record.lastClaimPoints ?? 0
-    const pendingMessage = '签到已完成，额度明细暂未显示今天的入账，插件会继续核对'
     // The grant this claim produced is the one that came after the claim, so
     // the window starts there: a grant from earlier in the day — a gift, a
     // plan bonus, another client's own check-in — cannot confirm this claim
@@ -1432,14 +1451,14 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
           }
           await writePluginState(pluginState)
         }
-        entry.error = pendingMessage
+        entry.error = PENDING_CLAIM_MESSAGE
         return
       }
       before = new Map(Object.entries(record.ledgerBefore))
     }
     const granted = await grantAppearedInLedger(credential, points, sinceMs, before)
     if (!granted) {
-      entry.error = pendingMessage
+      entry.error = PENDING_CLAIM_MESSAGE
       return
     }
     entry.error = undefined
@@ -2130,22 +2149,18 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         if (state.state !== 'signed-in') {
           return { ok: false, accountId, state: state.state, error: '尚未登录' }
         }
-        const claim = await performClaim(accountId, state.credential)
+        const attempt = await performClaim(accountId, state.credential)
         const entry = signinStates.get(accountId)
-        return claim === undefined
-          ? { ok: false, accountId, error: entry?.error ?? '签到失败' }
-          : {
-            ok: true,
-            accountId,
-            claim,
-            panel: entry?.panel,
-            // What happened, named by the host so the card can say it in its
-            // own words: a grant, a day already claimed, or a claim the
-            // cycle does not confirm.
-            outcome: claim.result === SIGNIN_CLAIM_RESULT.alreadyClaimed
-              ? 'already'
-              : claimConfirmed(claim) ? 'credited' : 'unconfirmed',
-          }
+        if (attempt.kind === 'answered') {
+          return { ok: true, accountId, claim: attempt.claim, panel: entry?.panel, outcome: attempt.outcome }
+        }
+        if (attempt.kind === 'pending') {
+          // The day is recorded and must not be claimed again, but the points
+          // are not confirmed yet. Keep ok:false (it is not a success) and
+          // name the state, so the card does not print this as a failure.
+          return { ok: false, accountId, outcome: 'pending', error: entry?.error ?? PENDING_CLAIM_MESSAGE }
+        }
+        return { ok: false, accountId, error: entry?.error ?? '签到失败' }
       }
       case 'login-start': {
         const session = await startDeviceLogin(region)

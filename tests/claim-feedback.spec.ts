@@ -236,6 +236,14 @@ describe('a check-in claim reports what happened', () => {
     expect(note).not.toContain('签到成功')
   })
 
+  it('says a recorded claim is waiting for its credits, neither failed nor granted', async () => {
+    const panel = await consolePanel(STATUS, () => json({ ok: false, outcome: 'pending', error: '签到已登记，额度明细暂未显示今天的入账；插件会继续核对（约每半小时一次），稍后刷新页面查看' }))
+    const note = await panel.claim()
+    expect(note).toBe('本次签到已登记，不用重复点；积分到账后会自动记为已确认，稍后刷新查看')
+    expect(note).not.toContain('签到失败')
+    expect(note).not.toContain('签到成功')
+  })
+
   it('reports a refusal in the host\'s own words', async () => {
     const panel = await consolePanel(STATUS, () => json({ ok: false, error: '尚未登录' }))
     expect(await panel.claim()).toBe('签到失败：尚未登录')
@@ -301,6 +309,17 @@ describe('the plugin page says what the claim did', () => {
     expect(note).toBe('签到成功，获得 400 积分')
   })
 
+  it('reports a recorded claim waiting for its credits without calling it a failure', async () => {
+    const page = await pluginPage(STATUS, () => json({ ok: false, outcome: 'pending', error: '签到已登记，额度明细暂未显示今天的入账；插件会继续核对（约每半小时一次），稍后刷新页面查看' }))
+    const note = await page.press(elements => {
+      const block = elements.find(entry => entry.props['data-minimax-signin'] !== undefined)
+      return block === undefined ? undefined : all(block).find(entry => entry.type === 'button')
+    }, 'data-minimax-signin-note')
+    expect(note).toBe('本次签到已登记，不用重复点；积分到账后会自动记为已确认，稍后刷新查看')
+    expect(note).not.toContain('签到失败')
+    expect(note).not.toContain('签到成功')
+  })
+
   it('reports a refusal under the account pool, for the account that was asked', async () => {
     const status = { ...STATUS, accounts: [MAIN, BACKUP] }
     const page = await pluginPage(status, () => json({ ok: false, error: '账号已退出登录' }))
@@ -309,6 +328,21 @@ describe('the plugin page says what the claim did', () => {
       'data-minimax-accounts-note',
     )
     expect(note).toBe('签到失败：账号已退出登录')
+    const calls = page.loaded.requests.filter(entry => entry.url.includes('action'))
+    expect(calls.at(-1)!.url).toContain('action=claim')
+    expect(calls.at(-1)!.body).toContain('"accountId":"acct_backup"')
+  })
+
+  it('reports a pending claim under the account pool in the same neutral words', async () => {
+    const status = { ...STATUS, accounts: [MAIN, BACKUP] }
+    const page = await pluginPage(status, () => json({ ok: false, outcome: 'pending', error: '签到已登记，额度明细暂未显示今天的入账；插件会继续核对（约每半小时一次），稍后刷新页面查看' }))
+    const note = await page.press(
+      elements => elements.find(entry => entry.props['data-minimax-account-claim'] === 'acct_backup'),
+      'data-minimax-accounts-note',
+    )
+    expect(note).toBe('本次签到已登记，不用重复点；积分到账后会自动记为已确认，稍后刷新查看')
+    expect(note).not.toContain('签到失败')
+    expect(note).not.toContain('签到成功')
     const calls = page.loaded.requests.filter(entry => entry.url.includes('action'))
     expect(calls.at(-1)!.url).toContain('action=claim')
     expect(calls.at(-1)!.body).toContain('"accountId":"acct_backup"')

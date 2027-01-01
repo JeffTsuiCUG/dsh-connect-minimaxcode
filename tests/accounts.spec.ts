@@ -727,6 +727,28 @@ describe('what a claim says it did', () => {
     expect(record?.confirmed).toBeUndefined()
   })
 
+  it('keeps a claim pending only when the cycle or the ledger supports it', async () => {
+    const dir = await freshDir()
+    await writePrimary(dir)
+    stubFetch(url => {
+      if (url.includes('/signin/claim')) {
+        return claimAnswer(1, { scene: 3, days: [{ day_no: 3, points: 400, bonus_points: 0, status: SIGNIN_DAY_STATUS.claimable, is_today: true }] })
+      }
+      if (url.includes('/credit/details')) return { status: 200, json: { details: [], total_count: 0 } }
+      return undefined
+    })
+    const { action } = await mount(dir)
+
+    const claimed = await action('claim')
+    expect(claimed.ok).toBe(false)
+    // Neither the cycle nor the ledger says this claim was recorded, so the
+    // card must report a failure and must not offer the pending wording.
+    expect(claimed.outcome).toBeUndefined()
+    expect(String(claimed.error)).toContain('额度明细里没有今天的入账')
+    const state = await readPluginState({ DSH_HOME: dir })
+    expect(state.claims?.[DEFAULT_ACCOUNT_ID]).toBeUndefined()
+  })
+
   it('does not report a grant the ledger already had', async () => {
     const dir = await freshDir()
     await writePrimary(dir)
@@ -939,7 +961,9 @@ describe('a claim checked against the ledger it started from', () => {
 
     const claimed = await action('claim')
     expect(claimed.ok).toBe(false)
+    expect(claimed.outcome).toBeUndefined()
     expect(String(claimed.error)).toContain('未发送签到')
+    expect(String(claimed.error)).toContain('约每半小时自动重试')
     // Without a before-picture the grant could never be told apart from an
     // older lot, so the request is not sent at all.
     expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
@@ -958,7 +982,9 @@ describe('a claim checked against the ledger it started from', () => {
 
     const claimed = await action('claim')
     expect(claimed.ok).toBe(false)
+    expect(claimed.outcome).toBe('pending')
     expect(String(claimed.error)).toContain('暂未显示')
+    expect(String(claimed.error)).toContain('约每半小时一次')
     const state = await readPluginState({ DSH_HOME: dir })
     const record = state.claims?.[DEFAULT_ACCOUNT_ID]
     expect(record?.claimed).toBe(true)
@@ -1066,24 +1092,28 @@ describe('a claim checked against the ledger it started from', () => {
     }), 'utf8')
     const first = await mount(dir)
 
-    await first.status()
+    const firstStatus = await first.status()
     let state = await readPluginState({ DSH_HOME: dir })
     let record = state.claims?.[DEFAULT_ACCOUNT_ID]
     expect(record?.claimed).toBe(true)
     expect(record?.confirmed).toBeUndefined()
     expect(record?.ledgerBefore).toEqual({ [`${oldGrantedAtMs}|1`]: 400 })
     expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
+    // Still waiting for a grant, for a day the upstream already took: the
+    // page says so and says when it will look again.
+    expect(firstStatus.signin?.error).toContain('约每半小时一次')
 
     // A later read brings a grant that was not in that fresh picture.
     const newGrantedAtMs = Date.now()
     lots = [...lots, ledgerLot(newGrantedAtMs, 400, 2)]
     const second = await mount(dir)
 
-    await second.status()
+    const secondStatus = await second.status()
     state = await readPluginState({ DSH_HOME: dir })
     record = state.claims?.[DEFAULT_ACCOUNT_ID]
     expect(record?.confirmed).toBe(true)
     expect(record?.ledgerBefore).toBeUndefined()
+    expect(secondStatus.signin?.error).toBeUndefined()
     expect(asked.filter(call => call.url.includes('/signin/claim'))).toHaveLength(0)
   })
 })
