@@ -487,7 +487,7 @@ The same usage summary also carries the consumption **split by day** (`date_mode
 - **Sidebar console**: the narrow rail cannot hold a year, so it draws the **last 12 weeks**.
 - **The pill's hover panel**: the **last 8 weeks**, enough to see at a glance whether the last few days were unusually expensive.
 
-The shades are cut at **quantiles** (25% / 50% / 75%), not at the maximum — cut at the maximum, an ordinary day lands in the same band as a busy one and the chart says nothing. A day with no usage is left **empty**, and the window's first and last days are still marked, so "which days were quiet" is information too. Hovering a square shows "2026-12-03 · 12345 tokens".
+The shades are cut at **quantiles** (25% / 50% / 75%), not at the maximum — cut at the maximum, an ordinary day lands in the same band as a busy one and the chart says nothing. A day with no usage is drawn in the **lightest shade** (near-blank), and the window's first and last days are still marked, so "which days were quiet" is information too. Hovering a square shows "2026-12-03 · 12345 tokens".
 
 > The data comes from `date_model_usage`, not `daily_token_usage`: the latter carries numbers **without dates**, and its base day is one day behind today, so it does not line up with the ledger. Upstream's `heatmap_days=365` parameter only serves its own interface; the plugin draws by the dates it gets back.
 
@@ -652,7 +652,7 @@ Every entry in the changelog opens with why it is that level, and with **what th
 
 - The upstream usage summary (`/backend/account/token_plan/usage_summary`) carries the consumption split by day in the same response. The plugin parses the part that **comes with dates** (`date_model_usage`), sorts it by date and draws a calendar: one column per week, seven days per column, the squares shaded by how much that day was spent, with month ticks on top.
 - The plugin page draws the **whole year** (365 days, 53 columns), the sidebar console the **last 12 weeks**, the pill's hover panel the **last 8 weeks** — one dataset, three widths. Hovering a square shows "date · token count".
-- The shades are cut at **quantiles** (25% / 50% / 75%), not at the maximum: cut at the maximum, an ordinary day and a busy day land in the same band. A day with no usage is left empty, while the window's first and last days are still marked.
+- The shades are cut at **quantiles** (25% / 50% / 75%), not at the maximum: cut at the maximum, an ordinary day and a busy day land in the same band. A day with no usage is drawn in the lightest shade, while the window's first and last days are still marked.
 - The status document gains `usageProfile.dailyUsage` (`from` / `to` / `days[]`), pinned by `tests/usage-profile.spec.ts` (parsing the series, the quiet days, a broken row) and by `tests/client.spec.ts` and `tests/sidebar-console.spec.ts` (all three surfaces draw it).
 
 #### The console's reset-allowance button no longer wraps into three lines
