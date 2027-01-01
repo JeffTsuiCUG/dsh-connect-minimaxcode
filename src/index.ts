@@ -39,7 +39,7 @@ import {
   normalizeImageArea,
 } from './image-model.ts'
 import { classifyFailure, cooldownFor } from './failure.ts'
-import { cooldownForKind, pickAccount, type RotationPick } from './rotation.ts'
+import { cooldownForKind, pickAccount, pickRichestAccount, type AccountBalance, type RotationPick } from './rotation.ts'
 import type { CallOutcome } from './adapter.ts'
 import { MINIMAX_ACTION_PATH, MINIMAX_CAPABILITY_PATH, MINIMAX_GENERATE_PATH, MINIMAX_STATUS_PATH, isLoopback, statusDocument, type AccountStatus, type ActivityStatus, type CreditStatus, type DiagnosticsStatus, type ModelStatus, type PlanStatus, type PreferenceStatus, type RateLimitStatus, type ResetCardStatus, type StatusDeps, type UsageStatus, type UsageProfileStatus, type SigninStatus, type LoginStatus } from './status-route.ts'
 import {
@@ -65,7 +65,7 @@ import {
   type MiniMaxWebDeps,
   type WebRuntimeFace,
 } from './web.ts'
-import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
+import { MINIMAX_ACCOUNT_HOSTS, MinimaxCredits, ensureOAuthCredential, fetchCreditSummary, setCreditFallback, setCreditFirstForHighCost, useResetCard, type OAuthCredential, type OAuthState } from './credits.ts'
 import { GRANT_WINDOW_MS, fetchCreditLots, grantAppeared, grantAppearedSince, snapshotCreditLots, type CreditLotSnapshot } from './credits.ts'
 import { MINIMAX_GATEWAYS } from './auth.ts'
 import { createSigninClock } from './signin-clock.ts'
@@ -90,7 +90,7 @@ import {
   type PluginState,
   type StoredAccount,
 } from './credentials.ts'
-import { pollDeviceLogin, refreshPluginCredential, startDeviceLogin } from './login.ts'
+import { pollDeviceLogin, refreshPluginCredential, startDeviceLogin, REFRESH_REFUSED_MARKER } from './login.ts'
 import {
   SIGNIN_CLAIM_RESULT,
   SIGNIN_DAY_STATUS,
@@ -242,14 +242,19 @@ const isUnauthorized = (message: string | undefined): boolean =>
 /**
  * Whether a failed refresh means the credential can never be used again.
  *
- * The authorization server answers a revoked or already-spent refresh token
- * with `400`/`401`, and a credential that carries no refresh token can never
- * be renewed at all. Both are final. A `5xx` or a dropped connection is not:
- * throwing the credential away over a bad minute upstream would sign the
- * person out for nothing.
+ * A credential that carries no refresh token can never be renewed at all, and
+ * a renewal the server refused with `invalid_grant` says the refresh token
+ * itself is spent. Both are final. Everything else is not: a busy server, a
+ * dropped connection or a refusal that named no reason at all may still pass
+ * on the next attempt, and throwing the credential away over one of those
+ * would sign the person out for a bad minute upstream.
+ *
+ * The status alone no longer decides. The authorization server answers a
+ * spent refresh token with `400`, and it also answers a busy one with `400`,
+ * and only the error code tells the two apart.
  */
 const isRefreshRefused = (message: string): boolean =>
-  message.includes('没有可用于续期的 refresh token') || /\bHTTP (400|401)\b/.test(message)
+  message.includes('没有可用于续期的 refresh token') || message.includes(REFRESH_REFUSED_MARKER)
 
 /** A fresh, opaque id for a new account in the pool, distinct from every id already taken. */
 function newAccountId(existing: AccountsDocument): string {
@@ -375,6 +380,8 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   let lastSigninAtMs = 0
   let refreshing = false
   let creditState: 'ok' | 'unavailable' | 'expired' | 'signed-out' = 'unavailable'
+  /** When the daily account choice may be attempted again, after an incomplete reading. */
+  let autoSelectRetryAtMs = 0
   /** The token the model descriptors carry, refreshed with the credential. */
   let modelToken: string | undefined
   /** The account the call being prepared is sent with; `default` when there is no pool. */
@@ -608,6 +615,11 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     lastSigninAtMs = 0
     lastCatalogAtMs = 0
     catalog.invalidate()
+    // The balance, the ledger, the plan, the windows and the reset cards in
+    // the store all belong to the account that was in charge a moment ago.
+    // Keeping them would show one account's numbers under another account's
+    // name — a wrong answer, not a stale one.
+    credits.reset()
   }
 
   /**
@@ -1083,7 +1095,11 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     const now = Date.now()
     if (now - lastCreditAtMs < CREDIT_TTL_MS) return
     lastCreditAtMs = now
-    const state = await resolveAccountCredential(now)
+    // The read answers for one account, and that account is remembered: a
+    // read that is still in flight when the pool changes accounts would
+    // otherwise land its answer under the new account's name.
+    const ownerId = await activeAccountId()
+    const state = await resolveAccountCredentialFor(ownerId, now)
     if (state.state === 'signed-out') {
       creditState = 'signed-out'
       return
@@ -1093,6 +1109,15 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       return
     }
     await credits.refresh(state.credential, region, fetch, now)
+    if (await activeAccountId() !== ownerId) {
+      // Another account took over while the read was in flight. What landed
+      // in the store belongs to the account the read was started for, so it
+      // goes, and the next read fills it with the account now in charge.
+      credits.reset()
+      creditState = 'unavailable'
+      lastCreditAtMs = 0
+      return
+    }
     creditState = credits.snapshot === undefined ? 'unavailable' : 'ok'
     // The account API answers a refused token with `401`. That is the one
     // signal that the credential itself is the problem, and the balance, the
@@ -1116,6 +1141,94 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
     // A working read is proof the credential is alive again, whatever an
     // earlier refusal said.
     if (credits.snapshot !== undefined) revokedByServer = false
+  }
+
+  /**
+   * The balance each account that may be used right now has left.
+   *
+   * Accounts that cannot be used take no part: one waiting for a sign-in and
+   * one cooling down after a refusal are skipped rather than measured,
+   * because a number read through a broken credential says nothing about
+   * what the account could spend.
+   *
+   * The answer says whether the reading was complete. An account whose
+   * balance could not be read makes the comparison half-made, and half a
+   * comparison is not a choice.
+   */
+  const readAccountBalances = async (now: number): Promise<{ balances: AccountBalance[]; complete: boolean }> => {
+    const doc = await readAccountsDocument()
+    const cooldowns = pluginState.rotation?.cooldowns ?? {}
+    const ids = [DEFAULT_ACCOUNT_ID, ...doc.accounts.map(account => account.id)]
+    const balances: AccountBalance[] = []
+    let complete = true
+    for (const id of ids) {
+      if (id !== DEFAULT_ACCOUNT_ID) {
+        const account = doc.accounts.find(entry => entry.id === id)
+        if (account === undefined || account.needsLogin === true) continue
+        const cooldown = cooldowns[id]
+        if (cooldown !== undefined && cooldown.untilMs > now) continue
+      }
+      const state = await resolveAccountCredentialFor(id, now)
+      if (state.state !== 'signed-in') continue
+      let remaining: number | undefined
+      try {
+        const summary = await fetchCreditSummary(state.credential, region, fetch)
+        remaining = summary?.total
+      } catch {
+        remaining = undefined
+      }
+      if (remaining === undefined) {
+        complete = false
+        continue
+      }
+      balances.push({ id, remaining })
+    }
+    return { balances, complete }
+  }
+
+  /**
+   * Move the pool onto the account with the most credits left, once a day.
+   *
+   * The choice is made once a day and written down, because a choice made
+   * every time the card is read would be a choice that keeps changing. It is
+   * only made when every account that could take part could be read: half a
+   * comparison is not a choice, and a wrong pick would send the day's
+   * requests to the account with less left.
+   *
+   * Turning the switch on chooses at once, because that is what the person
+   * asking for it is asking for.
+   */
+  const autoSelectAccount = async (options: { force?: boolean } = {}): Promise<string | undefined> => {
+    const doc = await readAccountsDocument()
+    if (doc.autoSelect !== true) return undefined
+    if (doc.accounts.length === 0) return undefined
+    const today = localDay()
+    if (options.force !== true) {
+      if (doc.lastAutoSelectDay === today) return undefined
+      if (Date.now() < autoSelectRetryAtMs) return undefined
+    }
+    const now = Date.now()
+    const { balances, complete } = await readAccountBalances(now)
+    if (balances.length === 0) return undefined
+    if (!complete) {
+      // The reading was incomplete, so the day is left unchosen and the next
+      // attempt waits a minute rather than following every card read.
+      autoSelectRetryAtMs = now + 60_000
+      return undefined
+    }
+    const chosen = pickRichestAccount({
+      accounts: balances,
+      usableIds: balances.map(entry => entry.id),
+    })
+    if (chosen === undefined) return undefined
+    const current = activeAccountIdFrom(doc)
+    await updateAccountsDocument(next => ({ ...next, activeId: chosen, lastAutoSelectDay: today }))
+    if (chosen !== current) {
+      // The account in charge changed, so the views of the old one go.
+      dropActiveCaches()
+      void readNow()
+    }
+    return chosen
   }
 
   /**
@@ -2044,6 +2157,10 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
   /** Build the document the card renders, without ever exposing the token. */
   const buildStatus = async () => {
     await ensureState()
+    // The daily choice comes first: it may move the pool onto another
+    // account, and the balance read below has to belong to the account that
+    // is in charge when it is read.
+    await autoSelectAccount()
     // The balance and the cycle are read on demand: a card that is never
     // opened costs the account API nothing. They come first because a
     // credential the server refuses is repaired, or dropped, while they run —
@@ -2068,6 +2185,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       signin: buildSigninStatus(currentAccountId),
       login: buildLoginStatus(),
       accounts: await buildAccountsStatus(),
+      autoSelect: (await readAccountsDocument()).autoSelect === true,
       accountLogin: buildAccountLoginStatus(),
       rotation: buildRotationStatus(),
       usageProfile: buildUsageProfileStatus(),
@@ -2323,6 +2441,26 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         pluginState = { ...pluginState, showPill }
         await writePluginState(pluginState)
         return { ok: true, showPill }
+      }
+      case 'autoSelect': {
+        // The daily choice is a setting about which account the pool sits on,
+        // not a display choice: it changes where the requests go, so it is
+        // written to the accounts file rather than to the plugin's state.
+        const autoSelect = body.autoSelect
+        if (typeof autoSelect !== 'boolean') {
+          return { ok: false, error: 'autoSelect 必须是布尔值' }
+        }
+        await updateAccountsDocument(doc => ({
+          ...doc,
+          autoSelect,
+          // Turning it off forgets the day: the switch was off when that day
+          // was chosen, so the record does not describe the choice in force.
+          ...autoSelect ? {} : { lastAutoSelectDay: undefined },
+        }))
+        // Turning it on chooses at once: waiting for the next status read
+        // would leave the person wondering whether it had taken.
+        const chosen = autoSelect ? await autoSelectAccount({ force: true }) : undefined
+        return { ok: true, autoSelect, ...chosen === undefined ? {} : { activeId: chosen } }
       }
       case 'dockVisible': {
         // The same kind of choice as the pill: a display switch that takes

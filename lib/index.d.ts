@@ -1761,6 +1761,20 @@ declare class MinimaxCredits {
    */
   invalidatePool(): void;
   /**
+   * Forget everything the last account's reads brought in.
+   *
+   * Every value this store holds belongs to one account: the balance, the
+   * ledger, the plan, the windows, the usage profile, the reset cards. When
+   * the pool changes which account is in charge, the numbers left here are
+   * not merely out of date — they are *another account's* numbers, and
+   * showing them under the new account's name is a wrong answer rather than
+   * a stale one.
+   *
+   * The next read refills the store; until then the card says the balance is
+   * unavailable, which is the truth.
+   */
+  reset(): void;
+  /**
    * Record a preference that was just written.
    *
    * The write's own answer is the authority, so it is stored rather than
@@ -2159,6 +2173,24 @@ interface AccountsDocument {
   activeId?: string;
   /** Every extra account. */
   accounts: StoredAccount[];
+  /**
+   * Whether the pool picks the account with the most credits left, once a day.
+   *
+   * Off unless it is switched on: a pool of one has nothing to choose
+   * between, and a pool of several usually wants the account a person
+   * selected to stay in charge. The choice is made once per day and then
+   * behaves like a manual switch — the per-request rotation still decides
+   * which account takes the next request when the chosen one is refused.
+   */
+  autoSelect?: boolean;
+  /**
+   * The day the pool last made that choice.
+   *
+   * The day is the account's own day, so the record and the upstream's notion
+   * of a day cannot disagree by a few hours around midnight. A day that is
+   * already recorded means the choice was made and must not be made again.
+   */
+  lastAutoSelectDay?: string;
 }
 /**
  * The Harness home.
@@ -2916,6 +2948,8 @@ interface StatusDocument {
   login?: LoginStatus;
   /** Every account in the pool, primary first. */
   accounts?: AccountStatus[];
+  /** Whether the pool moves itself onto the account with the most credits each day. */
+  autoSelect?: boolean;
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus;
   /** Which account the pool sent the last requests with. */
@@ -2982,6 +3016,8 @@ interface StatusDeps {
   login?: LoginStatus;
   /** Every account in the pool, primary first. */
   accounts?: AccountStatus[];
+  /** Whether the pool moves itself onto the account with the most credits each day. */
+  autoSelect?: boolean;
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus;
   /** Which account the pool sent the last requests with. */

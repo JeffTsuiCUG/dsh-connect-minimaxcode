@@ -218,6 +218,73 @@ export interface RefreshCredentialTarget {
   lockPath?: string
 }
 
+/**
+ * The marker that tells the caller a credential can never be renewed again.
+ *
+ * The wording is stable on purpose: the caller decides what to do with a
+ * refusal by looking for it, and a wording that changes with the upstream's
+ * mood would make that decision unreliable.
+ */
+export const REFRESH_REFUSED_MARKER = 'refresh token 已失效'
+
+/** What the authorization server said when it refused a renewal. */
+export interface RefreshRefusal {
+  /** The OAuth error code, when the body carried one. */
+  code?: string
+  /** The server's own description, when it sent one. */
+  description?: string
+  /**
+   * Whether the credential can never be renewed again.
+   *
+   * Only a refusal that says the refresh token itself is spent is final.
+   */
+  permanent: boolean
+  /** The HTTP status the refusal arrived with. */
+  status: number
+}
+
+/**
+ * Read a renewal refusal out of the server's answer.
+ *
+ * Only `invalid_grant` is final: it says the refresh token itself is spent,
+ * revoked or expired, and no retry can bring it back. Every other code names
+ * a condition that can pass — a server that is busy, a client that was
+ * rejected for a moment, a body that was not JSON at all — and signing the
+ * person out over one of those would throw away a working credential because
+ * of a bad minute upstream.
+ *
+ * A refusal that carried no code and no description gives no reason to
+ * believe it will pass either, so it is read as final: the upstream asked
+ * for something the plugin cannot do again.
+ *
+ * @param body - The refusal body, when it could be read.
+ * @param status - The HTTP status the refusal arrived with.
+ * @returns The code, the description, and whether the refusal is final.
+ */
+export function classifyRefreshRefusal(body: unknown, status: number): RefreshRefusal {
+  const record = typeof body === 'object' && body !== null ? body as Record<string, unknown> : {}
+  const code = typeof record.error === 'string' && record.error.length > 0 ? record.error : undefined
+  const description = typeof record.error_description === 'string' && record.error_description.length > 0
+    ? record.error_description
+    : undefined
+  const permanent = code === 'invalid_grant'
+    || (code === undefined && description === undefined && (status === 400 || status === 401))
+  return { code, description, permanent, status }
+}
+
+/** Read a refusal body, whether it is JSON or not. */
+async function readRefusalBody(response: Response): Promise<unknown> {
+  try {
+    const text = await response.text()
+    if (typeof text !== 'string' || text.trim() === '') return undefined
+    return JSON.parse(text) as unknown
+  } catch {
+    // A body that is not JSON is still an answer, and one that cannot be read
+    // at all says the same thing as a body with no code in it.
+    return undefined
+  }
+}
+
 export async function refreshPluginCredential(
   credential: PluginCredential,
   region: MinimaxRegion,
@@ -242,7 +309,14 @@ export async function refreshPluginCredential(
       }),
     })
     if (!response.ok) {
-      throw new Error(`续期失败: HTTP ${response.status}`)
+      const refusal = classifyRefreshRefusal(await readRefusalBody(response), response.status)
+      if (refusal.permanent) {
+        throw new Error(`续期失败: ${REFRESH_REFUSED_MARKER} (${refusal.code ?? 'invalid_grant'})`)
+      }
+      // The wording matters: a refusal that may pass must not read as a final
+      // one, or the caller would drop a credential that still works.
+      const said = refusal.code ?? refusal.description ?? `上游拒绝 (状态 ${refusal.status})`
+      throw new Error(`续期暂时失败: ${said}`)
     }
     const token = readToken(await response.json())
     if (token === undefined) {

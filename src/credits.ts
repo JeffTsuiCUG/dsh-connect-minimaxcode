@@ -1916,6 +1916,45 @@ export class MinimaxCredits {
   }
 
   /**
+   * Forget everything the last account's reads brought in.
+   *
+   * Every value this store holds belongs to one account: the balance, the
+   * ledger, the plan, the windows, the usage profile, the reset cards. When
+   * the pool changes which account is in charge, the numbers left here are
+   * not merely out of date — they are *another account's* numbers, and
+   * showing them under the new account's name is a wrong answer rather than
+   * a stale one.
+   *
+   * The next read refills the store; until then the card says the balance is
+   * unavailable, which is the truth.
+   */
+  reset(): void {
+    this.#snapshot = undefined
+    this.#error = undefined
+    this.#lots = []
+    this.#expiry = undefined
+    this.#ledgerAtMs = undefined
+    this.#ledgerError = undefined
+    this.#rateLimit = undefined
+    this.#rateLimitError = undefined
+    this.#plan = undefined
+    this.#rateLimitAbsence = undefined
+    this.#rateLimitAtMs = undefined
+    this.#usageProfile = undefined
+    this.#usageProfileError = undefined
+    this.#apiKey = undefined
+    this.#modelAccess = []
+    this.#activity = undefined
+    this.#resetCards = []
+    this.#resetCardsError = undefined
+    this.#preferences = undefined
+    this.#preferencesError = undefined
+    this.#preferencesAtMs = undefined
+    this.#pool = undefined
+    this.#poolAtMs = 0
+  }
+
+  /**
    * Record a preference that was just written.
    *
    * The write's own answer is the authority, so it is stored rather than

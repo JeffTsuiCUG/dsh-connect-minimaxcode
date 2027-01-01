@@ -475,6 +475,8 @@ export interface StatusDocument {
   login?: LoginStatus
   /** Every account in the pool, primary first. */
   accounts?: AccountStatus[]
+  /** Whether the pool moves itself onto the account with the most credits each day. */
+  autoSelect?: boolean
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus
   /** Which account the pool sent the last requests with. */
@@ -539,6 +541,8 @@ export interface StatusDeps {
   login?: LoginStatus
   /** Every account in the pool, primary first. */
   accounts?: AccountStatus[]
+  /** Whether the pool moves itself onto the account with the most credits each day. */
+  autoSelect?: boolean
   /** A device login waiting to add an account, while one is waiting. */
   accountLogin?: LoginStatus
   /** Which account the pool sent the last requests with. */
@@ -616,6 +620,7 @@ export function statusDocument(deps: StatusDeps): StatusDocument {
     ...deps.signin === undefined ? {} : { signin: deps.signin },
     ...deps.login === undefined ? {} : { login: deps.login },
     ...deps.accounts === undefined ? {} : { accounts: deps.accounts },
+    ...deps.autoSelect === undefined ? {} : { autoSelect: deps.autoSelect },
     ...deps.accountLogin === undefined ? {} : { accountLogin: deps.accountLogin },
     ...deps.rotation === undefined ? {} : { rotation: deps.rotation },
     ...deps.usageProfile === undefined ? {} : { usageProfile: deps.usageProfile },

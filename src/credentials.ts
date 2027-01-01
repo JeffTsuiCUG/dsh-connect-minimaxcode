@@ -225,6 +225,24 @@ export interface AccountsDocument {
   activeId?: string
   /** Every extra account. */
   accounts: StoredAccount[]
+  /**
+   * Whether the pool picks the account with the most credits left, once a day.
+   *
+   * Off unless it is switched on: a pool of one has nothing to choose
+   * between, and a pool of several usually wants the account a person
+   * selected to stay in charge. The choice is made once per day and then
+   * behaves like a manual switch — the per-request rotation still decides
+   * which account takes the next request when the chosen one is refused.
+   */
+  autoSelect?: boolean
+  /**
+   * The day the pool last made that choice.
+   *
+   * The day is the account's own day, so the record and the upstream's notion
+   * of a day cannot disagree by a few hours around midnight. A day that is
+   * already recorded means the choice was made and must not be made again.
+   */
+  lastAutoSelectDay?: string
 }
 
 /**
@@ -563,9 +581,15 @@ export async function readAccountsDocument(env: NodeJS.ProcessEnv = process.env)
     }
   }
   const activeId = typeof record.activeId === 'string' && record.activeId.length > 0 ? record.activeId : undefined
+  const autoSelect = record.autoSelect === true
+  const lastAutoSelectDay = typeof record.lastAutoSelectDay === 'string' && record.lastAutoSelectDay.length > 0
+    ? record.lastAutoSelectDay
+    : undefined
   return {
     schemaVersion: typeof record.schemaVersion === 'number' ? record.schemaVersion : 1,
     ...(activeId === undefined ? {} : { activeId }),
+    ...(autoSelect ? { autoSelect: true } : {}),
+    ...(lastAutoSelectDay === undefined ? {} : { lastAutoSelectDay }),
     accounts,
   }
 }
@@ -578,6 +602,8 @@ export async function writeAccountsDocument(
   await writePrivate(pluginAccountsPath(env), {
     schemaVersion: document.schemaVersion,
     ...(document.activeId === undefined ? {} : { activeId: document.activeId }),
+    ...(document.autoSelect === true ? { autoSelect: true } : {}),
+    ...(document.lastAutoSelectDay === undefined ? {} : { lastAutoSelectDay: document.lastAutoSelectDay }),
     accounts: document.accounts,
   })
 }

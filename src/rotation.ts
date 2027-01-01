@@ -172,6 +172,66 @@ export function pickAccount(input: {
 }
 
 /**
+ * One account's remaining credits, as the daily choice reads it.
+ */
+export interface AccountBalance {
+  /** The account id. */
+  id: string
+  /** The credits left, or `undefined` when the balance could not be read. */
+  remaining: number | undefined
+}
+
+/**
+ * Choose the account that has the most credits left.
+ *
+ * This is the daily choice, not the per-request one: `pickAccount` answers
+ * "who takes this request", and this answers "which account should the pool
+ * be sitting on today". The two live side by side — the account chosen here
+ * keeps the traffic until something refuses it, and the refusal is what moves
+ * the traffic again.
+ *
+ * A tie is broken at random. Two accounts holding the same number of credits
+ * are equally good, and a fixed preference would send every single day to the
+ * same one, which is the opposite of what a daily choice is for.
+ *
+ * An account whose balance could not be read is not a candidate: the
+ * comparison would be made against a number nobody has, and the account that
+ * happens to sit first in the pool would win by default.
+ *
+ * @param input - The accounts with their balances, the usable ones, and the tie-break.
+ * @returns The chosen account id, or `undefined` when no account qualifies.
+ */
+export function pickRichestAccount(input: {
+  /** Every account in the pool, with the balance when one was read. */
+  accounts: readonly AccountBalance[]
+  /** The accounts that may be used right now. */
+  usableIds: readonly string[]
+  /** The tie-break's randomness; the default is `Math.random`. */
+  random?: () => number
+}): string | undefined {
+  const usable = new Set(input.usableIds)
+  let best: { id: string; remaining: number; ties: string[] } | undefined
+  for (const account of input.accounts) {
+    if (!usable.has(account.id) || account.remaining === undefined) continue
+    if (best === undefined) {
+      best = { id: account.id, remaining: account.remaining, ties: [account.id] }
+      continue
+    }
+    if (account.remaining > best.remaining) {
+      best = { id: account.id, remaining: account.remaining, ties: [account.id] }
+      continue
+    }
+    if (account.remaining < best.remaining) continue
+    best = { ...best, ties: [...best.ties, account.id] }
+  }
+  if (best === undefined) return undefined
+  if (best.ties.length === 1) return best.id
+  const random = input.random ?? Math.random
+  const index = Math.min(best.ties.length - 1, Math.max(0, Math.floor(random() * best.ties.length)))
+  return best.ties[index]
+}
+
+/**
  * Read a failure's HTTP status and message out of whatever was thrown.
  *
  * The transport is the host's, so the error may be an `Error` carrying a

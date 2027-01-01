@@ -128,19 +128,48 @@ installation still never creates that file. The card reads it back: a cooling
 account says how long it has left and why, and the block shows which account
 the last request went to.
 
+## The daily choice
+
+Once a day the plugin may pick, by itself, the account with the most credits
+ left. It is off by default and switched on in the page's account block
+ (`autoSelect` in the accounts file).
+
+- **What it reads.** Each account's remaining credits, read with that
+  account's own credential. An account the server refused, or one still
+  cooling down, is not a candidate.
+- **What it picks.** The candidate with the most credits left. Ties are broken
+  at random, so two equal accounts do not always give the same one the
+  traffic.
+- **When it runs.** Once per local day, before the status document is built.
+  The day it ran is recorded as `lastAutoSelectDay`, so a restart in the
+  afternoon does not choose again. Turning the switch on chooses at once.
+- **What it does not do.** If any candidate's balance cannot be read, no
+  choice is made and the day is not recorded: a half-read set of balances is
+  not a reason to move the traffic. The attempt is retried in a minute.
+- **What follows.** The choice writes `activeId`, drops the views cached for
+  the previous account, and the next read resolves the new account — the
+  model gateway, the account endpoints, the advisor mount and the check-in
+  all follow, exactly as they follow a manual switch.
+
+The idea came from [zhaov2012/dsh-minimax-connect](https://github.com/zhaov2012/dsh-minimax-connect)
+(see the acknowledgements in the README).
+
 ## What this phase does not do
 
-- **No round-robin policy and no balance thresholds.** The order is the file's
-  order; an account is skipped for a refusal or a wait, not for being low on
-  credits.
+- **No round-robin policy.** The order is the file's order; an account is
+  skipped for a refusal or a wait, not for being low on credits. The daily
+  choice below is a single deliberate switch, not a rotation.
 - **No transparent retry.** A failed call is reported; the next call is the one
   that may go elsewhere.
 - **Per-model availability is not tracked.** A model the account cannot use is
   refused per request, and that refusal cools the whole account down even if
   other models would still work.
-- **Remaining credits are shown for the selected account only.** The balance,
-  plan, reset cards and usage boxes describe the selected account; the account
-  list shows each account's sign-in state and check-in state, not its balance.
+- **Balances belong to the account they were read for.** The balance, plan,
+  reset cards and usage boxes describe the selected account; the account list
+  shows each account's sign-in state and check-in state, not its balance. A
+  balance read for one account is never shown against another: when the
+  selected account changes, the views cached for the previous account are
+  dropped rather than carried over.
 - **No rename.** An unlabelled extra account is named by its position in the
   list (`账号 2`, `账号 3`, …); removing an earlier account renumbers the
   ones after it.

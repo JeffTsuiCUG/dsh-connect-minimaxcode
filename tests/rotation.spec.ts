@@ -5,6 +5,7 @@ import {
   cooldownForKind,
   failureFromError,
   pickAccount,
+  pickRichestAccount,
   type AccountCooldown,
 } from '../src/rotation.ts'
 
@@ -114,6 +115,61 @@ describe('what a refusal does to an account', () => {
     expect(cooldownForKind('credentials')).toBeUndefined()
     expect(cooldownForKind('upstream')).toBeUndefined()
     expect(cooldownForKind('local')).toBeUndefined()
+  })
+})
+
+describe('the account with the most credits left', () => {
+  it('takes the account that has the most', () => {
+    const chosen = pickRichestAccount({
+      accounts: [
+        { id: 'default', remaining: 100 },
+        { id: 'acct_rich', remaining: 900 },
+        { id: 'acct_mid', remaining: 400 },
+      ],
+      usableIds: ['default', 'acct_rich', 'acct_mid'],
+    })
+    expect(chosen).toBe('acct_rich')
+  })
+
+  it('breaks a tie at random', () => {
+    const accounts = [
+      { id: 'default', remaining: 500 },
+      { id: 'acct_other', remaining: 500 },
+    ]
+    const usableIds = ['default', 'acct_other']
+    // Two accounts with the same number of credits are equally good, and a
+    // fixed preference would send every single day to the same one.
+    expect(pickRichestAccount({ accounts, usableIds, random: () => 0 })).toBe('default')
+    expect(pickRichestAccount({ accounts, usableIds, random: () => 0.99 })).toBe('acct_other')
+  })
+
+  it('does not take an account whose balance could not be read', () => {
+    const chosen = pickRichestAccount({
+      accounts: [
+        { id: 'default', remaining: 100 },
+        { id: 'acct_unknown', remaining: undefined },
+      ],
+      usableIds: ['default', 'acct_unknown'],
+    })
+    expect(chosen).toBe('default')
+  })
+
+  it('does not take an account that may not be used right now', () => {
+    const chosen = pickRichestAccount({
+      accounts: [
+        { id: 'default', remaining: 100 },
+        { id: 'acct_rich', remaining: 900 },
+      ],
+ usableIds: ['default'],
+    })
+    expect(chosen).toBe('default')
+  })
+
+  it('has no answer when no account qualifies', () => {
+    expect(pickRichestAccount({
+      accounts: [{ id: 'acct_unknown', remaining: undefined }],
+      usableIds: ['acct_unknown'],
+    })).toBeUndefined()
   })
 })
 

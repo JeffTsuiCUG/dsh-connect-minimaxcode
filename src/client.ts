@@ -394,6 +394,8 @@ interface StatusDocument {
     }
     error?: string
   }[]
+  /** Whether the pool moves itself onto the account with the most credits each day. */
+  autoSelect?: boolean
   accountLogin?: {
     state: 'signed-in' | 'signed-out' | 'pending'
     userCode?: string
@@ -557,6 +559,10 @@ interface GenerationFailure {
     rotationReasonRateLimited: '限流',
     rotationReasonQuota: '额度用尽',
     rotationReasonCredentials: '凭据被拒',
+    autoSelectLabel: '每天自动切到剩余积分最多的账号',
+    autoSelectOn: '已开启每天自动选择：插件会挑剩余积分最多的账号。',
+    autoSelectChosen: '已开启每天自动选择，当前账号：{account}',
+    autoSelectFailed: '无法完成自动选择：账号余额没有全部读到，请稍后再试。',
     usageWindow: '{duration}限额',
     resetIn: '{duration}后',
     accountUsage: '账户用量',
@@ -779,6 +785,10 @@ interface GenerationFailure {
     rotationReasonRateLimited: 'rate-limited',
     rotationReasonQuota: 'allowance spent',
     rotationReasonCredentials: 'credential refused',
+    autoSelectLabel: 'Move to the account with the most credits left, every day',
+    autoSelectOn: 'The daily choice is on: the plugin picks the account with the most credits left.',
+    autoSelectChosen: 'The daily choice is on. Current account: {account}',
+    autoSelectFailed: 'The daily choice could not be made: not every balance could be read. Try again later.',
     usageWindow: '{duration} limit',
     resetIn: 'resets in {duration}',
     accountUsage: 'Account usage',
@@ -3753,6 +3763,7 @@ interface GenerationFailure {
         accounts: StatusDocument['accounts'],
         accountLogin: StatusDocument['accountLogin'],
         rotation: StatusDocument['rotation'],
+        autoSelect: boolean | undefined,
         note?: string,
         report?: (text: string) => void,
       ): unknown {
@@ -3849,6 +3860,28 @@ interface GenerationFailure {
                   account: labelOf(rotation.lastSelection.accountId),
                   reason: t(selectionReasonKey(rotation.lastSelection.reason)),
                 })),
+          pooled
+            ? h('label', { style: checkboxStyle, 'data-minimax-auto-select': true },
+                h('input', {
+                  type: 'checkbox',
+                  checked: autoSelect === true,
+                  onChange: (event: { target?: { checked?: boolean } }) => {
+                    const enabled = event.target?.checked === true
+                    void act('autoSelect', { autoSelect: enabled }).then(answer => {
+                      if (report === undefined) return
+                      if (answer.ok !== true) {
+                        report(t('autoSelectFailed'))
+                        return
+                      }
+                      const chosen = answer.activeId
+                      report(typeof chosen === 'string' && chosen.length > 0
+                        ? t('autoSelectChosen', { account: labelOf(chosen) })
+                        : t('autoSelectOn'))
+                    })
+                  },
+                }),
+                h('span', null, t('autoSelectLabel')))
+            : null,
           accountLogin === undefined
             ? h('button', {
                 type: 'button',
@@ -4164,7 +4197,7 @@ interface GenerationFailure {
                 ? null
                 : h('div', { style: mutedStyle, 'data-minimax-hint': true }, status.hint),
               loginBlock(t, login, refresh),
-              accountsBlock(t, accounts, accountLogin, status?.rotation, pageNote, setPageNote),
+              accountsBlock(t, accounts, accountLogin, status?.rotation, status?.autoSelect, pageNote, setPageNote),
             ),
             // The generation panel does not need the balance: it spends the
             // account's generation allowance, not its credits, so it stays
@@ -4262,7 +4295,7 @@ interface GenerationFailure {
                 : null,
               accounts === undefined && accountLogin === undefined
                 ? null
-                : h('div', { style: span2Style }, accountsBlock(t, accounts, accountLogin, status?.rotation, pageNote, setPageNote)),
+                : h('div', { style: span2Style }, accountsBlock(t, accounts, accountLogin, status?.rotation, status?.autoSelect, pageNote, setPageNote)),
               // The read-only facts, last in the card: a report is made from
               // them, and they are of no use to the person using the plugin.
               diagnosticsBlock(t, status?.diagnostics),
