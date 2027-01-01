@@ -1313,6 +1313,41 @@ export interface UsageProfile {
   lastUpdateTime?: string
   /** Daily token usage, oldest first. */
   dailyTokenUsage?: number[]
+  /** The same daily usage, dated: the series the heatmap draws. */
+  dailyUsage?: DailyUsageSeries
+}
+
+/**
+ * One day of the account's token usage.
+ *
+ * The upstream counts a day's tokens as the input plus the output of that
+ * day; the cached tokens are left out of the day total, so a day spent
+ * reading from the cache reads lower here than the account's own bill would
+ * put it.
+ */
+export interface DailyUsageEntry {
+  /** The day, as `YYYY-MM-DD`. */
+  date: string
+  /** Tokens spent that day. */
+  tokens: number
+}
+
+/**
+ * The account's daily token usage over a window of days.
+ *
+ * The window is stated by its own ends rather than by its length, because a
+ * heatmap has to place a day on a calendar: the ends say where the first and
+ * the last day fall, and the days that saw usage say how much each of them
+ * saw. A day with no usage is left out — an empty cell says the same thing
+ * as a zero would, and keeps the payload small.
+ */
+export interface DailyUsageSeries {
+  /** The first day the window covers, as `YYYY-MM-DD`. */
+  from: string
+  /** The last day the window covers, as `YYYY-MM-DD`. */
+  to: string
+  /** The days that saw usage, oldest first. */
+  days: DailyUsageEntry[]
 }
 
 /**
@@ -1323,6 +1358,51 @@ export interface UsageProfile {
  */
 function toText(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
+}
+
+/**
+ * Read the dated daily series out of a summary response.
+ *
+ * The upstream sends two series of the same days. One is `daily_token_usage`:
+ * a bare list of numbers, one per day, carrying no dates at all — the days
+ * it covers have to be guessed from the window the request asked for. The
+ * other is `date_model_usage`: a list of rows that each name their own day,
+ * along with the models that spent it and the day's own totals.
+ *
+ * The dated one is the one used here, for two reasons: a heatmap has to put
+ * every square on a calendar, and only the dated rows say which day a square
+ * belongs to; and the dated rows include the current day, while the bare
+ * series stops at yesterday.
+ *
+ * A row without a usable day, or without a usable count, is skipped rather
+ * than allowed to spoil the rest: one malformed row must not cost the whole
+ * series. A response that carries no dated rows yields no series, which is
+ * a fact about the account rather than an error.
+ *
+ * @param document - The summary response.
+ * @returns The dated series, when the response carries one.
+ */
+export function parseDailyUsage(document: unknown): DailyUsageSeries | undefined {
+  if (typeof document !== 'object' || document === null || Array.isArray(document)) return undefined
+  const rows = (document as Record<string, unknown>).date_model_usage
+  if (!Array.isArray(rows)) return undefined
+  const days: DailyUsageEntry[] = []
+  for (const row of rows) {
+    if (typeof row !== 'object' || row === null) continue
+    const record = row as Record<string, unknown>
+    const date = toText(record.date)?.trim() ?? ''
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
+    const tokens = toNumber(record.total_token)
+    if (tokens === undefined || tokens < 0) continue
+    days.push({ date, tokens })
+  }
+  if (days.length === 0) return undefined
+  days.sort((a, b) => a.date.localeCompare(b.date))
+  const from = days[0]!.date
+  const to = days[days.length - 1]!.date
+  // The days that saw nothing are left out: an empty square says the same
+  // as a zero, and the window's own ends say where the gap runs.
+  return { from, to, days: days.filter(day => day.tokens > 0) }
 }
 
 /**
@@ -1345,6 +1425,7 @@ export function parseUsageProfile(document: unknown): UsageProfile | undefined {
   const daily = Array.isArray(record.daily_token_usage)
     ? record.daily_token_usage.filter((entry): entry is number => typeof entry === 'number' && Number.isFinite(entry))
     : undefined
+  const dailyUsage = parseDailyUsage(document)
   return {
     totalDays: toNumber(record.total_days),
     activeDays: toNumber(record.active_days),
@@ -1354,6 +1435,7 @@ export function parseUsageProfile(document: unknown): UsageProfile | undefined {
     mostActiveDay: date === undefined && tokenCount === undefined ? undefined : { date, tokenCount },
     lastUpdateTime: toText(record.last_update_time),
     dailyTokenUsage: daily,
+    ...dailyUsage === undefined ? {} : { dailyUsage },
   }
 }
 

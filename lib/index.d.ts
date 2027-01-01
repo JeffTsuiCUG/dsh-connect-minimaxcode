@@ -1569,6 +1569,39 @@ interface UsageProfile {
   lastUpdateTime?: string;
   /** Daily token usage, oldest first. */
   dailyTokenUsage?: number[];
+  /** The same daily usage, dated: the series the heatmap draws. */
+  dailyUsage?: DailyUsageSeries;
+}
+/**
+ * One day of the account's token usage.
+ *
+ * The upstream counts a day's tokens as the input plus the output of that
+ * day; the cached tokens are left out of the day total, so a day spent
+ * reading from the cache reads lower here than the account's own bill would
+ * put it.
+ */
+interface DailyUsageEntry {
+  /** The day, as `YYYY-MM-DD`. */
+  date: string;
+  /** Tokens spent that day. */
+  tokens: number;
+}
+/**
+ * The account's daily token usage over a window of days.
+ *
+ * The window is stated by its own ends rather than by its length, because a
+ * heatmap has to place a day on a calendar: the ends say where the first and
+ * the last day fall, and the days that saw usage say how much each of them
+ * saw. A day with no usage is left out — an empty cell says the same thing
+ * as a zero would, and keeps the payload small.
+ */
+interface DailyUsageSeries {
+  /** The first day the window covers, as `YYYY-MM-DD`. */
+  from: string;
+  /** The last day the window covers, as `YYYY-MM-DD`. */
+  to: string;
+  /** The days that saw usage, oldest first. */
+  days: DailyUsageEntry[];
 }
 /** What a quota read found. */
 interface RateLimitRead {
@@ -2802,6 +2835,24 @@ interface UsageProfileStatus {
   mostActiveDay?: {
     date?: string;
     tokenCount?: string;
+  };
+  /**
+   * The window's daily token usage, dated.
+   *
+   * The heatmap draws from this: every day that saw usage, with the day it
+   * belongs to, so a square can be placed on a calendar and read against the
+   * account's own history.
+   */
+  dailyUsage?: {
+    /** The first day the window covers, as `YYYY-MM-DD`. */
+    from: string;
+    /** The last day the window covers, as `YYYY-MM-DD`. */
+    to: string;
+    /** The days that saw usage, oldest first. */
+    days: {
+      date: string;
+      tokens: number;
+    }[];
   };
   /** When the upstream last refreshed the summary. */
   updatedAt?: string;

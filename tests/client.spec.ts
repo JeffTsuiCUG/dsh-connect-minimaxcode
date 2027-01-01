@@ -368,6 +368,31 @@ describe('client bundle', () => {
     expect(await pageWith({})).not.toContain('只消耗周额度')
   })
 
+  it('draws the daily token usage as a heatmap on the plugin page', async () => {
+    const tree = await pageWith({
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 2,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [
+            { date: '2026-12-01', tokens: 100 },
+            { date: '2026-12-03', tokens: 900 },
+          ],
+        },
+      },
+    })
+    expect(tree).toContain('data-minimax-usage-heatmap')
+    expect(tree).toContain('每日 Token 用量')
+    // The window's own days are on the chart, the quiet ones among them: the
+    // chart is a calendar, so it must place every day it covers.
+    expect(tree).toContain('2026-12-01')
+    expect(tree).toContain('2026-12-02')
+    expect(tree).toContain('2026-12-03')
+  })
+
   it('shows the reset cards, when they expire and when to use one', async () => {
     // A reset card starts a new window once the old one is spent, so the
     // deadline and the moment to use it are the two facts worth showing.

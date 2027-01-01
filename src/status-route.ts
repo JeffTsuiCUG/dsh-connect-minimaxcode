@@ -400,6 +400,21 @@ export interface UsageProfileStatus {
   rankingPercent?: number
   /** The busiest day in the window. */
   mostActiveDay?: { date?: string; tokenCount?: string }
+  /**
+   * The window's daily token usage, dated.
+   *
+   * The heatmap draws from this: every day that saw usage, with the day it
+   * belongs to, so a square can be placed on a calendar and read against the
+   * account's own history.
+   */
+  dailyUsage?: {
+    /** The first day the window covers, as `YYYY-MM-DD`. */
+    from: string
+    /** The last day the window covers, as `YYYY-MM-DD`. */
+    to: string
+    /** The days that saw usage, oldest first. */
+    days: { date: string; tokens: number }[]
+  }
   /** When the upstream last refreshed the summary. */
   updatedAt?: string
   /** Why the profile could not be read. */

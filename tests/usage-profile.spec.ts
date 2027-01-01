@@ -13,6 +13,7 @@ import {
   MinimaxCredits,
   USAGE_SUMMARY_PATH,
   fetchUsageProfile,
+  parseDailyUsage,
   parseUsageProfile,
   type OAuthCredential,
 } from '../src/credits.ts'
@@ -136,6 +137,68 @@ describe('fetchUsageProfile', () => {
   it('reports no profile when the body carries no object', async () => {
     const fetchImpl = vi.fn(async () => new Response('[]', { status: 200 }))
     expect(await fetchUsageProfile(CREDENTIAL, 'cn', fetchImpl as unknown as typeof fetch)).toBeUndefined()
+  })
+})
+
+describe('parseDailyUsage', () => {
+  it('reads the dated rows into a series that can be put on a calendar', () => {
+    const series = parseDailyUsage({
+      date_model_usage: [
+        { date: '2026-12-03', total_token: 900 },
+        { date: '2026-12-01', total_token: 100 },
+      ],
+    })
+    expect(series?.from).toBe('2026-12-01')
+    expect(series?.to).toBe('2026-12-03')
+    expect(series?.days).toEqual([
+      { date: '2026-12-01', tokens: 100 },
+      { date: '2026-12-03', tokens: 900 },
+    ])
+  })
+
+  it('leaves the quiet days out but keeps the window they sit in', () => {
+    // An empty square says the same thing as a zero, so the series carries
+    // only the days that saw usage; the window's own ends say where the gap
+    // runs.
+    const series = parseDailyUsage({
+      date_model_usage: [
+        { date: '2026-12-01', total_token: 100 },
+        { date: '2026-12-02', total_token: 0 },
+        { date: '2026-12-03', total_token: 900 },
+      ],
+    })
+    expect(series?.days.map(day => day.date)).toEqual(['2026-12-01', '2026-12-03'])
+    expect(series?.from).toBe('2026-12-01')
+    expect(series?.to).toBe('2026-12-03')
+  })
+
+  it('skips a row it cannot read without losing the others', () => {
+    const series = parseDailyUsage({
+      date_model_usage: [
+        { date: 'not a day', total_token: 5 },
+        { date: '2026-12-01', total_token: 'lots' },
+        { date: '2026-12-02', total_token: 7 },
+        null,
+        'nonsense',
+      ],
+    })
+    expect(series?.days).toEqual([{ date: '2026-12-02', tokens: 7 }])
+  })
+
+  it('reports no series for a body that carries no dated rows', () => {
+    // The undated series is not enough for a heatmap: it says how much was
+    // spent on each day, but not which day each amount belongs to.
+    expect(parseDailyUsage({ daily_token_usage: [1, 2, 3] })).toBeUndefined()
+    expect(parseDailyUsage({ date_model_usage: [] })).toBeUndefined()
+    expect(parseDailyUsage('not json')).toBeUndefined()
+    expect(parseDailyUsage(undefined)).toBeUndefined()
+ })
+
+  it('is carried by the profile the account reads', () => {
+    const profile = parseUsageProfile(summaryDocument({
+      date_model_usage: [{ date: '2026-12-01', total_token: 100 }],
+    }))
+    expect(profile?.dailyUsage?.days).toEqual([{ date: '2026-12-01', tokens: 100 }])
   })
 })
 

@@ -329,6 +329,12 @@ interface StatusDocument {
     totalTokenConsumed?: string
     rankingPercent?: number
     mostActiveDay?: { date?: string; tokenCount?: string }
+    /** The window's daily token usage, dated: what the heatmap draws. */
+    dailyUsage?: {
+      from: string
+      to: string
+      days: { date: string; tokens: number }[]
+    }
     updatedAt?: string
     error?: string
   }
@@ -559,6 +565,11 @@ interface GenerationFailure {
     usageTotalTokens: '累计消耗 {count} tokens',
     usageRanking: '用量排名前 {percent}%',
     usageBestDay: '最活跃的一天 {date}',
+    usageHeatmapTitle: '每日 Token 用量',
+    usageHeatmapMonth: '{month}月',
+    usageHeatmapCell: '{date} · {tokens} tokens',
+    usageHeatmapLess: '少',
+    usageHeatmapMore: '多',
     planNoSubscription: '未订阅 M Plan（仅积分包），因此没有限额窗口',
     quotaNoticeModels: 'M4、DeepSeek Flash、图片、视频只消耗周额度，不占用 5 小时额度；其他模型（如 M3.1 Flash）两个额度都消耗。',
     quotaNoticeAll: 'Scale 档：所有模型都只消耗周额度，不占用 5 小时额度。',
@@ -772,6 +783,11 @@ interface GenerationFailure {
     usageTotalTokens: '{count} tokens consumed',
     usageRanking: 'Top {percent}% by usage',
     usageBestDay: 'Busiest day {date}',
+    usageHeatmapTitle: 'Daily token usage',
+    usageHeatmapMonth: '{month}',
+    usageHeatmapCell: '{date} · {tokens} tokens',
+    usageHeatmapLess: 'Less',
+    usageHeatmapMore: 'More',
     planNoSubscription: 'No M Plan subscription (credits only), so there are no usage windows',
     quotaNoticeModels: 'M4, DeepSeek Flash, image and video draw on the weekly allowance only — the 5-hour window does not apply to them. Every other model, M3.1 Flash included, draws on both.',
     quotaNoticeAll: 'Scale: every model draws on the weekly allowance only — the 5-hour window does not apply.',
@@ -961,6 +977,22 @@ interface GenerationFailure {
         if (value === undefined) return '—'
         const date = new Date(value)
         return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`
+      }
+
+      /** A day in milliseconds. */
+      const DAY_MS = 86_400_000
+
+      /**
+       * Read a `YYYY-MM-DD` day as a UTC timestamp.
+       *
+       * The days of the heatmap are read in UTC on purpose: a day is a day
+       * here, and reading it in the viewer's own time zone would move every
+       * square one step across the calendar.
+       */
+      function calendarDay(text: string): number | undefined {
+        if (!/^\d{4}-\d{2}-\d{2}$/.test(text)) return undefined
+        const parsed = Date.parse(`${text}T00:00:00Z`)
+        return Number.isFinite(parsed) ? parsed : undefined
       }
 
       /**
@@ -1527,6 +1559,152 @@ interface GenerationFailure {
       }
 
       /**
+       * The account's daily token usage, drawn as a heatmap.
+       *
+       * One column per week and one row per weekday, the way the upstream
+       * draws its own chart: a run of squares that says at a glance when the
+       * account was busy and when it was quiet. The shade of a square is the
+       * day's own share of the window's ordinary days rather than of its
+       * busiest one — measured against the busiest day alone, every ordinary
+       * day would end up the same pale shade and the chart would say nothing.
+       *
+       * The window can be shortened for the surfaces with less room: the
+       * console and the pill's popover show the last few weeks, the plugin
+       * page the whole year. The squares carry their day and their count in
+       * the tooltip, so a mouse is enough to read one of them.
+       */
+      function usageHeatmap(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        profile: StatusDocument['usageProfile'],
+        options: { weeks?: number; cell?: number; gap?: number } = {},
+      ): unknown {
+        const series = profile?.state === 'ok' ? profile.dailyUsage : undefined
+        if (series === undefined || series.days.length === 0) return null
+        const from = calendarDay(series.from)
+        const to = calendarDay(series.to)
+        if (from === undefined || to === undefined) return null
+        const cell = options.cell ?? 10
+        const gap = options.gap ?? 3
+        const weeks = options.weeks
+        // A shortened window keeps its last weeks, so the chart always ends
+        // at the newest day the upstream knows about.
+        const start = weeks === undefined
+          ? from
+          : Math.max(from, to - (weeks * 7 - 1) * DAY_MS)
+        const dayCount = Math.round((to - start) / DAY_MS) + 1
+        const byDate = new Map(series.days.map(day => [day.date, day.tokens]))
+        const squares: { date: string; tokens: number; level: number }[] = []
+        const used: number[] = []
+        for (let index = 0; index < dayCount; index += 1) {
+          const date = new Date(start + index * DAY_MS).toISOString().slice(0, 10)
+          const count = byDate.get(date) ?? 0
+          if (count > 0) used.push(count)
+          squares.push({ date, tokens: count, level: 0 })
+        }
+        used.sort((a, b) => a - b)
+        const quantile = (fraction: number): number => {
+          if (used.length === 0) return 0
+          const at = Math.min(used.length - 1, Math.floor(fraction * (used.length - 1)))
+          return used[at]!
+        }
+        const low = quantile(0.25)
+        const mid = quantile(0.5)
+        const high = quantile(0.75)
+        for (const square of squares) {
+          if (square.tokens <= 0) continue
+          square.level = square.tokens > high
+            ? 4
+            : square.tokens > mid
+              ? 3
+              : square.tokens > low
+                ? 2
+                : 1
+        }
+        // A week is a column, so the window's first day may sit further down
+        // its own column: those squares above it are the days of that week
+        // that fall outside the window.
+        const leading = new Date(start).getUTCDay()
+        const columns = Math.ceil((leading + dayCount) / 7)
+        const monthLabels: { column: number; text: string }[] = []
+        const monthCursor = new Date(start)
+        monthCursor.setUTCDate(1)
+        monthCursor.setUTCHours(0, 0, 0, 0)
+        while (monthCursor.getTime() <= to) {
+          const dayIndex = Math.round((monthCursor.getTime() - start) / DAY_MS)
+          if (dayIndex >= 0) {
+            const column = Math.floor((leading + dayIndex) / 7)
+            const previous = monthLabels[monthLabels.length - 1]
+            // Two months that start in the same column would write over each
+            // other, so the second one is left out.
+            if (previous === undefined || column > previous.column) {
+              monthLabels.push({
+                column,
+                text: t('usageHeatmapMonth', { month: monthCursor.getUTCMonth() + 1 }),
+              })
+            }
+          }
+          monthCursor.setUTCMonth(monthCursor.getUTCMonth() + 1)
+        }
+        const cellStyle = { ...heatmapCellStyle, width: `${cell}px`, height: `${cell}px` }
+        const gridStyle = {
+          ...heatmapGridStyle,
+          gridTemplateRows: `repeat(7, ${cell}px)`,
+          gridAutoColumns: `${cell}px`,
+          gap: `${gap}px`,
+        }
+        const monthsStyle = {
+          ...heatmapMonthsStyle,
+          gridTemplateColumns: `repeat(${columns}, ${cell}px)`,
+          gap: `${gap}px`,
+        }
+        const range = `${new Date(start).toISOString().slice(0, 10)} – ${new Date(to).toISOString().slice(0, 10)}`
+        return h('div', { style: heatmapWrapStyle, 'data-minimax-heatmap': true },
+          h('div', { style: monthsStyle },
+            ...monthLabels.map(label => h('span', {
+              key: `month-${label.column}`,
+              style: { gridColumnStart: label.column + 1 },
+            }, label.text))),
+          h('div', { style: gridStyle },
+            ...Array.from({ length: leading }, (_unused, index) =>
+              h('div', { key: `pad-${index}`, style: { ...cellStyle, background: 'transparent' } })),
+            ...squares.map(square => h('div', {
+              key: square.date,
+              style: { ...cellStyle, background: heatmapLevels[square.level] },
+              title: t('usageHeatmapCell', { date: square.date, tokens: tokens(square.tokens) }),
+              'data-minimax-heatmap-day': square.date,
+            }))),
+          h('div', { style: heatmapLegendStyle },
+            h('span', null, t('usageHeatmapLess')),
+            ...heatmapLevels.map((color, index) => h('span', {
+              key: `level-${index}`,
+              style: { ...cellStyle, width: '9px', height: '9px', background: color },
+            })),
+            h('span', null, t('usageHeatmapMore')),
+            h('span', { style: { marginLeft: 'auto' } }, range)),
+        )
+      }
+
+      /**
+       * The heatmap, with a title of its own.
+       *
+       * A block of its own rather than a row inside another box, so the same
+       * picture can be placed where it has room — the plugin page — and
+       * where it has little — the console, the pill's popover.
+       */
+      function usageHeatmapBlock(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        profile: StatusDocument['usageProfile'],
+        options: { weeks?: number; cell?: number; gap?: number } = {},
+      ): unknown {
+        const heatmap = usageHeatmap(t, profile, options)
+        if (heatmap === null) return null
+        return h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-usage-heatmap': true },
+          h('div', { style: boxTitleStyle }, t('usageHeatmapTitle')),
+          heatmap,
+        )
+      }
+
+      /**
        * Why there are no usage windows, when there are none because the plan
        * has none to give.
        *
@@ -1871,34 +2049,34 @@ interface GenerationFailure {
             ? h('div', { style: mutedStyle, 'data-minimax-reset-empty': true }, t('resetEmpty'))
             : h('div', { style: mutedStyle, 'data-minimax-reset-available': true },
               t('resetAvailable', { count: spendable.length })),
-          ...spendable.map(card => h('div', { key: card.id, style: rowStyle, 'data-minimax-reset-card': card.id },
-            h('span', null, t('resetCardLine', {
-              name: resetCardName(t, card),
-              date: day(card.expiresAtMs),
-            })),
-            pending === card.id
-              ? h('span', { style: { display: 'inline-flex', gap: '4px' } },
-                h('button', {
+          ...spendable.map(card => h('div', { key: card.id, style: resetCardStyle, 'data-minimax-reset-card': card.id },
+            h('div', { style: resetCardHeadStyle },
+              h('span', { style: resetCardNameStyle }, resetCardName(t, card)),
+              h('span', { style: resetCardDateStyle }, day(card.expiresAtMs))),
+            h('div', { style: resetCardActionsStyle },
+              pending === card.id
+                ? h('button', {
                   type: 'button',
-                  style: buttonStyle,
+                  style: { ...buttonStyle, ...nowrapButtonStyle },
                   'data-minimax-reset-use': card.id,
                   disabled: busy,
                   onClick: () => { void spend(card) },
-                }, busy ? t('resetWorking') : t('resetConfirm')),
-                h('button', {
+                }, busy ? t('resetWorking') : t('resetConfirm'))
+                : h('button', {
                   type: 'button',
-                  style: buttonStyle,
+                  style: { ...buttonStyle, ...nowrapButtonStyle },
+                  'data-minimax-reset-use': card.id,
+                  disabled: busy,
+                  onClick: () => { setPending(card.id); setNote(undefined) },
+                }, t('resetUse')),
+              pending === card.id
+                ? h('button', {
+                  type: 'button',
+                  style: { ...buttonStyle, ...nowrapButtonStyle },
                   disabled: busy,
                   onClick: () => setPending(undefined),
-                }, '✕'),
-              )
-              : h('button', {
-                type: 'button',
-                style: buttonStyle,
-                'data-minimax-reset-use': card.id,
-                disabled: busy,
-                onClick: () => { setPending(card.id); setNote(undefined) },
-              }, t('resetUse')),
+                }, '✕')
+                : null),
           )),
           note === undefined ? null : h('div', { style: mutedStyle, 'data-minimax-reset-note': true }, note),
         )
@@ -2106,6 +2284,8 @@ interface GenerationFailure {
               planNotice(t, status?.rateLimit),
               quotaNotice(t, status?.plan),
               ...resetCardRows(t, status?.resetCards, status?.rateLimit, status?.resetCardsError),
+              // A few weeks of daily usage, small enough for the popover.
+              usageHeatmapBlock(t, status?.usageProfile, { weeks: 8, cell: 9, gap: 2 }),
               credits_!.updatedAtMs !== undefined
                 ? h('div', { style: mutedStyle }, t('updated', { time: new Date(credits_!.updatedAtMs).toLocaleTimeString() }))
                 : null,
@@ -3044,29 +3224,31 @@ interface GenerationFailure {
                 ? h('div', { style: mutedStyle }, t('resetEmpty'))
                 : h('div', null, ...cards.map(card => {
                   const key = card.id ?? card.outBizNo!
-                  return h('div', { key, style: rowStyle },
-                    h('span', null, t('resetCardLine', {
-                      name: resetCardName(t, card),
-                      date: day(card.expiresAtMs),
-                    })),
-                    pendingCard === key
-                      ? h('span', { style: { display: 'inline-flex', gap: '4px' } },
-                        h('button', {
-                          type: 'button', style: panelPrimaryButtonStyle, disabled: busy !== undefined,
+                  return h('div', { key, style: resetCardStyle, 'data-minimax-console-reset-card': key },
+                    h('div', { style: resetCardHeadStyle },
+                      h('span', { style: resetCardNameStyle }, resetCardName(t, card)),
+                      h('span', { style: resetCardDateStyle }, day(card.expiresAtMs))),
+                    h('div', { style: resetCardActionsStyle },
+                      pendingCard === key
+                        ? h('button', {
+                          type: 'button', style: { ...panelPrimaryButtonStyle, ...nowrapButtonStyle }, disabled: busy !== undefined,
                           onClick: () => {
                             void run('resetCardUse', {
                               sourceType: card.sourceType, outBizNo: card.outBizNo, confirm: true,
                             }, 'resetFail', 'resetDone')
                           },
-                        }, busy === 'resetCardUse' ? t('resetWorking') : t('resetConfirm')),
-                        h('button', {
-                          type: 'button', style: panelButtonStyle, disabled: busy !== undefined,
+                        }, busy === 'resetCardUse' ? t('resetWorking') : t('resetConfirm'))
+                        : h('button', {
+                          type: 'button', style: { ...panelButtonStyle, ...nowrapButtonStyle }, disabled: busy !== undefined,
+                          onClick: () => { setPendingCard(key); setNote(undefined) },
+                        }, t('resetUse')),
+                      pendingCard === key
+                        ? h('button', {
+                          type: 'button', style: { ...panelButtonStyle, ...nowrapButtonStyle }, disabled: busy !== undefined,
                           onClick: () => setPendingCard(undefined),
-                        }, '✕'))
-                      : h('button', {
-                        type: 'button', style: panelButtonStyle, disabled: busy !== undefined,
-                        onClick: () => { setPendingCard(key); setNote(undefined) },
-                      }, t('resetUse')))
+                        }, '✕')
+                        : null),
+                  )
                 })),
             ),
             h('div', { style: boxStyle, 'data-minimax-console-signin': true },
@@ -3098,6 +3280,10 @@ interface GenerationFailure {
                     }, busy === 'claim' ? t('signinWorking') : t('signinClaim'))
                     : null),
             ),
+            // The account's own daily usage, as a heatmap across the whole
+            // row: the sidebar is narrow, so only the last few weeks are
+            // drawn here — the plugin page carries the whole year.
+            usageHeatmapBlock(t, status?.usageProfile, { weeks: 12, cell: 11, gap: 3 }),
           ),
           note === undefined ? null : h('div', { style: { marginTop: '8px', fontSize: '12px' }, role: 'status' }, note),
         )
@@ -3861,6 +4047,8 @@ interface GenerationFailure {
                   h('div', { style: profileGridStyle },
                     ...profileLines.map((line, index) => h('div', { key: `profile-${index}` }, line))))
                 : null,
+              // The whole year of daily usage, at the page's own width.
+              usageHeatmapBlock(t, status?.usageProfile, { cell: 10, gap: 3 }),
               login !== undefined && login.state !== 'signed-in'
                 ? h('div', { style: span2Style }, loginBlock(t, login, refresh))
                 : null,
@@ -4122,11 +4310,80 @@ interface GenerationFailure {
         gap: '8px',
       }
       const span2Style = { gridColumn: '1 / -1' }
+      // A reset card, laid out as a small block of its own: the card's name
+      // and its expiry on one line, the button on the next one, right-aligned.
+      // The button used to share the name's line, and in the console's narrow
+      // column that squeezed the wording into three broken lines.
+      const resetCardStyle = {
+        display: 'flex',
+        flexDirection: 'column' as const,
+        gap: '6px',
+        padding: '8px 0',
+        borderTop: '1px solid var(--dsh-panel-border, rgba(127, 127, 127, 0.2))',
+      }
+      const resetCardHeadStyle = {
+        display: 'flex',
+        alignItems: 'baseline',
+        justifyContent: 'space-between',
+        gap: '10px',
+      }
+      const resetCardNameStyle = { minWidth: 0, fontSize: '12px' }
+      const resetCardDateStyle = { fontSize: '11px', opacity: 0.7, whiteSpace: 'nowrap' as const }
+      const resetCardActionsStyle = { display: 'flex', justifyContent: 'flex-end', gap: '6px' }
+      // A button that says one thing says it on one line.
+      const nowrapButtonStyle = { whiteSpace: 'nowrap' as const }
       // The account usage box lays its lines out two across.
       const profileGridStyle = {
         display: 'grid',
         gridTemplateColumns: 'repeat(2, minmax(0, 1fr))',
         gap: '4px 16px',
+      }
+      // The heatmap: one column per week, one row per weekday. The squares
+      // are laid out by the grid itself, so the month labels above them can
+      // sit in the very same columns and stay over the week they name.
+      const heatmapWrapStyle = {
+        display: 'flex',
+        flexDirection: 'column' as const,
+        gap: '4px',
+        maxWidth: '100%',
+        overflowX: 'auto' as const,
+      }
+      const heatmapMonthsStyle = {
+        display: 'grid',
+        gridAutoColumns: 'var(--minimax-heatmap-cell, 10px)',
+        gridTemplateRows: 'repeat(1, 12px)',
+        gap: 'var(--minimax-heatmap-gap, 3px)',
+        fontSize: '10px',
+        opacity: 0.75,
+      }
+      const heatmapGridStyle = {
+        display: 'grid',
+        gridAutoFlow: 'column' as const,
+        gridTemplateRows: 'repeat(7, var(--minimax-heatmap-cell, 10px))',
+        gridAutoColumns: 'var(--minimax-heatmap-cell, 10px)',
+        gap: 'var(--minimax-heatmap-gap, 3px)',
+      }
+      const heatmapCellStyle = {
+        width: 'var(--minimax-heatmap-cell, 10px)',
+        height: 'var(--minimax-heatmap-cell, 10px)',
+        borderRadius: '2px',
+      }
+      // The squares, from an empty day to the busiest one. The blue is the
+      // upstream's own chart colour, so the picture the plugin draws and the
+      // picture the upstream draws read the same way.
+      const heatmapLevels = [
+        'var(--dsh-muted, rgba(127, 127, 127, 0.14))',
+        'rgba(9, 105, 218, 0.28)',
+        'rgba(9, 105, 218, 0.5)',
+        'rgba(9, 105, 218, 0.72)',
+        'rgb(9, 105, 218)',
+      ]
+      const heatmapLegendStyle = {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '3px',
+        fontSize: '10px',
+        opacity: 0.75,
       }
       // The page stacks the balance card and the generation panel.
       const pageStyle = {

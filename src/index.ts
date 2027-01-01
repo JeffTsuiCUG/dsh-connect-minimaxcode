@@ -1525,6 +1525,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       totalTokenConsumed: profile.totalTokenConsumed,
       rankingPercent: profile.usageRankingPercent,
       mostActiveDay: profile.mostActiveDay,
+      dailyUsage: profile.dailyUsage,
       updatedAt: profile.lastUpdateTime,
     }
   }

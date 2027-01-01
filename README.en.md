@@ -44,6 +44,7 @@ Several implementations exist in the same direction; for **how the plugin is str
 - **Reasoning effort as upstream declares it**: for a model that declares `effort_options`, the host offers **only** the levels upstream declares, and the request is sent in upstream's `adaptive` thinking form with `output_config.effort`
 - **Credit balance at a glance**: the pill in the composer tool row (beside the model picker) shows the remaining MiniMax Code credits and the consumption accumulated on this machine
 - **Live usage accounting**: the token usage of every request is taken from the upstream response itself, and can be converted to an equivalent cost using the official price list
+- **Daily token usage as a calendar heatmap**: the account's daily consumption is drawn as a calendar — the whole year on the plugin page, the last 12 weeks in the sidebar console, the last 8 weeks in the pill's hover panel; the darker the square, the more that day was spent
 - **Limited-time activity is visible**: the activity upstream publishes (such as "half price during the quiet hours") is shown on the plugin page — it decides what a request costs right now
 - **Reuses the official adapter**: upstream speaks the standard Anthropic Messages protocol, so DSH's built-in provider is reused as is; tool calls, reasoning blocks and context compaction are all handled by DSH
 - **Works without the desktop app**: the plugin can sign in on its own with the OAuth device code flow; you confirm in your own browser and the plugin never sees a password
@@ -478,6 +479,18 @@ The card shows the parts worth acting on:
 
 This data **needs no M Plan subscription**: the endpoint is an account one, read with the OAuth bearer, unlike the limit windows, which belong to the subscription.
 
+### The daily token usage heatmap
+
+The same usage summary also carries the consumption **split by day** (`date_model_usage[]`, one row per date with that day's token count). The plugin draws it as a **calendar heatmap**, the same idea as the one on the MiniMax Code account page:
+
+- **Plugin page**: the whole year (365 days), one square per day, month ticks on top, the squares running left to right by week — 53 columns for a year.
+- **Sidebar console**: the narrow rail cannot hold a year, so it draws the **last 12 weeks**.
+- **The pill's hover panel**: the **last 8 weeks**, enough to see at a glance whether the last few days were unusually expensive.
+
+The shades are cut at **quantiles** (25% / 50% / 75%), not at the maximum — cut at the maximum, an ordinary day lands in the same band as a busy one and the chart says nothing. A day with no usage is left **empty**, and the window's first and last days are still marked, so "which days were quiet" is information too. Hovering a square shows "2026-12-03 · 12345 tokens".
+
+> The data comes from `date_model_usage`, not `daily_token_usage`: the latter carries numbers **without dates**, and its base day is one day behind today, so it does not line up with the ledger. Upstream's `heatmap_days=365` parameter only serves its own interface; the plugin draws by the dates it gets back.
+
 ### Image and video generation (H3)
 
 The plugin page gained a **Generate** panel, which drives MiniMax's **H3 image
@@ -628,6 +641,24 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.24.0 (2027-01-01)
+
+> The version is a **minor**: it adds a user-visible capability — a **calendar heatmap** of the daily token usage (on the plugin page, in the sidebar console and in the pill's hover panel) — and fixes the layout that squeezed the console's "reset the allowance" button into three wrapped lines. The `status` document gains one field, `usageProfile.dailyUsage` (the dated daily consumption series; added, nothing changed), and the meaning of every other field, route and setting stays the same.
+>
+> **Deliberately not done**: the upstream's `daily_token_usage` series, which carries **no dates**, is not drawn (it does not line up with the ledger); the shades are not cut at the maximum (then ordinary days and busy days share a band and the chart says nothing); the chart is not made clickable (the host has no chart component, and an SVG would come loose from the host's theme); the console draws only the last 12 weeks (the narrow rail cannot hold a year) — the whole year belongs to the plugin page.
+
+#### The daily token usage is drawn as a calendar heatmap
+
+- The upstream usage summary (`/backend/account/token_plan/usage_summary`) carries the consumption split by day in the same response. The plugin parses the part that **comes with dates** (`date_model_usage`), sorts it by date and draws a calendar: one column per week, seven days per column, the squares shaded by how much that day was spent, with month ticks on top.
+- The plugin page draws the **whole year** (365 days, 53 columns), the sidebar console the **last 12 weeks**, the pill's hover panel the **last 8 weeks** — one dataset, three widths. Hovering a square shows "date · token count".
+- The shades are cut at **quantiles** (25% / 50% / 75%), not at the maximum: cut at the maximum, an ordinary day and a busy day land in the same band. A day with no usage is left empty, while the window's first and last days are still marked.
+- The status document gains `usageProfile.dailyUsage` (`from` / `to` / `days[]`), pinned by `tests/usage-profile.spec.ts` (parsing the series, the quiet days, a broken row) and by `tests/client.spec.ts` and `tests/sidebar-console.spec.ts` (all three surfaces draw it).
+
+#### The console's reset-allowance button no longer wraps into three lines
+
+- The console column is narrow, and with the card's name, its deadline and the "spend it" button sharing one line, the name broke into three lines and the two rows sat unevenly. Now the card puts **the name and the deadline on one line** and **the button on a line of its own, right-aligned**, and the button itself never wraps; the plugin page's "Reset the allowance" box uses the same layout.
+- Pinned by `tests/sidebar-console.spec.ts` (the button has a line of its own, right-aligned, unwrapped).
 
 ### 0.23.5 (2027-01-01)
 

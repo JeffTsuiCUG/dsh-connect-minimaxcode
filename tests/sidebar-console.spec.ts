@@ -77,11 +77,11 @@ const STATUS = {
   },
 }
 
-function loadClient(): Loaded {
+function loadClient(status: unknown = STATUS): Loaded {
   const source = readFileSync(CLIENT_PATH, 'utf8')
   const loaded: Loaded = { registrations: [], slots: [] }
   const sandbox: Record<string, unknown> = {
-    fetch: async () => ({ ok: true, json: async () => STATUS, text: async () => '{}' }),
+    fetch: async () => ({ ok: true, json: async () => status, text: async () => '{}' }),
     setInterval: () => 0,
     clearInterval: () => {},
     File: globalThis.File,
@@ -243,5 +243,72 @@ describe('the optional sidebar console', () => {
     // The auto check-in switch is a control, not a sentence: it must be an
     // input the person can tick, driven by the status document's flag.
     expect(all(rendered).some(node => node.type === 'input' && node.props['data-minimax-auto-checkin'] !== undefined)).toBe(true)
+  })
+
+  it('draws the daily token usage as a heatmap', async () => {
+    const loaded = loadClient({
+      ...STATUS,
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 2,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [
+            { date: '2026-12-01', tokens: 100 },
+            { date: '2026-12-03', tokens: 900 },
+          ],
+        },
+      },
+    })
+    const harness = reactHarness()
+    apply(loaded, undefined, harness)
+    const panel = loaded.slots.find(slot => slot.options.name === 'main' && String(slot.options.key ?? '').includes('minimaxcode'))!
+    harness.draw(panel.component, { t: (key: string) => key })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const rendered = harness.draw(panel.component, { t: (key: string) => key })
+
+    expect(all(rendered).some(node => node.props['data-minimax-usage-heatmap'] !== undefined)).toBe(true)
+    // The console has little room, so it draws the last few weeks rather than
+    // the whole year; the squares still name the days they stand for.
+    const days = all(rendered).filter(node => node.props['data-minimax-heatmap-day'] !== undefined)
+    expect(days.length).toBeGreaterThan(0)
+    expect(days.map(node => node.props['data-minimax-heatmap-day'])).toContain('2026-12-03')
+  })
+
+  it('gives the reset card its own button line instead of squeezing it', async () => {
+    // The console's column is narrow: a button that shares the card's line
+    // with its name breaks into three wrapped lines. The button therefore gets
+    // a line of its own, right-aligned, and never wraps.
+    const loaded = loadClient({
+      ...STATUS,
+      resetCards: {
+        count: 1,
+        cards: [{
+          id: 'card-1',
+          label: 'MP',
+          sourceType: 'mcode_signin',
+          outBizNo: 'biz-1',
+          expiresAtMs: Date.now() + 5 * 86_400_000,
+        }],
+      },
+    })
+    const harness = reactHarness()
+    apply(loaded, undefined, harness)
+    const panel = loaded.slots.find(slot => slot.options.name === 'main' && String(slot.options.key ?? '').includes('minimaxcode'))!
+    harness.draw(panel.component, { t: (key: string) => key })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const rendered = harness.draw(panel.component, { t: (key: string) => key })
+
+    const card = all(rendered).find(node => node.props['data-minimax-console-reset-card'] !== undefined)
+    expect(card, 'the reset card is not on the console').toBeDefined()
+    const actions = card!.children.find(child =>
+      typeof child === 'object' && child !== null
+      && (child as { props?: { style?: { justifyContent?: string } } }).props?.style?.justifyContent === 'flex-end')
+    expect(actions, 'the button has no line of its own').toBeDefined()
+    const button = all(actions).find(node => node.type === 'button')
+    expect(button, 'the card has no button').toBeDefined()
+    expect((button!.props.style as { whiteSpace?: string }).whiteSpace).toBe('nowrap')
   })
 })
