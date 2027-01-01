@@ -570,6 +570,10 @@ interface GenerationFailure {
     usageHeatmapCell: '{date} · {tokens} tokens',
     usageHeatmapLess: '少',
     usageHeatmapMore: '多',
+    usageDailyTitle: '最近 {days} 天用量',
+    usageDailyAverage: '日均 {tokens}',
+    usageDailyPeak: '峰值 {tokens}',
+    usageDailyNone: '无用量',
     planNoSubscription: '未订阅 M Plan（仅积分包），因此没有限额窗口',
     quotaNoticeModels: 'M4、DeepSeek Flash、图片、视频只消耗周额度，不占用 5 小时额度；其他模型（如 M3.1 Flash）两个额度都消耗。',
     quotaNoticeAll: 'Scale 档：所有模型都只消耗周额度，不占用 5 小时额度。',
@@ -788,6 +792,10 @@ interface GenerationFailure {
     usageHeatmapCell: '{date} · {tokens} tokens',
     usageHeatmapLess: 'Less',
     usageHeatmapMore: 'More',
+    usageDailyTitle: 'Usage of the last {days} days',
+    usageDailyAverage: '{tokens} per day on average',
+    usageDailyPeak: 'Peak {tokens}',
+    usageDailyNone: 'none',
     planNoSubscription: 'No M Plan subscription (credits only), so there are no usage windows',
     quotaNoticeModels: 'M4, DeepSeek Flash, image and video draw on the weekly allowance only — the 5-hour window does not apply to them. Every other model, M3.1 Flash included, draws on both.',
     quotaNoticeAll: 'Scale: every model draws on the weekly allowance only — the 5-hour window does not apply.',
@@ -1559,6 +1567,82 @@ interface GenerationFailure {
       }
 
       /**
+       * The account's dated daily series, ready to draw.
+       *
+       * The upstream's dated rows carry only the days that saw something, so
+       * the window is rebuilt here: every day between the first and the last
+       * one the upstream knows about has a row, and a day without a row
+       * counts as a day without usage.
+       */
+      function usageSeries(profile: StatusDocument['usageProfile']): {
+        byDate: Map<string, number>
+        from: number
+        to: number
+      } | undefined {
+        const series = profile?.state === 'ok' ? profile.dailyUsage : undefined
+        if (series === undefined || series.days.length === 0) return undefined
+        const from = calendarDay(series.from)
+        const to = calendarDay(series.to)
+        if (from === undefined || to === undefined) return undefined
+        return { byDate: new Map(series.days.map(day => [day.date, day.tokens])), from, to }
+      }
+
+      /**
+       * The shades of the charts, cut from the days that saw something.
+       *
+       * The cut points are quantiles of the used days rather than shares of
+       * the busiest day: measured against the busiest day alone every
+       * ordinary day would end up the same pale shade, and the chart would
+       * say nothing.
+       */
+      function usageThresholds(used: number[]): { low: number; mid: number; high: number } {
+        const sorted = [...used].sort((a, b) => a - b)
+        const quantile = (fraction: number): number => {
+          if (sorted.length === 0) return 0
+          const at = Math.min(sorted.length - 1, Math.floor(fraction * (sorted.length - 1)))
+          return sorted[at]!
+        }
+        return { low: quantile(0.25), mid: quantile(0.5), high: quantile(0.75) }
+      }
+
+      /** The shade of one day, from the day's own count. */
+      function usageLevel(count: number, thresholds: { low: number; mid: number; high: number }): number {
+        if (count <= 0) return 0
+        if (count > thresholds.high) return 4
+        if (count > thresholds.mid) return 3
+        if (count > thresholds.low) return 2
+        return 1
+      }
+
+      /**
+       * The window of days the charts draw, one row per day.
+       *
+       * The window keeps its last days, so every chart ends at the newest day
+       * the upstream knows about, and a window that reaches further back than
+       * the account did is cut back to the account's own first day.
+       */
+      function usageRows(
+        profile: StatusDocument['usageProfile'],
+        days: number,
+      ): { rows: { date: string; tokens: number; level: number }[] } | undefined {
+        const series = usageSeries(profile)
+        if (series === undefined) return undefined
+        const { byDate, from, to } = series
+        const used: number[] = []
+        for (const value of byDate.values()) if (value > 0) used.push(value)
+        const thresholds = usageThresholds(used)
+        const start = Math.max(from, to - (Math.max(1, days) - 1) * DAY_MS)
+        const dayCount = Math.round((to - start) / DAY_MS) + 1
+        const rows: { date: string; tokens: number; level: number }[] = []
+        for (let index = 0; index < dayCount; index += 1) {
+          const date = new Date(start + index * DAY_MS).toISOString().slice(0, 10)
+          const count = byDate.get(date) ?? 0
+          rows.push({ date, tokens: count, level: usageLevel(count, thresholds) })
+        }
+        return { rows }
+      }
+
+      /**
        * The account's daily token usage, drawn as a heatmap.
        *
        * One column per week and one row per weekday, the way the upstream
@@ -1576,15 +1660,14 @@ interface GenerationFailure {
       function usageHeatmap(
         t: (key: string, params?: Record<string, unknown>) => string,
         profile: StatusDocument['usageProfile'],
-        options: { weeks?: number; cell?: number; gap?: number } = {},
+        options: { weeks?: number; cell?: number; gap?: number; fluid?: boolean } = {},
       ): unknown {
-        const series = profile?.state === 'ok' ? profile.dailyUsage : undefined
-        if (series === undefined || series.days.length === 0) return null
-        const from = calendarDay(series.from)
-        const to = calendarDay(series.to)
-        if (from === undefined || to === undefined) return null
+        const series = usageSeries(profile)
+        if (series === undefined) return null
+        const { byDate, from, to } = series
         const cell = options.cell ?? 10
         const gap = options.gap ?? 3
+        const fluid = options.fluid === true
         const weeks = options.weeks
         // A shortened window keeps its last weeks, so the chart always ends
         // at the newest day the upstream knows about.
@@ -1592,33 +1675,14 @@ interface GenerationFailure {
           ? from
           : Math.max(from, to - (weeks * 7 - 1) * DAY_MS)
         const dayCount = Math.round((to - start) / DAY_MS) + 1
-        const byDate = new Map(series.days.map(day => [day.date, day.tokens]))
         const squares: { date: string; tokens: number; level: number }[] = []
         const used: number[] = []
+        for (const value of byDate.values()) if (value > 0) used.push(value)
+        const thresholds = usageThresholds(used)
         for (let index = 0; index < dayCount; index += 1) {
           const date = new Date(start + index * DAY_MS).toISOString().slice(0, 10)
           const count = byDate.get(date) ?? 0
-          if (count > 0) used.push(count)
-          squares.push({ date, tokens: count, level: 0 })
-        }
-        used.sort((a, b) => a - b)
-        const quantile = (fraction: number): number => {
-          if (used.length === 0) return 0
-          const at = Math.min(used.length - 1, Math.floor(fraction * (used.length - 1)))
-          return used[at]!
-        }
-        const low = quantile(0.25)
-        const mid = quantile(0.5)
-        const high = quantile(0.75)
-        for (const square of squares) {
-          if (square.tokens <= 0) continue
-          square.level = square.tokens > high
-            ? 4
-            : square.tokens > mid
-              ? 3
-              : square.tokens > low
-                ? 2
-                : 1
+          squares.push({ date, tokens: count, level: usageLevel(count, thresholds) })
         }
         // A week is a column, so the window's first day may sit further down
         // its own column: those squares above it are the days of that week
@@ -1631,34 +1695,46 @@ interface GenerationFailure {
         monthCursor.setUTCHours(0, 0, 0, 0)
         while (monthCursor.getTime() <= to) {
           const dayIndex = Math.round((monthCursor.getTime() - start) / DAY_MS)
-          if (dayIndex >= 0) {
-            const column = Math.floor((leading + dayIndex) / 7)
-            const previous = monthLabels[monthLabels.length - 1]
-            // Two months that start in the same column would write over each
-            // other, so the second one is left out.
-            if (previous === undefined || column > previous.column) {
-              monthLabels.push({
-                column,
-                text: t('usageHeatmapMonth', { month: monthCursor.getUTCMonth() + 1 }),
-              })
-            }
+          // The first month of the window is named in the window's first
+          // column even when its first day lies just before the window: the
+          // label belongs to the month the window opens in, not to a day that
+          // is not drawn at all.
+          const column = dayIndex < 0 ? 0 : Math.floor((leading + dayIndex) / 7)
+          const previous = monthLabels[monthLabels.length - 1]
+          // Two months that start in the same column would write over each
+          // other, so the second one is left out.
+          if (previous === undefined || column > previous.column) {
+            monthLabels.push({
+              column,
+              text: t('usageHeatmapMonth', { month: monthCursor.getUTCMonth() + 1 }),
+            })
           }
           monthCursor.setUTCMonth(monthCursor.getUTCMonth() + 1)
         }
-        const cellStyle = { ...heatmapCellStyle, width: `${cell}px`, height: `${cell}px` }
+        // The squares and the month names share one column template, so a
+        // name always sits over the week it names. The fluid layout shares
+        // the width the card has, and every square keeps its shape through
+        // its own ratio; the fixed layout measures the columns in pixels,
+        // and the card scrolls sideways when they do not fit.
+        const columnTemplate = fluid
+          ? `repeat(${columns}, minmax(0, 1fr))`
+          : `repeat(${columns}, ${cell}px)`
+        const cellStyle = fluid
+          ? { ...heatmapCellStyle, width: '100%', height: 'auto', aspectRatio: '1 / 1' }
+          : { ...heatmapCellStyle, width: `${cell}px`, height: `${cell}px` }
         const gridStyle = {
           ...heatmapGridStyle,
-          gridTemplateRows: `repeat(7, ${cell}px)`,
-          gridAutoColumns: `${cell}px`,
+          gridTemplateRows: fluid ? 'repeat(7, auto)' : `repeat(7, ${cell}px)`,
+          gridTemplateColumns: columnTemplate,
           gap: `${gap}px`,
         }
         const monthsStyle = {
           ...heatmapMonthsStyle,
-          gridTemplateColumns: `repeat(${columns}, ${cell}px)`,
+          gridTemplateColumns: columnTemplate,
           gap: `${gap}px`,
         }
         const range = `${new Date(start).toISOString().slice(0, 10)} – ${new Date(to).toISOString().slice(0, 10)}`
-        return h('div', { style: heatmapWrapStyle, 'data-minimax-heatmap': true },
+        return h('div', { style: { ...heatmapWrapStyle, overflowX: fluid ? 'visible' : 'auto' }, 'data-minimax-heatmap': true },
           h('div', { style: monthsStyle },
             ...monthLabels.map(label => h('span', {
               key: `month-${label.column}`,
@@ -1694,13 +1770,142 @@ interface GenerationFailure {
       function usageHeatmapBlock(
         t: (key: string, params?: Record<string, unknown>) => string,
         profile: StatusDocument['usageProfile'],
-        options: { weeks?: number; cell?: number; gap?: number } = {},
+        options: { weeks?: number; cell?: number; gap?: number; fluid?: boolean } = {},
       ): unknown {
         const heatmap = usageHeatmap(t, profile, options)
         if (heatmap === null) return null
         return h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-usage-heatmap': true },
           h('div', { style: boxTitleStyle }, t('usageHeatmapTitle')),
           heatmap,
+        )
+      }
+
+      /**
+       * The daily usage as a bar chart.
+       *
+       * A bar a day: the height says how much the day used and the shade says
+       * how much of an ordinary day that is, so the shape of the window reads
+       * at a glance and the bars fill the width they are given instead of
+       * huddling in one corner. The exact count of a bar is in its tooltip,
+       * and the numbers themselves are written out by `usageDailyNumbers`.
+       */
+      function usageDailyBars(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        profile: StatusDocument['usageProfile'],
+        options: { days?: number } = {},
+      ): unknown {
+        const window = usageRows(profile, options.days ?? 30)
+        if (window === undefined) return null
+        const { rows } = window
+        const peak = rows.reduce((max, row) => Math.max(max, row.tokens), 0)
+        const total = rows.reduce((sum, row) => sum + row.tokens, 0)
+        const average = rows.length > 0 ? total / rows.length : 0
+        // The axis names a month where the month starts, and every few days
+        // otherwise, so that the names cannot write over each other.
+        const step = Math.max(1, Math.ceil(rows.length / 8))
+        const labels: (string | undefined)[] = []
+        let lastMonth = -1
+        for (let index = 0; index < rows.length; index += 1) {
+          const row = rows[index]!
+          const month = Number(row.date.slice(5, 7))
+          if (month !== lastMonth) {
+            lastMonth = month
+            labels.push(t('usageHeatmapMonth', { month }))
+            continue
+          }
+          labels.push(index % step === 0 ? String(Number(row.date.slice(8, 10))) : undefined)
+        }
+        const range = rows.length > 0
+          ? `${rows[0]!.date} – ${rows[rows.length - 1]!.date}`
+          : ''
+        return h('div', { style: { ...usageBarsStyle }, 'data-minimax-usage-bars': true },
+          h('div', { style: usageBarsPlotStyle },
+            ...rows.map(row => h('div', {
+              key: `bar-${row.date}`,
+              style: usageBarSlotStyle,
+              title: t('usageHeatmapCell', { date: row.date, tokens: tokens(row.tokens) }),
+              'data-minimax-usage-bar': row.date,
+            },
+              h('div', {
+                style: {
+                  ...usageBarStyle,
+                  height: `${row.tokens > 0
+                    ? Math.max(4, Math.round((row.tokens / Math.max(peak, 1)) * usageBarPlotHeight))
+                    : 2}px`,
+                  background: heatmapLevels[row.level],
+                },
+              })))),
+          h('div', { style: usageBarsAxisStyle },
+            ...labels.map((label, index) => h('span', {
+              key: `axis-${index}`,
+              style: usageBarsAxisLabelStyle,
+            }, label ?? ''))),
+          h('div', { style: heatmapLegendStyle },
+            h('span', null, t('usageHeatmapLess')),
+            ...heatmapLevels.map((color, index) => h('span', {
+              key: `level-${index}`,
+              style: { ...heatmapCellStyle, width: '9px', height: '9px', background: color },
+            })),
+            h('span', null, t('usageHeatmapMore')),
+            h('span', { style: { marginLeft: 'auto' } },
+              t('usageDailyAverage', { tokens: tokens(Math.round(average)) }),
+              ' · ',
+              t('usageDailyPeak', { tokens: tokens(peak) })),
+            h('span', null, range)),
+        )
+      }
+
+      /**
+       * The daily usage as a list of numbers.
+       *
+       * The chart says how much, this says exactly how much: one line a day,
+       * newest first, the shade of the day beside the number so the list and
+       * the chart can be read together. The columns are laid out by the
+       * browser, so the list fits the width it is given — a wide console
+       * shows many days side by side, a narrow one stacks them.
+       */
+      function usageDailyNumbers(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        profile: StatusDocument['usageProfile'],
+        options: { days?: number } = {},
+      ): unknown {
+        const window = usageRows(profile, options.days ?? 30)
+        if (window === undefined) return null
+        const rows = [...window.rows].reverse()
+        return h('div', { style: usageNumbersStyle, 'data-minimax-usage-days': true },
+          ...rows.map(row => h('div', {
+            key: `day-${row.date}`,
+            style: usageNumberRowStyle,
+            title: t('usageHeatmapCell', { date: row.date, tokens: tokens(row.tokens) }),
+            'data-minimax-usage-day': row.date,
+          },
+            h('span', { style: usageNumberDateStyle }, row.date.slice(5)),
+            h('span', { style: { ...usageNumberSwatchStyle, background: heatmapLevels[row.level] } }),
+            h('span', { style: usageNumberValueStyle },
+              row.tokens > 0 ? tokens(row.tokens) : t('usageDailyNone')))),
+        )
+      }
+
+      /**
+       * The daily usage, with a title of its own.
+       *
+       * A block of its own rather than a row inside another box, so the same
+       * chart can be placed where it has room — the console — and where it has
+       * little — the plugin page.
+       */
+      function usageDailyBlock(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        profile: StatusDocument['usageProfile'],
+        options: { days?: number; chart?: boolean; list?: boolean } = {},
+      ): unknown {
+        const days = options.days ?? 30
+        const chart = options.chart === false ? null : usageDailyBars(t, profile, { days })
+        const list = options.list === false ? null : usageDailyNumbers(t, profile, { days })
+        if (chart === null && list === null) return null
+        return h('div', { style: { ...boxStyle, ...span2Style }, 'data-minimax-usage-daily': true },
+          h('div', { style: boxTitleStyle }, t('usageDailyTitle', { days })),
+          chart,
+          list,
         )
       }
 
@@ -3280,10 +3485,10 @@ interface GenerationFailure {
                     }, busy === 'claim' ? t('signinWorking') : t('signinClaim'))
                     : null),
             ),
-            // The account's own daily usage, as a heatmap across the whole
-            // row: the sidebar is narrow, so only the last few weeks are
-            // drawn here — the plugin page carries the whole year.
-            usageHeatmapBlock(t, status?.usageProfile, { weeks: 12, cell: 11, gap: 3 }),
+            // The account's own daily usage, as a bar chart across the whole
+            // row with the numbers written out under it: the console has the
+            // width for a day a bar, and the plugin page carries the year.
+            usageDailyBlock(t, status?.usageProfile, { days: 30 }),
           ),
           note === undefined ? null : h('div', { style: { marginTop: '8px', fontSize: '12px' }, role: 'status' }, note),
         )
@@ -4047,8 +4252,11 @@ interface GenerationFailure {
                   h('div', { style: profileGridStyle },
                     ...profileLines.map((line, index) => h('div', { key: `profile-${index}` }, line))))
                 : null,
-              // The whole year of daily usage, at the page's own width.
-              usageHeatmapBlock(t, status?.usageProfile, { cell: 10, gap: 3 }),
+              // The whole year of daily usage, at the page's own width, and
+              // the numbers of the days that matter most: the year says
+              // which days were busy, the list says how much.
+              usageHeatmapBlock(t, status?.usageProfile, { cell: 10, gap: 3, fluid: true }),
+              usageDailyBlock(t, status?.usageProfile, { days: 14, chart: false }),
               login !== undefined && login.state !== 'signed-in'
                 ? h('div', { style: span2Style }, loginBlock(t, login, refresh))
                 : null,
@@ -4351,9 +4559,15 @@ interface GenerationFailure {
       const heatmapMonthsStyle = {
         display: 'grid',
         gridAutoColumns: 'var(--minimax-heatmap-cell, 10px)',
-        gridTemplateRows: 'repeat(1, 12px)',
+        // The names have a row of their own, and the row is exactly as tall
+        // as the text in it: a name that is taller than its row would reach
+        // down into the squares and cover them.
+        gridTemplateRows: 'repeat(1, 14px)',
+        alignItems: 'start',
         gap: 'var(--minimax-heatmap-gap, 3px)',
         fontSize: '10px',
+        lineHeight: '14px',
+        whiteSpace: 'nowrap',
         opacity: 0.75,
       }
       const heatmapGridStyle = {
@@ -4384,6 +4598,79 @@ interface GenerationFailure {
         gap: '3px',
         fontSize: '10px',
         opacity: 0.75,
+      }
+      // The bar chart: a bar a day, standing on a common baseline, and the
+      // height of the tallest one is the whole plot.
+      const usageBarPlotHeight = 120
+      const usageBarsStyle = {
+        display: 'flex',
+        flexDirection: 'column' as const,
+        gap: '4px',
+        width: '100%',
+      }
+      const usageBarsPlotStyle = {
+        display: 'flex',
+        alignItems: 'flex-end',
+        gap: '2px',
+        height: `${usageBarPlotHeight}px`,
+        width: '100%',
+      }
+      const usageBarSlotStyle = {
+        flex: '1 1 0',
+        minWidth: 0,
+        height: '100%',
+        display: 'flex',
+        alignItems: 'flex-end',
+        justifyContent: 'center',
+      }
+      const usageBarStyle = {
+        width: '100%',
+        borderRadius: '3px 3px 0 0',
+        minHeight: '2px',
+      }
+      const usageBarsAxisStyle = {
+        display: 'flex',
+        gap: '2px',
+        width: '100%',
+        height: '12px',
+      }
+      const usageBarsAxisLabelStyle = {
+        flex: '1 1 0',
+        minWidth: 0,
+        fontSize: '9px',
+        lineHeight: '12px',
+        textAlign: 'center' as const,
+        whiteSpace: 'nowrap' as const,
+        opacity: 0.7,
+      }
+      // The daily numbers: one line a day, in as many columns as the width
+      // allows.
+      const usageNumbersStyle = {
+        display: 'grid',
+        gridTemplateColumns: 'repeat(auto-fill, minmax(132px, 1fr))',
+        gap: '2px 14px',
+        fontSize: '11px',
+      }
+      const usageNumberRowStyle = {
+        display: 'flex',
+        alignItems: 'center',
+        gap: '6px',
+        padding: '2px 0',
+        whiteSpace: 'nowrap' as const,
+      }
+      const usageNumberDateStyle = {
+        fontVariantNumeric: 'tabular-nums',
+        opacity: 0.65,
+      }
+      const usageNumberSwatchStyle = {
+        width: '6px',
+        height: '6px',
+        borderRadius: '2px',
+        flex: '0 0 auto',
+      }
+      const usageNumberValueStyle = {
+        marginLeft: 'auto',
+        fontVariantNumeric: 'tabular-nums',
       }
       // The page stacks the balance card and the generation panel.
       const pageStyle = {

@@ -479,15 +479,17 @@ The card shows the parts worth acting on:
 
 This data **needs no M Plan subscription**: the endpoint is an account one, read with the OAuth bearer, unlike the limit windows, which belong to the subscription.
 
-### The daily token usage heatmap
+### The daily token usage: a heatmap, a bar chart and the numbers per day
 
-The same usage summary also carries the consumption **split by day** (`date_model_usage[]`, one row per date with that day's token count). The plugin draws it as a **calendar heatmap**, the same idea as the one on the MiniMax Code account page:
+The same usage summary also carries the consumption **split by day** (`date_model_usage[]`, one row per date with that day's token count). The plugin draws it in three places, all from that one series:
 
-- **Plugin page**: the whole year (365 days), one square per day, month ticks on top, the squares running left to right by week — 53 columns for a year.
-- **Sidebar console**: the narrow rail cannot hold a year, so it draws the **last 12 weeks**.
-- **The pill's hover panel**: the **last 8 weeks**, enough to see at a glance whether the last few days were unusually expensive.
+- **Plugin page**: the whole year (365 days) as a **calendar heatmap**, one square per day, month ticks on top, the squares running left to right by week — 53 columns for a year; below it, the **numbers for the last 14 days** (date, usage and shade), so "how much on which day" is readable outright.
+- **Sidebar console**: a **bar chart of the last 30 days**, one bar per day, the bar height following the usage, and below it the same **per-day numbers**.
+- **The pill's hover panel**: a calendar heatmap of the **last 8 weeks**, enough to see at a glance whether the last few days were unusually expensive.
 
-The shades are cut at **quantiles** (25% / 50% / 75%), not at the maximum — cut at the maximum, an ordinary day lands in the same band as a busy one and the chart says nothing. A day with no usage is drawn in the **lightest shade** (near-blank), and the window's first and last days are still marked, so "which days were quiet" is information too. Hovering a square shows "2026-12-03 · 12345 tokens".
+The shades of the heatmap are cut at **quantiles** (25% / 50% / 75%), not at the maximum — cut at the maximum, an ordinary day lands in the same band as a busy one and the chart says nothing. A day with no usage is drawn in the **lightest shade** (near-blank), and the window's first and last days are still marked, so "which days were quiet" is information too. Hovering a square shows "2026-12-03 · 12345 tokens". The bars use the same quantile bands for their colour, their height compares that day against the peak of the window, and the axis below names the months and days.
+
+> The month ticks have a row of their own and no longer cover the squares, and the year heatmap now **fills the width of its card** (equal columns), so the chart no longer sits in one corner with empty space beside it and a scrollbar under it.
 
 > The data comes from `date_model_usage`, not `daily_token_usage`: the latter carries numbers **without dates**, and its base day is one day behind today, so it does not line up with the ledger. Upstream's `heatmap_days=365` parameter only serves its own interface; the plugin draws by the dates it gets back.
 
@@ -641,6 +643,28 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
+
+### 0.25.0 (2027-01-01)
+
+> The version is a **minor**: the daily token usage is now readable — the year heatmap on the plugin page **fills the width of its card** and its month ticks no longer cover the squares; the sidebar console swaps its cramped 12-week heatmap for a **bar chart of the last 30 days** that fills the rail; and both places now spell out **the token count of every single day** (bars plus a list). **No new setting and no interface change** (the `status` document still carries only the `usageProfile.dailyUsage` field the previous release added).
+>
+> **Deliberately not done**: the chart is not made clickable (the host has no chart component); the per-day list is not made a sortable table (what this release was asked for is "seeing how much each day used"); the console draws 30 days only — more bars and they turn into a single stripe; for a longer range, open the year heatmap on the plugin page.
+
+#### The month ticks no longer cover the squares
+
+- The month ticks used to share their grid row with the squares, so the text sat right on top of the first row of squares ("the month labels clearly have a problem, they cover the blocks"). Now the ticks have **a row of their own**, with a fixed row height and no wrapping.
+- When the window opens **in the middle of a month** (the account started that day), the first month's tick used to disappear entirely, leaving the chart without a name at its start. The first tick is now clamped to the first column instead of being dropped.
+
+#### The year heatmap fills the width of the card
+
+- The year heatmap was a grid of fixed-size squares inside a wider card: the chart sat in the left corner, a large empty space was left on the right, and a horizontal scrollbar ran underneath. The columns now share the width of the card (`minmax(0, 1fr)`), the squares keep a square shape, and the scrollbar is gone.
+
+#### The console draws a bar chart, and every day's usage is written out
+
+- In the narrow console rail the 12-week heatmap was squeezed together and occupied only a small strip on the left ("everything is bunched up on the far left with a big empty space on the right"). The console now draws a **bar chart of the last 30 days**: one bar per day, the height against the peak of the window, the colour from the same quantile bands as the heatmap, the months and days named under the axis, and a legend that gives the **daily average** and the **peak**.
+- Below the chart is the **per-day list**: date, shade and token count, one row per day, newest first; a day without usage says "none" instead of pretending the day was not there.
+- The plugin page's heatmap is followed by the same kind of list (the last 14 days).
+- Pinned by `tests/sidebar-console.spec.ts` (the console draws bars plus the list) and by `tests/client.spec.ts` (the year fills the width, the month tick of a mid-month window, the per-day list).
 
 ### 0.24.0 (2027-01-01)
 

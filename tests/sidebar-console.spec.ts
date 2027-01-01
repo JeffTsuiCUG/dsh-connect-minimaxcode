@@ -245,7 +245,7 @@ describe('the optional sidebar console', () => {
     expect(all(rendered).some(node => node.type === 'input' && node.props['data-minimax-auto-checkin'] !== undefined)).toBe(true)
   })
 
-  it('draws the daily token usage as a heatmap', async () => {
+  it('draws the daily token usage as a bar chart with the numbers under it', async () => {
     const loaded = loadClient({
       ...STATUS,
       usageProfile: {
@@ -269,12 +269,17 @@ describe('the optional sidebar console', () => {
     await new Promise(resolve => setTimeout(resolve, 15))
     const rendered = harness.draw(panel.component, { t: (key: string) => key })
 
-    expect(all(rendered).some(node => node.props['data-minimax-usage-heatmap'] !== undefined)).toBe(true)
-    // The console has little room, so it draws the last few weeks rather than
-    // the whole year; the squares still name the days they stand for.
-    const days = all(rendered).filter(node => node.props['data-minimax-heatmap-day'] !== undefined)
-    expect(days.length).toBeGreaterThan(0)
-    expect(days.map(node => node.props['data-minimax-heatmap-day'])).toContain('2026-12-03')
+    // The console has the width for a day a bar, and the bars fill it: a
+    // twelve-week heatmap left the right half of the panel empty.
+    expect(all(rendered).some(node => node.props['data-minimax-usage-bars'] !== undefined)).toBe(true)
+    const bars = all(rendered).filter(node => node.props['data-minimax-usage-bar'] !== undefined)
+    expect(bars.length).toBeGreaterThan(0)
+    expect(bars.map(node => node.props['data-minimax-usage-bar'])).toContain('2026-12-03')
+    // The numbers are written out as well: a bar says how much, the list
+    // says exactly how much, and both are wanted.
+    expect(all(rendered).some(node => node.props['data-minimax-usage-days'] !== undefined)).toBe(true)
+    const days = all(rendered).filter(node => node.props['data-minimax-usage-day'] !== undefined)
+    expect(days.map(node => node.props['data-minimax-usage-day'])).toContain('2026-12-03')
   })
 
   it('gives the reset card its own button line instead of squeezing it', async () => {

@@ -393,6 +393,68 @@ describe('client bundle', () => {
     expect(tree).toContain('2026-12-03')
   })
 
+  it('names the first month of the window even when the window opens mid-month', async () => {
+    // The window can open after the first of the month, because the account
+    // started on that day. The name of the month the window opens in still
+    // belongs above it, or the chart begins with no name at all.
+    const tree = await pageWith({
+      usageProfile: {
+        state: 'ok',
+        totalDays: 5,
+        activeDays: 1,
+        dailyUsage: {
+          from: '2026-03-05',
+          to: '2026-03-09',
+          days: [{ date: '2026-03-09', tokens: 900 }],
+        },
+      },
+    })
+    expect(tree).toContain('3月')
+  })
+
+  it('draws the year of usage at the width of the page', async () => {
+    // The whole year used to be a fixed-size grid inside a card that is
+    // wider than the grid, so the chart sat in one corner with a scrollbar
+    // under it. The columns now share the width the page has.
+    const tree = await pageWith({
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 1,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [{ date: '2026-12-03', tokens: 900 }],
+        },
+      },
+    })
+    expect(tree).toContain('minmax(0, 1fr)')
+  })
+
+  it('writes out the daily usage of the last days on the plugin page', async () => {
+    // The chart says which days were busy; the list says how much each of
+    // them used. Both are wanted, so both are drawn.
+    const tree = await pageWith({
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 2,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [
+            { date: '2026-12-01', tokens: 100 },
+            { date: '2026-12-03', tokens: 900 },
+          ],
+        },
+      },
+    })
+    expect(tree).toContain('data-minimax-usage-days')
+    expect(tree).toContain('最近 14 天用量')
+    // The quiet days are in the list too: a day without usage is a fact.
+    expect(tree).toContain('无用量')
+  })
+
   it('shows the reset cards, when they expire and when to use one', async () => {
     // A reset card starts a new window once the old one is spent, so the
     // deadline and the moment to use it are the two facts worth showing.
