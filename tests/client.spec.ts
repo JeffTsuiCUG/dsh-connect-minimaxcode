@@ -400,10 +400,45 @@ describe('client bundle', () => {
     expect(tree).toContain(ymd(now + 5 * day))
     expect(tree).toContain(ymd(now + 7 * day))
     // A card the upstream did not label still gets a name, and never an empty
-    // row: the upstream's own source type, or a name of the plugin's own.
-    expect(tree).toMatch(/"data-minimax-reset-card":"786602"[^]*?"mcode_signin"/)
+    // row: where it came from, said in words rather than in the upstream's
+    // own code, and a name of the plugin's own when even that is missing.
+    expect(tree).toMatch(/"data-minimax-reset-card":"786602"[^]*?"签到卡"/)
+    expect(tree).not.toContain('mcode_signin')
     expect(tree).toMatch(/"data-minimax-reset-card":"999"[^]*?"重置卡"/)
     expect(tree).toContain('额度用完后可用它重置限额窗口')
+  })
+
+  it('never shows a reset card as raw JSON', async () => {
+    // Some cards arrive with a JSON label: the upstream's own sentence, the
+    // trigger that issued the card and an internal reference id. The reader
+    // gets the sentence and the trigger in words; a row of code is not a name,
+    // and the reference id is upstream's own bookkeeping.
+    const now = Date.now()
+    const cards = {
+      count: 1,
+      cards: [
+        {
+          id: '1365631',
+          label: 'MP老会员新年新缘',
+          trigger: 'manual_renew',
+          sourceType: 'mplan_renew_new_year',
+          expiresAtMs: now + 3 * 86_400_000,
+        },
+      ],
+    }
+    for (const tree of [
+      await pageWith({ plan: { active: true, tier: 'Go' }, resetCards: cards }),
+      await pillDetail({ ...STATUS, resetCards: cards }),
+    ]) {
+      expect(tree).toContain('MP老会员新年新缘')
+      // The trigger is said in words; the upstream's code says nothing to a
+      // reader and the reference id is not the reader's business.
+      expect(tree).toContain('手动续费')
+      expect(tree).not.toContain('manual_renew')
+      expect(tree).not.toContain('mplan_renew_new_year')
+      expect(tree).not.toContain('remark')
+      expect(tree).not.toContain('ref_id')
+    }
   })
 
   it('says the allowance is spent when the short window is used up', async () => {

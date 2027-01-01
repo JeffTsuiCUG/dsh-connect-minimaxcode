@@ -625,6 +625,13 @@ export interface ResetCard {
   id: string
   /** The upstream's own label for the card, when it sends one. */
   label?: string
+  /**
+   * What issued the card, in the upstream's own code, e.g. `manual_renew`.
+   *
+   * It only travels when the upstream wrapped its label in a JSON object: a
+   * plain label says all there is to say, and a code beside it would be noise.
+   */
+  trigger?: string
   /** Where the card came from, e.g. `mcode_signin`. */
   sourceType?: string
   /** When the card was issued, in milliseconds since the epoch. */
@@ -640,6 +647,44 @@ export interface ResetCard {
    * a card it will not let anyone use.
    */
   outBizNo?: string
+}
+
+/**
+ * Take the upstream's own words out of a card's `extra`.
+ *
+ * A card's `extra` is not always a label. Some cards carry a JSON object
+ * instead: the upstream's own sentence about the card ("MP老会员新年新缘")
+ * wrapped next to the trigger that issued it and an internal reference id.
+ * Shown raw, the card row reads as a line of code, so the sentence is taken
+ * out of it and the trigger kept beside it; the reference id is upstream's
+ * bookkeeping and is dropped.
+ *
+ * A plain label is returned as it is. A JSON object without a sentence gives
+ * no label at all, so the card falls back to naming its own source rather
+ * than showing braces.
+ *
+ * @param extra - The raw `extra` field, when the upstream sent one.
+ * @returns The label and the trigger, each when the upstream sent it.
+ */
+export function parseResetCardExtra(extra: unknown): { label?: string; trigger?: string } {
+  const text = typeof extra === 'string' ? extra.trim() : ''
+  if (text === '') return {}
+  if (!text.startsWith('{')) return { label: text }
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(text)
+  } catch {
+    // Not JSON after all: it is a label that happens to begin with a brace.
+    return { label: text }
+  }
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { label: text }
+  const record = parsed as Record<string, unknown>
+  const remark = typeof record.remark === 'string' ? record.remark.trim() : ''
+  const trigger = typeof record.trigger === 'string' ? record.trigger.trim() : ''
+  return {
+    ...remark === '' ? {} : { label: remark },
+    ...trigger === '' ? {} : { trigger },
+  }
 }
 
 /**
@@ -667,7 +712,7 @@ export function parseResetCards(document: unknown): ResetCard[] {
     const expiresAtMs = toNumber(card.expire_time)
     if (expiresAtMs === undefined || expiresAtMs <= 0) continue
     const createdAtMs = toNumber(card.create_time)
-    const label = typeof card.extra === 'string' && card.extra.trim() !== '' ? card.extra.trim() : undefined
+    const { label, trigger } = parseResetCardExtra(card.extra)
     const sourceType = typeof card.source_type === 'string' && card.source_type.trim() !== '' ? card.source_type.trim() : undefined
     // The spend call names a card by the pair, so the pair is kept beside the
     // id the list shows. A card missing either half can still be listed — it
@@ -677,6 +722,7 @@ export function parseResetCards(document: unknown): ResetCard[] {
       id,
       expiresAtMs,
       ...label === undefined ? {} : { label },
+      ...trigger === undefined ? {} : { trigger },
       ...sourceType === undefined ? {} : { sourceType },
       ...createdAtMs === undefined ? {} : { createdAtMs },
       ...outBizNo === undefined ? {} : { outBizNo },

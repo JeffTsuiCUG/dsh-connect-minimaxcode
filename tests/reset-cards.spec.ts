@@ -150,7 +150,7 @@ interface StatusShape {
   state: 'signed-in' | 'signed-out' | 'expired'
   resetCards?: {
     count: number
-    cards: { id: string; label?: string; sourceType?: string; expiresAtMs: number }[]
+    cards: { id: string; label?: string; trigger?: string; sourceType?: string; expiresAtMs: number }[]
   }
   resetCardsError?: string
 }
@@ -233,5 +233,42 @@ describe('the reset cards on the card', () => {
 
     expect(body.resetCards).toBeUndefined()
     expect(body.resetCardsError).toContain('500')
+  })
+
+  it('carries the upstream sentence, not the JSON it wraps it in', async () => {
+    // Some cards arrive with a JSON label: the upstream's own sentence, the
+    // trigger that issued the card and an internal reference id. The card the
+    // user reads has to show the sentence — a row of raw JSON is not a name,
+    // and the reference id is the upstream's own bookkeeping.
+    const dir = await useDataDir()
+    await writePluginCredential(dir)
+    const expireAtMs = Date.now() + 5 * DAY
+    stubFetch((url) => {
+      if (url.includes('/backend/account/reset_card/list')) {
+        return {
+          status: 200,
+          json: {
+            cards: [
+              {
+                card_id: '1365631',
+                source_type: 'mplan_renew_new_year',
+                expire_time: expireAtMs,
+                extra: '{"remark":"MP老会员新年新缘","trigger":"manual_renew","ref_id":"2138546448927563858"}',
+              },
+            ],
+            total: 1,
+          },
+        }
+      }
+      return otherwise(url, expireAtMs)
+    })
+    const handler = await mountStatusRoute()
+    const { body } = await callStatus(handler!)
+
+    expect(body.resetCards?.cards[0]?.label).toBe('MP老会员新年新缘')
+    expect(body.resetCards?.cards[0]?.trigger).toBe('manual_renew')
+    // The reference id never travels: it is upstream's own bookkeeping.
+    expect(JSON.stringify(body.resetCards)).not.toContain('ref_id')
+    expect(JSON.stringify(body.resetCards)).not.toContain('2138546448927563858')
   })
 })

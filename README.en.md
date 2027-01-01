@@ -629,6 +629,26 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
 
+### 0.23.5 (2027-01-01)
+
+> The version is a **patch**: it fixes the case where "the reset-allowance card showed the upstream's raw JSON", and takes in the check-in wording from [#34](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/34). **No new setting** and, apart from one status field (`resetCards.cards[].trigger`), **no interface change**.
+>
+> **Deliberately not done**: the way a reset card is spent is unchanged (the card is still named upstream by the pair `(source_type, out_biz_no)`); the upstream's internal reference id is not shown (it is upstream's own bookkeeping, not the reader's business); and a source code the plugin does not know is not translated by force — a code it cannot name is left out rather than shown as code.
+
+#### The reset-allowance card is no longer a line of JSON
+
+- The upstream names a reset card in one of two ways: as plain text ("M2.x下线通告"), or as **a JSON object** that wraps the upstream's own sentence ("MP老会员新年新缘"), the trigger that issued the card (`manual_renew`) and an internal reference id. The plugin showed the second kind as it was, so the card carried a whole line of `{"remark":…,"trigger":…,"ref_id":…}`.
+- Now **the sentence inside the JSON becomes the card's name**, the trigger is kept beside it and said in words on screen ("Manual renewal"), and the internal reference id is dropped. The console, the plugin page's "Reset the allowance" box and the hover detail above the composer share this naming, so one fix covers all three.
+- A card with no name of its own is now named by where it came from, in words ("Check-in card", "Plan renewal card", "Inner privilege card"), instead of by the upstream's code.
+- The cases live in `tests/credits.spec.ts` (the sentence out of a JSON label, what happens to the trigger and the reference id, a label that only looks like JSON), `tests/reset-cards.spec.ts` (the status document carries the sentence, not the JSON) and `tests/client.spec.ts` (neither the page nor the hover detail shows raw JSON, `remark`, `ref_id` or the upstream's codes).
+
+#### "Already recorded, the points are still on their way" is no longer called a failure (PR #34)
+
+- When upstream has confirmed the check-in but the ledger has not shown the grant yet, the plugin records the day as "claimed, to be confirmed". Pressing **check-in again** then made the host answer "the check-in is done, the credit details do not show today's grant yet, the plugin will keep checking" — and the interface rendered that as "check-in failed: the check-in is done…", a sentence that claims failure and completion at once.
+- That answer now carries an explicit outcome, and the interface renders it as the neutral note it is: "this check-in is recorded, no need to press again; once the points arrive it is confirmed automatically — refresh later to see it", with a line saying what is being waited for and when to look again. The console, the plugin page's check-in box and the account pool are all fixed together.
+- **Pending is not success**: the points are not confirmed by the ledger yet, so the success side is unchanged; an ordinary failure and "the ledger could not be read, so no check-in was sent" are still failures.
+- From [#34](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/34) ([SpaceRelay](https://github.com/SpaceRelay)), with the cases in `tests/claim-feedback.spec.ts` and `tests/accounts.spec.ts`. **The check-in request, its signature, the ledger judgement, the state file format and the background clock are all unchanged.**
+
 ### 0.23.4 (2026-12-31)
 
 > The version is a **patch**: it fixes the case where "a grant that was already lying in the ledger before the check-in was taken for this check-in's grant by an ordinary status refresh afterwards" ([#32](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/32)). **No new setting, no interface change**; apart from this fix the plugin behaves exactly like 0.23.3.

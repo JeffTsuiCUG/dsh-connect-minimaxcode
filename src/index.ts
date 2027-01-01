@@ -1655,6 +1655,7 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       cards: cards.map(card => ({
         id: card.id,
         ...card.label === undefined ? {} : { label: card.label },
+        ...card.trigger === undefined ? {} : { trigger: card.trigger },
         ...card.sourceType === undefined ? {} : { sourceType: card.sourceType },
         expiresAtMs: card.expiresAtMs,
         // The pair is what the spend call needs: a card shown without it can

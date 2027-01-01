@@ -297,7 +297,15 @@ interface StatusDocument {
    */
   resetCards?: {
     count: number
-    cards: { id: string; label?: string; sourceType?: string; expiresAtMs: number; outBizNo?: string }[]
+    cards: {
+      id: string
+      label?: string
+      /** What issued the card, in the upstream's own code. */
+      trigger?: string
+      sourceType?: string
+      expiresAtMs: number
+      outBizNo?: string
+    }[]
   }
   /** Why the reset cards could not be read, when they could not. */
   resetCardsError?: string
@@ -586,6 +594,10 @@ interface GenerationFailure {
     resetCardsCount: '持有 {count} 张',
     resetCardGeneric: '重置卡',
     resetCardExpires: '{date} 到期',
+    resetCardSourceInner: '内置权益卡',
+    resetCardSourceRenew: '会员续费卡',
+    resetCardSourceSignin: '签到卡',
+    resetCardTriggerManualRenew: '手动续费',
     resetCardReminder: '额度用完后可用它重置限额窗口',
     resetCardReminderNow: '{window} 限额已用完，现在可以用它重置',
     spendTitle: '消耗顺序',
@@ -796,6 +808,10 @@ interface GenerationFailure {
     resetCardsCount: '{count} held',
     resetCardGeneric: 'Reset card',
     resetCardExpires: 'until {date}',
+    resetCardSourceInner: 'Inner privilege card',
+    resetCardSourceRenew: 'Plan renewal card',
+    resetCardSourceSignin: 'Check-in card',
+    resetCardTriggerManualRenew: 'Manual renewal',
     resetCardReminder: 'Use one to restart the limit window once the allowance is spent',
     resetCardReminderNow: 'The {window} limit is spent — use one to restart it now',
     spendTitle: 'Spending order',
@@ -1399,6 +1415,69 @@ interface GenerationFailure {
       }
 
       /**
+       * Where a reset card came from, said in words.
+       *
+       * The upstream names the source in its own codes (`mcode_inner_privilege`,
+       * `mplan_renew_new_year`). A card that has no label of its own would
+       * otherwise be named by that code, which tells the reader nothing; the
+       * codes the plugin knows are said in words instead, and one it does not
+       * know is left out rather than shown raw.
+       */
+      function resetCardSourceName(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        sourceType: string | undefined,
+      ): string | undefined {
+        if (sourceType === undefined) return undefined
+        switch (sourceType) {
+          case 'mcode_inner_privilege': return t('resetCardSourceInner')
+          case 'mplan_renew_new_year': return t('resetCardSourceRenew')
+          case 'mcode_signin': return t('resetCardSourceSignin')
+          default: return undefined
+        }
+      }
+
+      /**
+       * What issued a reset card, said in words.
+       *
+       * The upstream sends this as a code beside its own label
+       * (`manual_renew`). The code says nothing to a reader, so the ones the
+       * plugin knows are said in words, and one it does not know is left out
+       * rather than shown raw.
+       */
+      function resetCardTriggerName(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        trigger: string | undefined,
+      ): string | undefined {
+        if (trigger === undefined) return undefined
+        switch (trigger) {
+          case 'manual_renew': return t('resetCardTriggerManualRenew')
+          default: return undefined
+        }
+      }
+
+      /**
+       * A reset card's name, in one line.
+       *
+       * The upstream's own label comes first, because it says why the card
+       * was issued. A card with no label falls back to its source, and a
+       * card with neither is named by the plugin. The trigger is appended
+       * when the upstream sent one, because it tells the reader how the card
+       * came to be — a renewal that was asked for says something a renewal
+       * that was automatic does not.
+       */
+      function resetCardName(
+        t: (key: string, params?: Record<string, unknown>) => string,
+        card: { label?: string; sourceType?: string; trigger?: string },
+      ): string {
+        const name = card.label
+          ?? resetCardSourceName(t, card.sourceType)
+          ?? card.sourceType
+          ?? t('resetCardGeneric')
+        const trigger = resetCardTriggerName(t, card.trigger)
+        return trigger === undefined ? name : `${name} · ${trigger}`
+      }
+
+      /**
        * The plan's two rolling usage windows, shared by the pill's detail and
        * the page card.
        *
@@ -1794,7 +1873,7 @@ interface GenerationFailure {
               t('resetAvailable', { count: spendable.length })),
           ...spendable.map(card => h('div', { key: card.id, style: rowStyle, 'data-minimax-reset-card': card.id },
             h('span', null, t('resetCardLine', {
-              name: card.label ?? card.sourceType ?? t('resetCardGeneric'),
+              name: resetCardName(t, card),
               date: day(card.expiresAtMs),
             })),
             pending === card.id
@@ -1867,7 +1946,7 @@ interface GenerationFailure {
             // source it came from is still the upstream's word. Only a card
             // with neither gets a name of the plugin's own, because an empty
             // row would be a card nobody can ask about.
-            h('span', null, card.label ?? card.sourceType ?? t('resetCardGeneric')),
+            h('span', null, resetCardName(t, card)),
             h('span', null, t('resetCardExpires', { date: day(card.expiresAtMs) })),
           )),
           h('div', { style: mutedStyle, 'data-minimax-reset-cards': true },
@@ -2967,7 +3046,7 @@ interface GenerationFailure {
                   const key = card.id ?? card.outBizNo!
                   return h('div', { key, style: rowStyle },
                     h('span', null, t('resetCardLine', {
-                      name: card.label ?? card.sourceType ?? t('resetCardGeneric'),
+                      name: resetCardName(t, card),
                       date: day(card.expiresAtMs),
                     })),
                     pendingCard === key

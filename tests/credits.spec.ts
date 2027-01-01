@@ -663,6 +663,56 @@ describe('the reset cards the account holds', () => {
     expect(cards[1]?.label).toBe('M4发布')
   })
 
+  it('takes the upstream sentence out of a card that carries a JSON label', () => {
+    // Some cards do not send a label but a JSON object: the upstream's own
+    // sentence, the trigger that issued the card and an internal reference id.
+    // Shown raw, the card row reads as a line of code, so the sentence is
+    // taken out of it, the trigger is kept beside it, and the reference id —
+    // the upstream's own bookkeeping — is dropped.
+    const cards = parseResetCards({
+      cards: [
+        {
+          card_id: '1365631',
+          source_type: 'mplan_renew_new_year',
+          expire_time: 1_799_313_161_108,
+          extra: '{"remark":"MP老会员新年新缘","trigger":"manual_renew","ref_id":"2138546448927563858"}',
+        },
+      ],
+    })
+    expect(cards[0]?.label).toBe('MP老会员新年新缘')
+    expect(cards[0]?.trigger).toBe('manual_renew')
+    // Nothing of the JSON survives: the row must never read as code.
+    expect(JSON.stringify(cards[0])).not.toContain('ref_id')
+    expect(JSON.stringify(cards[0])).not.toContain('remark')
+    expect(cards[0]?.label).not.toContain('{')
+  })
+
+  it('gives a JSON label without a sentence to the card source instead', () => {
+    // There is no sentence to show, so the card is named by where it came
+    // from rather than by braces.
+    const cards = parseResetCards({
+      cards: [
+        {
+          card_id: 'x',
+          source_type: 'mplan_renew_new_year',
+          expire_time: 1_799_313_161_108,
+          extra: '{"trigger":"manual_renew"}',
+        },
+      ],
+    })
+    expect(cards[0]?.label).toBeUndefined()
+    expect(cards[0]?.trigger).toBe('manual_renew')
+  })
+
+  it('keeps a label that only looks like JSON', () => {
+    // A label that happens to begin with a brace is still a label.
+    const cards = parseResetCards({
+      cards: [{ card_id: 'x', expire_time: 1_799_313_161_108, extra: '{not json' }],
+    })
+    expect(cards[0]?.label).toBe('{not json')
+    expect(cards[0]?.trigger).toBeUndefined()
+  })
+
   it('skips a card it cannot make sense of', () => {
     // One malformed entry must not hide the cards that are fine, and a card
     // without a deadline cannot be told apart from one that is still usable.

@@ -1372,6 +1372,13 @@ interface ResetCard {
   id: string;
   /** The upstream's own label for the card, when it sends one. */
   label?: string;
+  /**
+   * What issued the card, in the upstream's own code, e.g. `manual_renew`.
+   *
+   * It only travels when the upstream wrapped its label in a JSON object: a
+   * plain label says all there is to say, and a code beside it would be noise.
+   */
+  trigger?: string;
   /** Where the card came from, e.g. `mcode_signin`. */
   sourceType?: string;
   /** When the card was issued, in milliseconds since the epoch. */
@@ -2727,6 +2734,13 @@ interface ResetCardStatus {
     id: string;
     /** The upstream's own label for the card, when it sends one. */
     label?: string;
+    /**
+     * What issued the card, in the upstream's own code.
+     *
+     * It travels only when the upstream wrapped its label in a JSON object;
+     * the card reads it as a word, so a code it cannot name is left out.
+     */
+    trigger?: string;
     /** Where the card came from, e.g. `mcode_signin`. */
     sourceType?: string;
     /** When the card stops being usable, in milliseconds since the epoch. */
