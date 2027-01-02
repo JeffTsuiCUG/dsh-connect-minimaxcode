@@ -1315,6 +1315,10 @@ export interface UsageProfile {
   dailyTokenUsage?: number[]
   /** The same daily usage, dated: the series the heatmap draws. */
   dailyUsage?: DailyUsageSeries
+  /** The window's tokens, per model, largest first. */
+  modelTotals?: ModelUsageEntry[]
+  /** The window's cache hit rate, in percent. */
+  cacheHitPercent?: number
 }
 
 /**
@@ -1330,6 +1334,47 @@ export interface DailyUsageEntry {
   date: string
   /** Tokens spent that day. */
   tokens: number
+  /** The models that spent the day's tokens, when the upstream names them. */
+  models?: ModelUsageEntry[]
+  /** The day's cache hit rate, in percent. */
+  cacheHitPercent?: number
+  /**
+   * The day's tokens that were read out of the cache.
+   *
+   * The upstream counts the cached tokens as part of the day's input, so this
+   * is a part of the day's total rather than an addition to it: the day's
+   * tokens are the cached ones, the fresh ones and the output, and the three
+   * of them together are what the day spent.
+   */
+  cacheTokens?: number
+  /** The day's tokens that were read as fresh input, the ones not in the cache. */
+  freshTokens?: number
+  /** The day's tokens that were written as output. */
+  outputTokens?: number
+}
+
+/**
+ * One model's share of one day's tokens.
+ *
+ * The upstream splits a day by model and says how much of the day's tokens
+ * each model read from the cache. The two numbers together say something the
+ * day's total cannot: how the account actually spent its tokens.
+ */
+export interface ModelUsageEntry {
+  /** The model's own name, as the upstream writes it. */
+  model: string
+  /** The tokens this model spent that day. */
+  tokens: number
+  /** The tokens read as input. */
+  inputTokens?: number
+  /** The tokens written as output. */
+  outputTokens?: number
+  /** The tokens read from the cache. */
+  cacheReadTokens?: number
+  /** The tokens written into the cache. */
+  cacheCreateTokens?: number
+  /** The share of this model's tokens that came from the cache, in percent. */
+  cacheHitPercent?: number
 }
 
 /**
@@ -1394,7 +1439,16 @@ export function parseDailyUsage(document: unknown): DailyUsageSeries | undefined
     if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) continue
     const tokens = toNumber(record.total_token)
     if (tokens === undefined || tokens < 0) continue
-    days.push({ date, tokens })
+    const models = parseModelUsage(record.models)
+    const cacheHitPercent = toPercent(record.cache_hit_percent)
+    const composition = models === undefined ? undefined : summarizeDayComposition(models)
+    days.push({
+      date,
+      tokens,
+      ...models === undefined ? {} : { models },
+      ...cacheHitPercent === undefined ? {} : { cacheHitPercent },
+      ...composition === undefined ? {} : composition,
+    })
   }
   if (days.length === 0) return undefined
   days.sort((a, b) => a.date.localeCompare(b.date))
@@ -1403,6 +1457,144 @@ export function parseDailyUsage(document: unknown): DailyUsageSeries | undefined
   // The days that saw nothing are left out: an empty square says the same
   // as a zero, and the window's own ends say where the gap runs.
   return { from, to, days: days.filter(day => day.tokens > 0) }
+}
+
+/**
+ * Read a percentage the upstream writes as a number or as a string.
+ *
+ * The upstream's cache hit rates arrive as `"94.06%"` — a string with the
+ * sign already on it — while other percentages arrive as plain numbers. Both
+ * are read here, and the sign is taken off, so the number is a number.
+ */
+function toPercent(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string') {
+    const text = value.trim()
+    if (text === '') return undefined
+    const parsed = Number(text.replace('%', '').trim())
+    return Number.isFinite(parsed) ? parsed : undefined
+  }
+  return undefined
+}
+
+/**
+ * Read the models that spent one day's tokens.
+ *
+ * A model row without a name or without a count is skipped rather than
+ * allowed to spoil the day: the day's own total is still right, and a model
+ * that cannot be named is not worth a row.
+ */
+function parseModelUsage(value: unknown): ModelUsageEntry[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  const models: ModelUsageEntry[] = []
+  for (const item of value) {
+    if (typeof item !== 'object' || item === null) continue
+    const record = item as Record<string, unknown>
+    const model = toText(record.model)?.trim()
+    if (model === undefined || model === '') continue
+    const tokens = toNumber(record.total_token)
+    if (tokens === undefined || tokens < 0) continue
+    const inputTokens = toNumber(record.input_token)
+    const outputTokens = toNumber(record.output_token)
+    const cacheReadTokens = toNumber(record.cache_read_token)
+    const cacheCreateTokens = toNumber(record.cache_create_token)
+    const cacheHitPercent = toPercent(record.cache_hit_percent)
+    models.push({
+      model,
+      tokens,
+      ...inputTokens === undefined ? {} : { inputTokens },
+      ...outputTokens === undefined ? {} : { outputTokens },
+      ...cacheReadTokens === undefined ? {} : { cacheReadTokens },
+      ...cacheCreateTokens === undefined ? {} : { cacheCreateTokens },
+      ...cacheHitPercent === undefined ? {} : { cacheHitPercent },
+    })
+  }
+  return models.length === 0 ? undefined : models
+}
+
+/**
+ * One day's tokens, split by where they came from.
+ *
+ * The upstream counts the cached tokens as part of the day's input, so the
+ * day's total is the cached part, the fresh part and the output together.
+ * Splitting them here is what lets a chart say how the day was spent, not
+ * only how much.
+ */
+function summarizeDayComposition(models: ModelUsageEntry[]): {
+  cacheTokens: number
+  freshTokens: number
+  outputTokens: number
+} {
+  let inputTokens = 0
+  let outputTokens = 0
+  let cacheTokens = 0
+  for (const model of models) {
+    inputTokens += model.inputTokens ?? 0
+    outputTokens += model.outputTokens ?? 0
+    cacheTokens += model.cacheReadTokens ?? 0
+  }
+  return {
+    cacheTokens,
+    freshTokens: Math.max(0, inputTokens - cacheTokens),
+    outputTokens,
+  }
+}
+
+/**
+ * The window's tokens, per model.
+ *
+ * The upstream says which models spent each day's tokens but never says how
+ * much each model spent over the whole window, so the totals are added up
+ * here. The cache hit rate of a model is weighted by its tokens: a day with a
+ * million tokens counts for more than a day with a thousand, which is the
+ * only way a rate means anything.
+ */
+export function summarizeModelUsage(days: DailyUsageEntry[]): ModelUsageEntry[] {
+  const totals = new Map<string, {
+    tokens: number
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens: number
+    cacheCreateTokens: number
+    weightedHit: number
+    hitWeight: number
+  }>()
+  for (const day of days) {
+    for (const model of day.models ?? []) {
+      const entry = totals.get(model.model) ?? {
+        tokens: 0,
+        inputTokens: 0,
+        outputTokens: 0,
+        cacheReadTokens: 0,
+        cacheCreateTokens: 0,
+        weightedHit: 0,
+        hitWeight: 0,
+      }
+      entry.tokens += model.tokens
+      entry.inputTokens += model.inputTokens ?? 0
+      entry.outputTokens += model.outputTokens ?? 0
+      entry.cacheReadTokens += model.cacheReadTokens ?? 0
+      entry.cacheCreateTokens += model.cacheCreateTokens ?? 0
+      if (model.cacheHitPercent !== undefined) {
+        entry.weightedHit += model.cacheHitPercent * model.tokens
+        entry.hitWeight += model.tokens
+      }
+      totals.set(model.model, entry)
+    }
+  }
+  return [...totals.entries()]
+    .map(([model, entry]) => ({
+      model,
+      tokens: entry.tokens,
+      inputTokens: entry.inputTokens,
+      outputTokens: entry.outputTokens,
+      cacheReadTokens: entry.cacheReadTokens,
+      cacheCreateTokens: entry.cacheCreateTokens,
+      ...entry.hitWeight > 0
+        ? { cacheHitPercent: entry.weightedHit / entry.hitWeight }
+        : {},
+    }))
+    .sort((a, b) => b.tokens - a.tokens)
 }
 
 /**
@@ -1426,6 +1618,10 @@ export function parseUsageProfile(document: unknown): UsageProfile | undefined {
     ? record.daily_token_usage.filter((entry): entry is number => typeof entry === 'number' && Number.isFinite(entry))
     : undefined
   const dailyUsage = parseDailyUsage(document)
+  const modelTotals = dailyUsage === undefined ? undefined : summarizeModelUsage(dailyUsage.days)
+  const cacheHitPercent = dailyUsage === undefined
+    ? undefined
+    : summarizeCacheHit(dailyUsage.days)
   return {
     totalDays: toNumber(record.total_days),
     activeDays: toNumber(record.active_days),
@@ -1436,7 +1632,27 @@ export function parseUsageProfile(document: unknown): UsageProfile | undefined {
     lastUpdateTime: toText(record.last_update_time),
     dailyTokenUsage: daily,
     ...dailyUsage === undefined ? {} : { dailyUsage },
+    ...modelTotals === undefined ? {} : { modelTotals },
+    ...cacheHitPercent === undefined ? {} : { cacheHitPercent },
   }
+}
+
+/**
+ * The window's cache hit rate, in percent.
+ *
+ * The days are weighted by their tokens: a day with a million tokens says
+ * more about the window's cache hit rate than a day with a thousand does.
+ * A window with no rate to weight says nothing, and reports none.
+ */
+function summarizeCacheHit(days: DailyUsageEntry[]): number | undefined {
+  let weighted = 0
+  let weight = 0
+  for (const day of days) {
+    if (day.cacheHitPercent === undefined) continue
+    weighted += day.cacheHitPercent * day.tokens
+    weight += day.tokens
+  }
+  return weight > 0 ? weighted / weight : undefined
 }
 
 /**

@@ -413,8 +413,36 @@ export interface UsageProfileStatus {
     /** The last day the window covers, as `YYYY-MM-DD`. */
     to: string
     /** The days that saw usage, oldest first. */
-    days: { date: string; tokens: number }[]
+    days: {
+      date: string
+      tokens: number
+      /** The day's tokens that came out of the cache. */
+      cacheTokens?: number
+      /** The day's tokens that were read as fresh input. */
+      freshTokens?: number
+      /** The day's tokens that were written as output. */
+      outputTokens?: number
+    }[]
   }
+  /**
+   * The window's tokens, per model, largest first.
+   *
+   * The upstream splits every day by model but never sums the window, so the
+   * totals are added up here: which model the account actually spends its
+   * tokens on, and how much of that came from the cache.
+   */
+  models?: {
+    /** The model's own name, as the upstream writes it. */
+    model: string
+    /** The tokens this model spent over the window. */
+    tokens: number
+    /** The share of the window's tokens this model spent, in percent. */
+    sharePercent: number
+    /** The share of this model's tokens that came from the cache, in percent. */
+    cacheHitPercent?: number
+  }[]
+  /** The window's cache hit rate, in percent. */
+  cacheHitPercent?: number
   /** When the upstream last refreshed the summary. */
   updatedAt?: string
   /** Why the profile could not be read. */

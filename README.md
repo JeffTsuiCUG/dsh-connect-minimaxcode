@@ -581,6 +581,37 @@ OAuth 令牌有效期约 1 小时，**由桌面 App 自己续期**。插件**只
 更新记录里的每一版开头都写着这一版为什么是该级别，以及**这一版刻意没做什么** —— 边界比功能更值得知道，所以它写在了前面。
 ## 更新记录
 
+### 0.27.0（2027-01-02）
+
+> 版本号是 **minor**：这一版把「每日 Token 用量」这块界面重画了一遍 —— 柱形图按**缓存 / 新输入 / 输出**三段堆叠，用量卡片多了一行**和前 7 天的对比**，热力图与堆叠色改用**宿主自己的强调色**，token 计数改成 **K / M / B** 的写法。**没有新增配置项**；`status` 文档的 `usageProfile.dailyUsage.days[]` 新增**可选**字段 `cacheTokens` / `freshTokens` / `outputTokens`，其余字段与路由的含义不变。
+>
+> **刻意没做**：没有把天总额换成「含缓存」的口径（上游自己的天总额就是「输入 + 输出」，换了数字就和上游对不上）；没有在上游没给分项的那天**编**出三段；没有把这个对比做成**可选开关**（有比较才有意义，但没必要再加一个要人记得开的开关）。
+
+#### 每一天画成三段：缓存、新输入、输出
+
+- 上游的 `date_model_usage` 里，每一天都带着模型明细，里面分得开 **cache_read_token**、**input_token** 与 **output_token**。这三段加起来正好是那一天自己的总额，所以柱形图照着堆：一根柱子既说「这天花了多少」，也说「花在哪儿」。
+- 缓存占比高的一天，柱子是浅的；输出占比高的一天，深的那一段就长 —— 不用再对着明细自己算。
+- 图例写在轴下面（缓存命中 / 新输入 / 输出），颜色与柱子同源，永远对得上。
+- 上游没给分项的那天，仍然画成**一整块**：没说的东西不编。
+
+#### 和前 7 天比一比
+
+- 用量卡片多了一行对比：**最近 7 天 vs 之前 7 天**，涨跌幅（百分比）与缓存命中率的变化（百分点）分开写。
+- 没有上一轮 7 天可比的时候（窗口不足，或其中一边是空的），**不写**对比 —— 从零涨上来不叫涨。
+- 涨用上箭头、跌用下箭头、持平写「与前 7 天持平」。
+
+#### 颜色跟着宿主走
+
+- 以前热力图和柱形图用的是写死的那一个蓝，在非默认主题里看着像贴错了。现在一律用 `color-mix()` 从宿主的 `--dsh-accent` 调出来：浅空、浅、深、最深四档加满色，深浅的次序不变。
+- 堆叠的三段用同一支强调色的三档深浅（缓存最浅、输出最深），所以图例和柱子永远对得上。
+
+#### token 计数改用 K / M / B
+
+- 以前只写到 `M`（`826.1M`），现在和上游的写法一样补上 `B`（`3.66B`）：十亿以上的量级不再显示成一长串 `3660000000`。
+- 十以下保留两位小数、以上保留一位，与上游写自己数字的规矩一致。
+
+> 这一版的界面思路参考了四个同方向的项目：**[andyfan1094/dsh-minimax-usage-pro](https://github.com/andyfan1094/dsh-minimax-usage-pro)**（用量挂在设置页、用宿主自己的路由读）、**[LaoYueHanNi/dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage)**（趋势图与按模型的定价明细）、**[liumin1128/dsh-minimax-usage](https://github.com/liumin1128/dsh-minimax-usage)**（把用量画成紧凑图形放在输入框旁边）、**[pan17/dsh-minimax-usage](https://github.com/pan17/dsh-minimax-usage)**（悬浮气泡式的用量显示）。
+
 ### 0.26.0（2027-01-01）
 
 > 版本号是 **minor**：新增一项用户可见的能力 —— 账号池里的**「每日挑一个」**（每天挑剩余积分最多的账号，默认关闭），并修掉两处会让人白丢凭据/看错账的地方。**新增配置项** `autoSelect`（账号文件里，默认 `false`）；`status` 文档新增 `autoSelect` 布尔字段，其余字段与路由的含义不变。
@@ -1526,7 +1557,7 @@ dsh plugin --profile web add @shatyuka/dsh-llm-codebuddy
 
 ## 贡献者
 
-下面每一条都指向具体的 issue 或 PR：**谁**提的、提的是什么、在哪一版**尝试**修的，都写在条目里。修好的标了版本号；还没修好的标着「**仍在进行**」——对应的 issue 也还开着，欢迎继续提意见，或者直接提 PR 帮我们改。
+下面每一条都指向具体的 issue 或 PR：**谁**提的、提的是什么、在哪一版**尝试**修的，都写在条目里。修好的标了版本号；还没修好的标着「**仍在进行**」——对应的 issue 也还开着，欢迎继续提意见，或者直接提 PR 帮我们改。最后四条指向的是**同一个作者另一个项目**里的做法被本插件吸收。
 
 - **[eghrhegpe](https://github.com/eghrhegpe)** —— 插件页图标与中英文文案（[#1](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/1)，0.5.2 起）；以及「插件忘了给 MiniMax 全系模型设置识图功能」（[#2](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/2)）：现在模型目录里声明 `image` 输入模态的模型（M4 / M3 / M3.1-Flash）都能直接发图。
 - **[qzz19970504](https://github.com/qzz19970504)** —— 定位并修复了「发图必然失败」的接线缺口（[#3](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/3)）：模型目录声明了 `image` 模态，但适配器没有接上宿主的持久化附件服务，带图请求被 pi-ai 在发出前拒掉。0.5.3。
@@ -1542,6 +1573,10 @@ dsh plugin --profile web add @shatyuka/dsh-llm-codebuddy
 - **[suizhuchen](https://github.com/suizhuchen)** —— 让状态文件在被 Windows 锁住时也能写下去（[#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)）：固定名的临时文件 + rename 的写法遇到并发写者或被占用的目标会失败，如今按可恢复的方式处理。0.20.0。
 - **[henrya2](https://github.com/henrya2)** —— 报「无法使用 MiniMax M Plan 的 web_search」（[#22](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/22)）：0.22.0 接入 MiniMax 自带的网页搜索与网页读取，宿主里可以直接选这两个 provider。
 - **[SpaceRelay](https://github.com/SpaceRelay)** —— 六处改动：把凭据续期**串行化**并忽略过期的鉴权失败（[#20](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/20) / [#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21)，0.20.0 —— 这正是「额度不更新、模型调用全失败」的根因）；让积分胶囊跟着**实际生效的** provider 显示（[#23](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/23) / [#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25)，0.20.0）；侧栏控制台**可以彻底关掉**，图标与面板一起收起、不留空位（[#26](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/26) / [#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28)，0.22.0）；输入框的生成入口支持图片与视频两种模式（[#27](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/27)，0.22.0）；显示偏好本地缓存、输入框入口按会话实际生效的渠道判定（[#29](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/29)，0.23.0 吸收了其中两点）；以及为显示偏好补上成套的边界用例（[#30](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/30)，0.23.2 —— 保存队列、各界面的即时生效与回滚、两个侧栏注册的释放），并报出「状态读取乱序到达会把显示选项改回旧值」（[#31](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/31)，0.23.2 修复：只有最新发起的那次读取可以落地）。
+- **[andyfan1094](https://github.com/andyfan1094)** —— 他另做的 [dsh-minimax-usage-pro](https://github.com/andyfan1094/dsh-minimax-usage-pro) 把用量挂在设置页里、用宿主自己的路由读，界面跟着宿主的风格走；本插件在 0.27.0 借了这个方向：用量视图用宿主的主题色画，颜色跟着宿主走。
+- **[LaoYueHanNi](https://github.com/LaoYueHanNi)** —— 他另做的 [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage) 把用量做成趋势图、按模型的定价明细与配额显示；本插件在 0.27.0 借了这个方向：用量卡片改成一排数字，并给出一段和前 7 天的对比。
+- **[liumin1128](https://github.com/liumin1128)** —— 他另做的 [dsh-minimax-usage](https://github.com/liumin1128/dsh-minimax-usage) 把用量画成两个同心环，放在输入框旁边一眼可见；本插件在 0.27.0 借了这个方向：让用量天天都被看见，而不是只在一张卡片里。
+- **[pan17](https://github.com/pan17)** —— 他另做的 [dsh-minimax-usage](https://github.com/pan17/dsh-minimax-usage) 用一个悬浮气泡显示用量；本插件在 0.27.0 借了这个方向：把用量从一行数字变成能一眼看出形状的图。
 - 插件作者：**[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## 致谢
@@ -1550,6 +1585,7 @@ dsh plugin --profile web add @shatyuka/dsh-llm-codebuddy
 - [dingminhua/dsh-connect-trae](https://github.com/dingminhua/dsh-connect-trae) — 同作者的 DSH 插件，可作为 DSH 插件结构的参照。
 - **[shatyuka/dsh-llm-codebuddy](https://github.com/shatyuka/dsh-llm-codebuddy)** — 同方向的另一实现（腾讯 CodeBuddy 接入 DSH）。本插件的**签到与请求签名是照着 MiniMax 桌面 App 的实际调用逆向出来的**，与它无关；但它在**模型排序与隐藏**、**额度条与危险阈值**、**按站点分别记录凭据**、**插件自带网页搜索 / 读取 provider** 上的做法，是本插件接下来可以借鉴的方向。
 - **[zhaov2012/dsh-minimax-connect](https://github.com/zhaov2012/dsh-minimax-connect)**（作者 abner） — 同方向的另一实现。本插件在 0.26.0 吸收了它的三处做法：**每天挑剩余积分最多的账号**（0.9.0）、**余额按账号归属不被切号串账**（0.8.1）、**续期按 OAuth 错误码区分永久失效与暂时失败**（0.8.2）。
+- **[andyfan1094/dsh-minimax-usage-pro](https://github.com/andyfan1094/dsh-minimax-usage-pro)**、**[LaoYueHanNi/dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage)**、**[liumin1128/dsh-minimax-usage](https://github.com/liumin1128/dsh-minimax-usage)**、**[pan17/dsh-minimax-usage](https://github.com/pan17/dsh-minimax-usage)** — 同方向的另一实现，都是「把上游的用量画给人看」。本插件在 0.27.0 借了它们的界面思路（趋势与明细、紧凑图形、跟随宿主主题），代码仍是本插件自己写的。
 
 > 上方「同类插件」中的项目均为独立开发者的作品，与本项目无隶属或背书关系，各自遵循其自身的许可与免责声明。
 

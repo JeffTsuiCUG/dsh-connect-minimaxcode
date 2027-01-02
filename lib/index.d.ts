@@ -1571,6 +1571,10 @@ interface UsageProfile {
   dailyTokenUsage?: number[];
   /** The same daily usage, dated: the series the heatmap draws. */
   dailyUsage?: DailyUsageSeries;
+  /** The window's tokens, per model, largest first. */
+  modelTotals?: ModelUsageEntry[];
+  /** The window's cache hit rate, in percent. */
+  cacheHitPercent?: number;
 }
 /**
  * One day of the account's token usage.
@@ -1585,6 +1589,46 @@ interface DailyUsageEntry {
   date: string;
   /** Tokens spent that day. */
   tokens: number;
+  /** The models that spent the day's tokens, when the upstream names them. */
+  models?: ModelUsageEntry[];
+  /** The day's cache hit rate, in percent. */
+  cacheHitPercent?: number;
+  /**
+   * The day's tokens that were read out of the cache.
+   *
+   * The upstream counts the cached tokens as part of the day's input, so this
+   * is a part of the day's total rather than an addition to it: the day's
+   * tokens are the cached ones, the fresh ones and the output, and the three
+   * of them together are what the day spent.
+   */
+  cacheTokens?: number;
+  /** The day's tokens that were read as fresh input, the ones not in the cache. */
+  freshTokens?: number;
+  /** The day's tokens that were written as output. */
+  outputTokens?: number;
+}
+/**
+ * One model's share of one day's tokens.
+ *
+ * The upstream splits a day by model and says how much of the day's tokens
+ * each model read from the cache. The two numbers together say something the
+ * day's total cannot: how the account actually spent its tokens.
+ */
+interface ModelUsageEntry {
+  /** The model's own name, as the upstream writes it. */
+  model: string;
+  /** The tokens this model spent that day. */
+  tokens: number;
+  /** The tokens read as input. */
+  inputTokens?: number;
+  /** The tokens written as output. */
+  outputTokens?: number;
+  /** The tokens read from the cache. */
+  cacheReadTokens?: number;
+  /** The tokens written into the cache. */
+  cacheCreateTokens?: number;
+  /** The share of this model's tokens that came from the cache, in percent. */
+  cacheHitPercent?: number;
 }
 /**
  * The account's daily token usage over a window of days.
@@ -2884,8 +2928,33 @@ interface UsageProfileStatus {
     days: {
       date: string;
       tokens: number;
+      /** The day's tokens that came out of the cache. */
+      cacheTokens?: number;
+      /** The day's tokens that were read as fresh input. */
+      freshTokens?: number;
+      /** The day's tokens that were written as output. */
+      outputTokens?: number;
     }[];
   };
+  /**
+   * The window's tokens, per model, largest first.
+   *
+   * The upstream splits every day by model but never sums the window, so the
+   * totals are added up here: which model the account actually spends its
+   * tokens on, and how much of that came from the cache.
+   */
+  models?: {
+    /** The model's own name, as the upstream writes it. */
+    model: string;
+    /** The tokens this model spent over the window. */
+    tokens: number;
+    /** The share of the window's tokens this model spent, in percent. */
+    sharePercent: number;
+    /** The share of this model's tokens that came from the cache, in percent. */
+    cacheHitPercent?: number;
+  }[];
+  /** The window's cache hit rate, in percent. */
+  cacheHitPercent?: number;
   /** When the upstream last refreshed the summary. */
   updatedAt?: string;
   /** Why the profile could not be read. */

@@ -282,6 +282,68 @@ describe('the optional sidebar console', () => {
     expect(days.map(node => node.props['data-minimax-usage-day'])).toContain('2026-12-03')
   })
 
+  it('draws each day as the three parts its tokens came from', async () => {
+    // A bar that says only how much was spent leaves the reader guessing where
+    // it went. The bar is therefore stacked with the parts the upstream named:
+    // the cached tokens, the fresh ones and the output.
+    const loaded = loadClient({
+      ...STATUS,
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 2,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [
+            { date: '2026-12-01', tokens: 100, cacheTokens: 60, freshTokens: 30, outputTokens: 10 },
+            { date: '2026-12-03', tokens: 900, cacheTokens: 700, freshTokens: 150, outputTokens: 50 },
+          ],
+        },
+      },
+    })
+    const harness = reactHarness()
+    apply(loaded, undefined, harness)
+    const panel = loaded.slots.find(slot => slot.options.name === 'main' && String(slot.options.key ?? '').includes('minimaxcode'))!
+    harness.draw(panel.component, { t: (key: string) => key })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const rendered = harness.draw(panel.component, { t: (key: string) => key })
+
+    const parts = all(rendered).filter(node => node.props['data-minimax-usage-part'] !== undefined)
+    const keys = parts.map(node => node.props['data-minimax-usage-part'])
+    expect(keys).toContain('cache')
+    expect(keys).toContain('fresh')
+    expect(keys).toContain('output')
+    // The legend names the three parts, so the colours mean something.
+    expect(all(rendered).some(node => node.props['data-minimax-usage-legend'] !== undefined)).toBe(true)
+  })
+
+  it('leaves a day whole when the upstream named no parts for it', async () => {
+    // A day the upstream did not split is drawn as one block: a bar drawn in
+    // invented parts would claim a split nobody reported.
+    const loaded = loadClient({
+      ...STATUS,
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 1,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [{ date: '2026-12-03', tokens: 900 }],
+        },
+      },
+    })
+    const harness = reactHarness()
+    apply(loaded, undefined, harness)
+    const panel = loaded.slots.find(slot => slot.options.name === 'main' && String(slot.options.key ?? '').includes('minimaxcode'))!
+    harness.draw(panel.component, { t: (key: string) => key })
+    await new Promise(resolve => setTimeout(resolve, 15))
+    const rendered = harness.draw(panel.component, { t: (key: string) => key })
+
+    expect(all(rendered).some(node => node.props['data-minimax-usage-part'] !== undefined)).toBe(false)
+  })
+
   it('gives the reset card its own button line instead of squeezing it', async () => {
     // The console's column is narrow: a button that shares the card's line
     // with its name breaks into three wrapped lines. The button therefore gets

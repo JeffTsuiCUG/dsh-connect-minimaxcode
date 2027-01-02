@@ -647,6 +647,37 @@ The plugin follows semantic versioning, and **each level means the same thing** 
 Every entry in the changelog opens with why it is that level, and with **what this release deliberately did not do** — the boundaries are worth knowing more than the features, so they come first.
 ## Changelog
 
+### 0.27.0 (2027-01-02)
+
+> The version is **minor**: it repaints the "daily token usage" part of the interface — the bar chart is now **stacked into cache / fresh input / output**, the figures row gains a **comparison with the seven days before**, the heatmap and the stack take their colours from the **host's own accent**, and token counts are written in **K / M / B**. **No configuration key is new**; the status document's `usageProfile.dailyUsage.days[]` gains **optional** fields `cacheTokens` / `freshTokens` / `outputTokens`, and every other field and route keeps its meaning.
+>
+> **Deliberately not done**: the day's total is not switched to a "cache included" reading (the upstream's own day total is input plus output, and a different number would disagree with it); no three-part bar is **invented** for a day the upstream did not split; and the comparison is not made an **optional switch** — a comparison is worth having, but it does not need one more switch for a person to remember to turn on.
+
+#### Every day drawn in three parts: cache, fresh input, output
+
+- The upstream's `date_model_usage` carries the models behind every day, and inside them `cache_read_token`, `input_token` and `output_token` are told apart. Those three add up to the day's own total, so the bar is stacked from them: one bar says both how much the day spent and where it went.
+- A day that mostly hit the cache is pale; a day that mostly produced output has the deep part standing tall — no summing of the detail table needed.
+- The legend sits under the axis (cache hits / fresh input / output) and is coloured from the same source as the bars, so the two always match.
+- A day the upstream did not split is still drawn as one block: what was not said is not invented.
+
+#### Against the seven days before
+
+- The figures row gains a comparison: **the last seven days against the seven before them**, with the change in spending (a percentage) and the change in cache hit rate (in points) written apart.
+- Where there is no earlier week to compare against (a window too short, or one side empty), **no comparison is written** — a rise from nothing is not a rise.
+- A rise gets an up arrow, a fall a down arrow, and an unchanged week says "the same as the 7 days before".
+
+#### Colours that follow the host
+
+- The heatmap and the bars used one hard-coded blue, which looked like it had been pasted in under any theme but the default one. They are now mixed with `color-mix()` out of the host's `--dsh-accent`: four shades from empty to full, in the same order as before.
+- The three stacked parts use three depths of the same accent (cache the palest, output the deepest), so the legend and the bars always match.
+
+#### Token counts in K / M / B
+
+- The counts only reached `M` (`826.1M`); they now carry `B` as the upstream does (`3.66B`), so a billion-scale number is no longer written out as `3660000000`.
+- A number under ten keeps two decimals and a larger one keeps one, the way the upstream writes its own numbers.
+
+> The interface of this release follows four projects working in the same direction: **[andyfan1094/dsh-minimax-usage-pro](https://github.com/andyfan1094/dsh-minimax-usage-pro)** (usage in the settings page, read through the host's own routes), **[LaoYueHanNi/dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage)** (trend charts and a per-model price breakdown), **[liumin1128/dsh-minimax-usage](https://github.com/liumin1128/dsh-minimax-usage)** (usage drawn as a compact figure beside the composer) and **[pan17/dsh-minimax-usage](https://github.com/pan17/dsh-minimax-usage)** (usage in a floating bubble).
+
 ### 0.26.0 (2027-01-01)
 
 > The version is **minor**: it **adds** a user-visible capability — the pool's **"pick one per day"** (the account with the most credits left, off by default) — and fixes two places where a credential could be thrown away or a balance shown against the wrong account. **One configuration key is new**: `autoSelect` (in the accounts file, `false` by default); the status document gains an `autoSelect` boolean, and every other field and route keeps its meaning.
@@ -1800,7 +1831,7 @@ Fixing it yourself is even better — just open the PR. The format does not matt
 
 ## Contributors
 
-Every entry below points at a concrete issue or pull request: **who** raised it, what it was about, and which version **tried** to fix it. Fixed ones carry a version number; the ones that are not fixed yet are marked "**still open**" — those issues are open too, so please keep the ideas coming, or open a PR and fix it yourself.
+Every entry below points at a concrete issue or pull request: **who** raised it, what it was about, and which version **tried** to fix it. Fixed ones carry a version number; the ones that are not fixed yet are marked "**still open**" — those issues are open too, so please keep the ideas coming, or open a PR and fix it yourself. The last four entries point at a **separate project of the same author** whose ideas this plugin took over.
 
 - **[eghrhegpe](https://github.com/eghrhegpe)** — the plugin-page icon and Chinese/English copy ([#1](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/1), 0.5.2 on); and the report that the plugin never told the MiniMax models that they can see images ([#2](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/2)): every model in the catalog that declares the `image` input modality (M4 / M3 / M3.1-Flash) now accepts images.
 - **[qzz19970504](https://github.com/qzz19970504)** — found and fixed the wiring gap that made every image upload fail ([#3](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/3)): the catalog declared the `image` modality, but the adapter never connected the host's durable attachment service, so pi-ai refused image requests before they were sent. 0.5.3.
@@ -1816,6 +1847,10 @@ Every entry below points at a concrete issue or pull request: **who** raised it,
 - **[suizhuchen](https://github.com/suizhuchen)** — made the plugin's own state file survive a target that Windows holds ([#19](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/19)): a fixed temporary name plus rename fails when two writers share the file or when the target is busy, and it is now handled recoverably. 0.20.0.
 - **[henrya2](https://github.com/henrya2)** — reported "cannot use the M Plan's web_search" ([#22](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/22)): 0.22.0 plugs in MiniMax's own web search and web fetch, and both providers can be picked in the host.
 - **[SpaceRelay](https://github.com/SpaceRelay)** — six changes: **serialising** credential renewal and ignoring stale authentication failures ([#20](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/20) / [#21](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/21), 0.20.0 — the root cause of "the balance does not update and every model call fails"); making the credit pill follow the provider that is **actually in effect** ([#23](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/23) / [#25](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/25), 0.20.0); making the sidebar console **switch off completely**, icon and panel together and no empty slot left behind ([#26](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/26) / [#28](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/28), 0.22.0); giving the composer's generation entry both a picture and a video mode ([#27](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/27), 0.22.0); caching the display choices locally while the composer's entry follows the channel the session really uses ([#29](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/29), two of those points landed in 0.23.0); and covering the display choices with a full set of edge-case tests ([#30](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/pull/30), 0.23.2 — the save queue, each surface taking effect at once and rolling back, and the release of both sidebar registrations), plus the report that "status reads that land out of order put an older answer back" ([#31](https://github.com/JeffTsuiCUG/dsh-connect-minimaxcode/issues/31), fixed in 0.23.2: only the most recently started read may land).
+- **[andyfan1094](https://github.com/andyfan1094)** — his [dsh-minimax-usage-pro](https://github.com/andyfan1094/dsh-minimax-usage-pro) puts the usage in the settings page and reads it through the host's own routes, so the interface follows the host's style; 0.27.0 borrowed that direction: the usage view is painted with the host's own accent, so the colours follow the host.
+- **[LaoYueHanNi](https://github.com/LaoYueHanNi)** — his [dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage) turns usage into trend charts, a per-model price breakdown and a quota display; 0.27.0 borrowed that direction: the figures became a row of numbers with a comparison against the seven days before.
+- **[liumin1128](https://github.com/liumin1128)** — his [dsh-minimax-usage](https://github.com/liumin1128/dsh-minimax-usage) draws the usage as two concentric rings beside the model picker, visible at a glance; 0.27.0 borrowed that direction: the usage is something you see every day, not a figure buried in one card.
+- **[pan17](https://github.com/pan17)** — his [dsh-minimax-usage](https://github.com/pan17/dsh-minimax-usage) shows the usage in a floating bubble; 0.27.0 borrowed that direction: the usage became a picture whose shape can be read at a glance instead of a line of numbers.
 - Plugin author: **[JeffTsuiCUG](https://github.com/JeffTsuiCUG)**
 
 ## Acknowledgements
@@ -1824,6 +1859,7 @@ Every entry below points at a concrete issue or pull request: **who** raised it,
 - [dingminhua/dsh-connect-trae](https://github.com/dingminhua/dsh-connect-trae) — the same author's DSH plugin, useful as a reference for the DSH plugin structure.
 - **[shatyuka/dsh-llm-codebuddy](https://github.com/shatyuka/dsh-llm-codebuddy)** — another implementation in the same direction (Tencent CodeBuddy for DSH). This plugin's **check-in and request signing were reverse-engineered from the MiniMax desktop app's own traffic**, not from that project; but its approach to **ordering and hiding models**, **quota bars with danger thresholds**, **keeping credentials per site**, and **shipping its own web-search / web-fetch providers** are directions this plugin can borrow from next.
 - **[zhaov2012/dsh-minimax-connect](https://github.com/zhaov2012/dsh-minimax-connect)** (author abner) — another implementation in the same direction. 0.26.0 took over three of its ideas: **picking the account with the most credits left once a day** (0.9.0), **keeping a balance with the account it was read for** (0.8.1), and **telling a permanent renewal failure from a temporary one by the OAuth error code** (0.8.2).
+- **[andyfan1094/dsh-minimax-usage-pro](https://github.com/andyfan1094/dsh-minimax-usage-pro)**, **[LaoYueHanNi/dsh-token-usage](https://github.com/LaoYueHanNi/dsh-token-usage)**, **[liumin1128/dsh-minimax-usage](https://github.com/liumin1128/dsh-minimax-usage)** and **[pan17/dsh-minimax-usage](https://github.com/pan17/dsh-minimax-usage)** — four more implementations in the same direction, all of them about showing the upstream's usage to a person. 0.27.0 borrowed their interface ideas (trends and detail, a compact figure, following the host's theme); the code is still this plugin's own.
 
 > The projects listed under "Similar plugins" are the work of independent developers. They are not affiliated with or endorsed by this project, and each one follows its own license and disclaimer.
 

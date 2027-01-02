@@ -1630,6 +1630,13 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
         ? undefined
         : { state: 'unavailable', error: credits.usageProfileError }
     }
+    // The models' shares are shares of what the models spent, which is the
+    // window's own total when the upstream broke the days down by model. The
+    // daily series is the fallback for an account whose days carry no model
+    // rows: the two describe the same tokens.
+    const profileTotalTokens = profile.modelTotals?.reduce((sum, entry) => sum + entry.tokens, 0)
+      ?? profile.dailyUsage?.days.reduce((sum, day) => sum + day.tokens, 0)
+      ?? 0
     return {
       state: 'ok',
       totalDays: profile.totalDays,
@@ -1639,6 +1646,19 @@ function apply(ctx: Context, config: MinimaxCodeConfig = {}) {
       rankingPercent: profile.usageRankingPercent,
       mostActiveDay: profile.mostActiveDay,
       dailyUsage: profile.dailyUsage,
+      ...profile.modelTotals === undefined
+        ? {}
+        : {
+          models: profile.modelTotals.map(entry => ({
+            model: entry.model,
+            tokens: entry.tokens,
+            sharePercent: profileTotalTokens > 0
+              ? (entry.tokens / profileTotalTokens) * 100
+              : 0,
+            ...entry.cacheHitPercent === undefined ? {} : { cacheHitPercent: entry.cacheHitPercent },
+          })),
+        },
+      ...profile.cacheHitPercent === undefined ? {} : { cacheHitPercent: profile.cacheHitPercent },
       updatedAt: profile.lastUpdateTime,
     }
   }

@@ -194,6 +194,47 @@ describe('parseDailyUsage', () => {
     expect(parseDailyUsage(undefined)).toBeUndefined()
  })
 
+  it('splits the day into the cache, the fresh input and the output', () => {
+    // The upstream's day total counts the input and the output; the cached
+    // tokens are part of the input. Splitting the day this way says how it
+    // was spent, and the three parts add up to the day itself.
+    const series = parseDailyUsage({
+      date_model_usage: [
+        {
+          date: '2026-12-24',
+          total_token: 10341130,
+          models: [
+            {
+              model: 'DeepSeek-Flash',
+              input_token: 10325848,
+              cache_read_token: 9712768,
+              cache_create_token: 0,
+              output_token: 15282,
+              total_token: 20053898,
+              cache_hit_percent: '94.06%',
+            },
+          ],
+        },
+      ],
+    })
+    const day = series?.days[0]
+    expect(day?.cacheTokens).toBe(9712768)
+    expect(day?.freshTokens).toBe(613080)
+    expect(day?.outputTokens).toBe(15282)
+    // The three parts are the day itself: the bar that draws them is as tall
+    // as the day's own count.
+    expect((day?.cacheTokens ?? 0) + (day?.freshTokens ?? 0) + (day?.outputTokens ?? 0)).toBe(day?.tokens)
+  })
+
+  it('leaves a day unsplit when the upstream named no models', () => {
+    // A split the upstream did not describe would be a split invented here, so
+    // the day is left whole rather than filled with zeros.
+    const series = parseDailyUsage({ date_model_usage: [{ date: '2026-12-01', total_token: 100 }] })
+    expect(series?.days[0]?.cacheTokens).toBeUndefined()
+    expect(series?.days[0]?.freshTokens).toBeUndefined()
+    expect(series?.days[0]?.outputTokens).toBeUndefined()
+  })
+
   it('is carried by the profile the account reads', () => {
     const profile = parseUsageProfile(summaryDocument({
       date_model_usage: [{ date: '2026-12-01', total_token: 100 }],

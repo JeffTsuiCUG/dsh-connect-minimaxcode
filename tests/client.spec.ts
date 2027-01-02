@@ -393,6 +393,72 @@ describe('client bundle', () => {
     expect(tree).toContain('2026-12-03')
   })
 
+  it('mixes the heatmap out of the host\'s own accent', async () => {
+    // The chart was drawn in one blue of its own, which looked wrong in every
+    // theme but the default one. The shades are mixed from the accent the
+    // host is drawn in, so the picture belongs to the room it is in.
+    const tree = await pageWith({
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 1,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [{ date: '2026-12-03', tokens: 900 }],
+        },
+      },
+    })
+    expect(tree).toContain('color-mix(in srgb, var(--dsh-accent')
+  })
+
+  it('writes the token counts the way the upstream writes them', async () => {
+    // The upstream counts its tokens in millions ("826.14M"); the same shape
+    // is used here, so the two never disagree about the same number.
+    const tree = await pageWith({
+      usageProfile: {
+        state: 'ok',
+        totalDays: 3,
+        activeDays: 1,
+        dailyUsage: {
+          from: '2026-12-01',
+          to: '2026-12-03',
+          days: [{ date: '2026-12-03', tokens: 2_500_000_000 }],
+        },
+      },
+    })
+    expect(tree).toContain('2.50B')
+  })
+
+  it('says how the last seven days compare with the seven before them', async () => {
+    // A row of figures says where the account is; the comparison says whether
+    // it is moving. The two windows are the seven days ending with the
+    // newest one the upstream knows about, and the seven days before those.
+    const days = []
+    for (let index = 1; index <= 14; index += 1) {
+      const recent = index > 7
+      days.push({
+        date: `2026-12-${String(index).padStart(2, '0')}`,
+        tokens: recent ? 200 : 100,
+        cacheTokens: recent ? 180 : 50,
+        freshTokens: recent ? 20 : 50,
+        outputTokens: 0,
+      })
+    }
+    const tree = await pageWith({
+      usageProfile: {
+        state: 'ok',
+        totalDays: 14,
+        activeDays: 14,
+        cacheHitPercent: 90,
+        dailyUsage: { from: '2026-12-01', to: '2026-12-14', days },
+      },
+    })
+    expect(tree).toContain('data-minimax-usage-delta')
+    // The last week spent twice what the week before it did.
+    expect(tree).toContain('↑ 100%')
+  })
+
   it('names the first month of the window even when the window opens mid-month', async () => {
     // The window can open after the first of the month, because the account
     // started on that day. The name of the month the window opens in still
